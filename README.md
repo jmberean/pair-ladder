@@ -80,3 +80,7 @@ cli.py       `pl` entry point
 ```
 
 See [`CLAUDE.md`](CLAUDE.md) for the design rules that span modules.
+
+## License
+
+[MIT](LICENSE)
