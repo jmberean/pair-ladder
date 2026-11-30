@@ -1,5 +1,7 @@
 # Pair Ladder
 
+[![ci](https://github.com/jmberean/pair-ladder/actions/workflows/ci.yml/badge.svg)](https://github.com/jmberean/pair-ladder/actions/workflows/ci.yml)
+
 Research pipeline for a possible maker-only quoting strategy on Polymarket US Bitcoin Up/Down markets.
 
 **Status: research only.** This repository contains no trading, order, signing or wallet code, and none will be added until the research gates in [`plan_v2.md`](plan_v2.md) pass. Nothing here is investment advice.
