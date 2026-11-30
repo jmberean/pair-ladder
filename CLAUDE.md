@@ -18,7 +18,7 @@ Commands (uv, Python 3.12; parameters in `config/research.toml`):
 
 Backfill runs one UTC day at a time, newest first, and ends with a request/429/slow-down summary. Census on the review's day (2026-11-29T16:25 to 2026-11-30T16:25) matches the review exactly; use it as a regression check.
 
-BRTI proxy follows the CME CF Real Time Indices Methodology v17.0 (21 Sep 2026) and the Constituent Exchanges List v13.7 (24 Aug 2026): Bitstamp, Coinbase, Kraken, Gemini, Bullish (BTC-USDC), Crypto.com and LMAX Digital. Parameters live in `config/research.toml [brti]`. Interpretations the document leaves open are marked ASSUMPTION in `index/brti.py`. Recheck the proxy whenever either document changes version.
+BRTI proxy follows the CME CF Real Time Indices Methodology v17.0 (21 Sep 2026) and the Constituent Exchanges List v13.7 (24 Aug 2026): Bitstamp, Coinbase, Kraken, Gemini, Bullish (BTC-USD; its BTC-USDC book is priced in USDC, about 2.5 bp off the dollar, and biased the proxy), Crypto.com and LMAX Digital. Parameters live in `config/research.toml [brti]`. Interpretations the document leaves open are marked ASSUMPTION in `index/brti.py`. Recheck the proxy whenever either document changes version.
 
 Tick is not a regime field for international data: Gamma's `orderPriceMinTickSize` narrows to 0.001 near 0 or 1, so after resolution it reflects the final price. On Polymarket US, tick is a rule to diff.
 

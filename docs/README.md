@@ -5,4 +5,8 @@
 | [`plan_v2.md`](plan_v2.md) | The design and source of truth: strategy, module specs, research program (E1 to E10), phase gates and kill criteria. Code comments cite it as "plan_v2.md section N". |
 | [`Pair Ladder v2 Adversarial Review.md`](Pair%20Ladder%20v2%20Adversarial%20Review.md) | The evidence behind the plan: issue register (#1 to #33), formula audit (F1 to F24), market data findings and the endpoints used. Its numbers come from one day of international BTC 5m data; treat them as priors. |
 
+Results:
+
+- [`results/brti_proxy_validation.md`](results/brti_proxy_validation.md): BRTI proxy against published BRTI (plan B4).
+
 Project conventions for contributors and coding agents are in [`../CLAUDE.md`](../CLAUDE.md).

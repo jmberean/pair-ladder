@@ -146,3 +146,25 @@ def test_validate_parse_and_compare():
                           "a_lag_ms": [300, 300, 300], "b_lag_ms": [310, 290, 400]})
     best = {s.offset_s: s for s in compare(proxy, r)}[0]
     assert best.n == 3 and best.max_abs_bp == pytest.approx(0.0, abs=1e-9)
+
+
+def test_diagnose_separates_timing_noise_from_bias():
+    import numpy as np
+    import polars as pl
+
+    from index.validate import diagnose
+
+    rng = np.random.default_rng(3)
+    n = 600
+    brti_px = 50_000 * np.exp(np.cumsum(rng.normal(0, 0.8e-4, n)))
+    ts = np.arange(1_000_000, 1_000_000 + n)
+    # Proxy samples 0.4 of the way to the next print, plus a constant +0.4 bp bias.
+    nxt = np.append(brti_px[1:], brti_px[-1])
+    proxy_px = (0.6 * brti_px + 0.4 * nxt) * (1 + 0.4e-4)
+    rtis = pl.DataFrame({"ts": ts, "brti": brti_px})
+    proxy = pl.DataFrame({"calc_ms": ts * 1000 + 300, "raw": proxy_px, "n_used": 7,
+                          "a_lag_ms": 300})
+    d = diagnose(proxy, rtis, 0)
+    assert d.corr_next_move > 0.9  # error driven by the next move
+    assert d.timing_adjusted_sd_bp < 0.05  # nothing left once timing is removed
+    assert abs(d.quiet_bias_bp - 0.4) < 0.1

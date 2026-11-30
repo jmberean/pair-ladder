@@ -93,3 +93,63 @@ def format_stats(stats: list[ErrorStat], sd_limit_bp: float = 0.5) -> str:
     lines.append(f"Best offset {best.offset_s:+d} s: sd {best.sd_bp:.3f} bp vs B4 limit "
                  f"{sd_limit_bp} bp -> {verdict}")
     return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class Diagnosis:
+    """Splits proxy error into timing noise and a slow (methodological) part."""
+
+    offset_s: int
+    n: int
+    corr_next_move: float  # error vs the next one-second BRTI move
+    corr_prev_move: float
+    timing_adjusted_sd_bp: float  # residual after regressing on prev and next move
+    quiet_n: int
+    quiet_sd_bp: float  # seconds where BRTI moved < quiet_bp on both sides
+    quiet_bias_bp: float
+    ma_sd_bp: dict[int, float]  # sd of the error's k-second moving average
+
+
+def diagnose(proxy: pl.DataFrame, rtis: pl.DataFrame, offset_s: int,
+             quiet_bp: float = 0.3, windows: tuple[int, ...] = (5, 30, 60)) -> Diagnosis:
+    ref = rtis.sort("ts").with_columns(
+        r_prev=(pl.col("brti") / pl.col("brti").shift(1) - 1) * 1e4,
+        r_next=(pl.col("brti").shift(-1) / pl.col("brti") - 1) * 1e4,
+    )
+    j = (proxy_seconds(proxy).with_columns(ts=pl.col("ts") + offset_s)
+         .join(ref, on="ts").drop_nulls().sort("ts"))
+    if j.height < 10:
+        raise ValueError(f"only {j.height} aligned seconds")
+    e = ((j["proxy"] / j["brti"] - 1) * 1e4).to_numpy()
+    rp, rn = j["r_prev"].to_numpy(), j["r_next"].to_numpy()
+    X = np.column_stack([np.ones_like(e), rp, rn])
+    coef, *_ = np.linalg.lstsq(X, e, rcond=None)
+    resid = e - X @ coef
+    quiet = (np.abs(rp) < quiet_bp) & (np.abs(rn) < quiet_bp)
+    # Moving averages over consecutive seconds only.
+    es = pl.DataFrame({"ts": j["ts"], "e": e}).upsample("ts", every="1i").with_columns(
+        pl.col("e"))
+    ma = {}
+    for k in windows:
+        m = es.with_columns(m=pl.col("e").rolling_mean(k))["m"].drop_nulls().to_numpy()
+        ma[k] = float(m.std()) if len(m) > 1 else float("nan")
+    return Diagnosis(
+        offset_s, len(e), float(np.corrcoef(e, rn)[0, 1]), float(np.corrcoef(e, rp)[0, 1]),
+        float(resid.std(ddof=3)), int(quiet.sum()),
+        float(e[quiet].std(ddof=1)) if quiet.sum() > 1 else float("nan"),
+        float(e[quiet].mean()) if quiet.sum() else float("nan"), ma)
+
+
+def format_diagnosis(d: Diagnosis) -> str:
+    ma = ", ".join(f"{k}s {v:.3f}" for k, v in d.ma_sd_bp.items())
+    return (
+        f"Diagnosis at offset {d.offset_s:+d} s (n {d.n}):\n"
+        f"  corr(error, next 1 s move) {d.corr_next_move:+.2f}, "
+        f"corr(error, previous move) {d.corr_prev_move:+.2f}\n"
+        f"  sd after removing timing effect {d.timing_adjusted_sd_bp:.3f} bp\n"
+        f"  quiet seconds (n {d.quiet_n}): sd {d.quiet_sd_bp:.3f} bp, bias "
+        f"{d.quiet_bias_bp:+.3f} bp\n"
+        f"  sd of moving-average error: {ma} bp\n"
+        "  Reading: high correlation with moves = sampling-time noise (fix with streaming "
+        "books);\n  bias and slow error that survive averaging = inputs or methodology."
+    )

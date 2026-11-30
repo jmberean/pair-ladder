@@ -118,11 +118,20 @@ def cmd_record_brti(a: argparse.Namespace, cfg: dict) -> int:
 def cmd_validate_brti(a: argparse.Namespace, cfg: dict) -> int:
     import polars as pl
 
-    from index.validate import compare, fetch_rtis, format_stats, parse_rtis
+    from index.validate import (
+        compare,
+        diagnose,
+        fetch_rtis,
+        format_diagnosis,
+        format_stats,
+        parse_rtis,
+    )
     from recorder.store import Store
 
     store = Store(cfg["data"]["root"], "btc-usd", venue="index")
-    if a.page_file:
+    if a.reference:
+        rtis = pl.read_parquet(a.reference)
+    elif a.page_file:
         rtis = parse_rtis(Path(a.page_file).read_text())
     else:
         rtis = fetch_rtis(cfg["http"]["user_agent"])
@@ -133,8 +142,12 @@ def cmd_validate_brti(a: argparse.Namespace, cfg: dict) -> int:
     proxy = store.scan("brti_proxy").collect()
     lo, hi = rtis["ts"].min(), rtis["ts"].max()
     print(f"reference {rtis.height} prints, {lo} to {hi}")
-    print(format_stats(compare(proxy.filter(pl.col("calc_ms").is_between(
-        (lo - 5) * 1000, (hi + 5) * 1000)), rtis)))
+    proxy = proxy.filter(pl.col("calc_ms").is_between((lo - 5) * 1000, (hi + 5) * 1000))
+    stats = compare(proxy, rtis)
+    print(format_stats(stats))
+    if stats:
+        best = min(stats, key=lambda s: s.sd_bp)
+        print(format_diagnosis(diagnose(proxy, rtis, best.offset_s)))
     return 0
 
 
@@ -196,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     vb = sub.add_parser("validate-brti", help="compare recorded proxy with published BRTI")
     vb.add_argument("--env", default="research")
     vb.add_argument("--page-file", help="saved BRTI page HTML instead of fetching")
+    vb.add_argument("--reference", help="saved brti_reference Parquet instead of fetching")
     vb.add_argument("-v", "--verbose", action="store_true")
     v = sub.add_parser("coverage", help="list windows missing from the store")
     _common(v)

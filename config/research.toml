@@ -78,5 +78,5 @@ kraken = ["https://api.kraken.com/0/public/Depth?pair=XBTUSD&count=500", "kraken
 bitstamp = ["https://www.bitstamp.net/api/v2/order_book/btcusd/", "bitstamp"]
 gemini = ["https://api.gemini.com/v1/book/btcusd?limit_bids=500&limit_asks=500", "gemini"]
 cryptocom = ["https://api.crypto.com/exchange/v1/public/get-book?instrument_name=BTC_USD&depth=150", "cryptocom"]
-bullish = ["https://api.exchange.bullish.com/trading-api/v1/markets/BTCUSDC/orderbook/hybrid?depth=100", "bullish"]
+bullish = ["https://api.exchange.bullish.com/trading-api/v1/markets/BTCUSD/orderbook/hybrid?depth=100", "bullish"]
 lmax = ["https://public-data-api.london-digital.lmax.com/v1/orderbook/btc-usd", "lmax"]
