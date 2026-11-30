@@ -231,6 +231,8 @@ class RegimeCensus:
     e8_pre: RatioStat | None
     wallets: WalletSplit | None
     maker_minus_taker_pnl: float | None  # reconciliation: should be ~0
+    blocks: list[tuple[str, RatioStat]] = field(default_factory=list)  # E2 target, weekly
+    blocks_positive: int = 0
 
 
 @dataclass
@@ -238,6 +240,31 @@ class CensusResult:
     product: str
     regimes: list[RegimeCensus]
     rule_changes: list[dict]
+
+
+BLOCK_S = 7 * 86400
+
+
+def block_table(tgt: pl.DataFrame, windows: np.ndarray, p: CensusParams,
+                rng: np.random.Generator, block_s: int = BLOCK_S
+                ) -> list[tuple[str, RatioStat]]:
+    """E2 target-bucket edge in consecutive blocks from the regime's first window.
+    Phase 1b wants the sign stable in at least 3 of 4 weekly blocks."""
+    from datetime import UTC, datetime
+
+    start = int(windows.min())
+    out = []
+    lo = start
+    while lo <= windows.max():
+        hi = lo + block_s
+        w = windows[(windows >= lo) & (windows < hi)]
+        if len(w):
+            sub = tgt.filter(pl.col("window_start").is_between(lo, hi - 1))
+            lab = (datetime.fromtimestamp(lo, UTC).strftime("%m-%d %H:%M") + " +"
+                   + f"{len(w)}w")
+            out.append((lab, stat_for(sub, w, p, rng)))
+        lo = hi
+    return out
 
 
 def run_census(markets: pl.DataFrame, taker: pl.DataFrame, all_: pl.DataFrame | None,
@@ -264,6 +291,7 @@ def run_census(markets: pl.DataFrame, taker: pl.DataFrame, all_: pl.DataFrame | 
             recon = float(mf["maker_pnl"].sum() - tf["maker_pnl"].sum())
 
         rules = {k: mk[k][0] for k in RULE_FIELDS}
+        blocks = block_table(tgt, windows, p, rng)
         out.append(RegimeCensus(
             regime=regime,
             rules=rules,
@@ -286,5 +314,7 @@ def run_census(markets: pl.DataFrame, taker: pl.DataFrame, all_: pl.DataFrame | 
             e8_pre=stat_for(pre, windows, p, rng) if pre.height else None,
             wallets=wallets,
             maker_minus_taker_pnl=recon,
+            blocks=blocks,
+            blocks_positive=sum(1 for _, b in blocks if b.edge_c > 0),
         ))
     return CensusResult(product.name, out, changes(markets.to_dicts()))

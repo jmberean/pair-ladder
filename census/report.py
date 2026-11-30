@@ -57,6 +57,11 @@ def format_regime(r: RegimeCensus, product: str) -> str:
         f"  rule says: {e.decision} ({'; '.join(e.reasons)})",
         "",
     ]
+    if r.blocks:
+        L += _table("E2 target buckets by 7-day block (label: block start UTC, +windows)",
+                    r.blocks)
+        L += [f"  positive blocks: {r.blocks_positive} of {len(r.blocks)} (phase 1b wants "
+              "at least 3 of 4)", ""]
     if r.e8_pre is not None:
         L += ["E8 pre-window bucket:", _row("pre", r.e8_pre), ""]
     if r.wallets is not None:

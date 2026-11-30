@@ -1,5 +1,6 @@
 """End-to-end census on a tiny synthetic dataset with hand-checked numbers."""
 
+import dataclasses
 import json
 
 import polars as pl
@@ -88,3 +89,48 @@ def _s(edge, lo):
 )
 def test_e2_bands(params, edge, lo, decision):
     assert e2_decision(_s(edge, lo), params).decision == decision
+
+
+def _two_day_data():
+    day = 86400
+    markets = pl.DataFrame([market(0, True), market(300, False), market(day, True),
+                            market(day + 300, False)])
+    taker, makers = [], []
+    for i, (ws, sec, price, size) in enumerate([(0, 30, .40, 100), (300, 250, .60, 50),
+                                                (day, 100, .45, 80), (day + 300, 200, .55, 70)]):
+        taker.append(t(f"x{i}", ws, sec, "T", "Up", "BUY", price, size))
+        makers.append(t(f"x{i}", ws, sec, "A" if i % 2 else "B", "Up", "SELL", price, size))
+    return (markets, pl.DataFrame(taker, schema=TRADE_SCHEMA),
+            pl.DataFrame(taker + makers, schema=TRADE_SCHEMA))
+
+
+def test_chunked_wallet_split_matches_in_memory(btc5m, params):
+    import numpy as np
+
+    from census.maker_census import prepare_markets, wallet_split
+    from census.wallets import wallet_split_chunked
+
+    markets, tk, al = _two_day_data()
+    p = dataclasses.replace(params, bootstrap_reps=0, top_wallets=1)
+    pm = prepare_markets(markets)
+
+    def load(table, a, b):
+        df = tk if table == "trades_taker" else al
+        return df.filter(pl.col("window_start").is_between(a, b - 1))
+
+    split, recon = wallet_split_chunked(load, pm, btc5m, p, np.random.default_rng(0))
+    from census.maker_census import maker_fills
+    mf = maker_fills(pm, al, tk, btc5m, p)
+    ref = wallet_split(mf, pm["window_start"].to_numpy(), btc5m, p, np.random.default_rng(0))
+    assert split.top == ref.top and split.n_wallets == ref.n_wallets
+    assert split.top_stat.edge_c == pytest.approx(ref.top_stat.edge_c)
+    assert split.rest_stat.edge_c == pytest.approx(ref.rest_stat.edge_c)
+    assert recon == pytest.approx(0.0)
+
+
+def test_weekly_blocks(btc5m, params):
+    markets, tk, _ = _two_day_data()
+    res = run_census(markets, tk, None, btc5m, dataclasses.replace(params, bootstrap_reps=0))
+    r = res.regimes[0]
+    assert len(r.blocks) == 1 and r.blocks[0][0].endswith("+4w")
+    assert r.blocks_positive == int(r.blocks[0][1].edge_c > 0)

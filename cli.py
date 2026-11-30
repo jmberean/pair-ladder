@@ -176,11 +176,24 @@ def cmd_census(a: argparse.Namespace, cfg: dict) -> int:
     prod = loader.product(cfg, a.product)
     store = Store(cfg["data"]["root"], prod.name)
     s, e = _ts(a.start), _ts(a.end)
+    params = CensusParams.from_config(cfg)
     markets = store.load("markets", s, e)
     taker = store.load("trades_taker", s, e)
-    all_ = None if a.no_wallets else store.load("trades_all", s, e)
     expected = len(prod.window_starts(s, e))
-    res = run_census(markets, taker, all_, prod, CensusParams.from_config(cfg))
+    # Wallet split runs day by day so a month never loads ~40M full-feed rows at once.
+    res = run_census(markets, taker, None, prod, params)
+    if not a.no_wallets:
+        import numpy as np
+        import polars as pl
+
+        from census.maker_census import prepare_markets
+        from census.wallets import wallet_split_chunked
+
+        pm = prepare_markets(markets.filter(pl.col("up_won").is_not_null()))
+        rng = np.random.default_rng(params.bootstrap_seed + 1)
+        for r in res.regimes:
+            r.wallets, r.maker_minus_taker_pnl = wallet_split_chunked(
+                store.load, pm.filter(pl.col("regime") == r.regime), prod, params, rng)
     resolved = sum(r.n_windows for r in res.regimes)
     print(f"Coverage: {resolved} resolved windows of {expected} in range\n")
     print(format_result(res))
