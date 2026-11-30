@@ -2,7 +2,9 @@
 
 Plan rule (B4): the proxy's error at one second must have an sd of at most 0.5 bp. Otherwise there's no quoting in the last 120 s near 50c, or the project stops if that's where the edge is.
 
-Reference: one-second BRTI prints from the public CF Benchmarks BRTI page (about one hour per pull). Proxy: `index/brti.py`, polled by REST once a second from the 7 constituent exchanges. Reproduce with `uv run pl record-brti` and then `uv run pl validate-brti`.
+**Current status: PASS.** With streaming books (run 3), the 1 s error sd is 0.297 bp over a full hour.
+
+Reference: one-second BRTI prints from the public CF Benchmarks BRTI page (about one hour per pull). Proxy: `index/brti.py`, fed either by REST polls once a second from the 7 constituent exchanges (runs 1 and 2: `uv run pl record-brti`) or by their WebSocket books on a 200 ms clock grid (run 3: `uv run pl stream-brti`). Score with `uv run pl validate-brti [--table brti_proxy_ws]`.
 
 ## Run 1: 2026-11-30, 3,543 matched seconds
 
@@ -61,8 +63,34 @@ The reference hour overlapped the last 902 seconds of run 1, so the two are scor
 - The calculation itself now matches BRTI closely. In quiet seconds the sd is 0.30 bp, with almost no bias.
 - The raw sd rose because the market was 27% more volatile during run 2. Timing noise grows with volatility, so 1 s sd from REST polling depends on the hour being measured.
 
+## Run 3: streaming WebSocket books, 2026-11-30, 3,595 matched seconds
+
+Proxy recorded 22:01 to 23:12 UTC with `pl stream-brti --duration 3900`. The reference covers 22:11:35 to 23:11:29. All seven feeds stayed synced for the whole run, with zero resyncs, zero late ticks and zero calculation failures in 19,501 ticks. The slowest calculation took 133 ms, inside the 200 ms step.
+
+| | Run 2 (REST, offset -1 s) | **Run 3 (streaming, offset 0 s)** |
+|---|---|---|
+| Bias | -0.109 bp | +0.099 bp |
+| sd | 0.666 bp | **0.297 bp** |
+| sd after removing the timing effect | 0.508 bp | 0.293 bp |
+| Quiet seconds: sd / bias | 0.297 / -0.125 bp | 0.209 / +0.095 bp |
+| sd of 60 s moving-average error | 0.168 bp | 0.113 bp |
+| p99 / max abs error | | 1.146 / 3.618 bp |
+| BRTI one-second move sd in the hour | 0.999 bp | 1.028 bp |
+
+**Result: PASS. The sd of 0.297 bp is under the 0.5 bp B4 limit, in an hour slightly more volatile than run 2.**
+
+- The best offset is now 0 s. The proxy's 200 ms grid lines up with BRTI's own calculation times, so the one-second shift that REST polling needed is gone. Neighbouring offsets score above 1 bp, which confirms the alignment.
+- Timing noise is mostly gone. The correlation of error with the next move is +0.18, and removing it changes the sd only from 0.297 to 0.293 bp.
+- What remains is a small positive bias (+0.10 bp) and slow error (0.11 bp over 60 s). Those come from inputs or from the methodology choices marked ASSUMPTION, not from timing. Possible sources are the shallow Crypto.com and LMAX books: even with the once-a-second REST top-up, Crypto.com reaches only 1.2% from the mid, and LMAX reaches 3.6%, against about 6% for the others and the same-price consolidation rule.
+
+Two bugs found while scoring this run, both fixed with regression tests:
+
+1. The tick clock added a float 0.2 s to itself, and after about half an hour the stamps drifted to ...001 ms. The second-by-second selection (`calc_ms % 1000 == 0`) then dropped every later second, so the first score used only 1,854 seconds (sd 0.266 bp). The clock now counts integer milliseconds, and `proxy_seconds` snaps stamps to the nearest 100 ms, so this recording scores in full.
+2. Scanning the recorder's files failed when one file held an all-null column, from a feed that hadn't synced yet when the file was written. Live recorder tables are now scanned with relaxed schemas.
+
 ## Conclusions and next step
 
-1. **The methodology implementation is good enough.** Without timing noise, the error is about 0.3 bp at 1 s and about 0.17 bp over 60 s.
-2. **The binding problem is sampling time.** REST polls take 250 to 330 ms and land at uneven points in the second. Next: maintain each exchange's book from its public WebSocket feed and compute the proxy at fixed sub-second times, as CF Benchmarks does (every 200 ms from streaming books). Then re-run this validation, aiming for under 0.5 bp at 1 s in a normal-volatility hour.
-3. For settlement, what matters is the error in the 60-print averages (K and the close). Those averages are about 0.17 bp off, and a constant bias cancels in close minus K. The B4 rule is about the 1 s nowcast used for late quoting, so it stays the test.
+1. **B4 passes with streaming books:** 0.297 bp at 1 s and 0.113 bp over 60 s, against a 0.5 bp limit. One hour is one sample. Repeat the run in a high-volatility hour before relying on it, because timing and depth errors grow with volatility.
+2. **REST polling isn't good enough for the 1 s nowcast.** It passes only in quiet hours. The live system should keep books from WebSocket feeds, as `index/ws_feeds.py` does.
+3. For settlement, what matters is the error in the 60-print averages (K and the close). Those are about 0.11 bp off, and a constant bias cancels in close minus K.
+4. Next: if the bias persists across runs, try deeper Crypto.com and LMAX books, then recheck the ASSUMPTION choices in `index/brti.py`. Rerun whenever the methodology or the constituent list changes version.

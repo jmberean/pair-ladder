@@ -88,7 +88,11 @@ class Store:
         files = self.files(table, start_ts, end_ts)
         if not files:
             raise FileNotFoundError(f"no {table} data under {self.base} in range")
-        return pl.scan_parquet(files)
+        if table in PER_WINDOW_TABLES:
+            return pl.scan_parquet(files)
+        # Live recorder files can disagree on a column's type: a feed that had not
+        # synced when a file was written leaves an all-null column there.
+        return pl.concat([pl.scan_parquet(f) for f in files], how="diagonal_relaxed")
 
     def load(self, table: str, start_ts: int | None = None, end_ts: int | None = None
              ) -> pl.DataFrame:

@@ -116,3 +116,14 @@ def test_load_reads_only_files_in_range(tmp_path):
     assert store.load("trades_taker", 0, 301)["window_start"].to_list() == [0, 300]
     with pytest.raises(FileNotFoundError):
         store.load("trades_taker", 600, 900)
+
+
+def test_scan_live_table_tolerates_all_null_column(tmp_path):
+    # A feed that had not synced when a file was written leaves an all-null column.
+    store = Store(tmp_path, "btc-usd", venue="index")
+    store.write("brti_proxy_ws", 1_000, pl.DataFrame({"calc_ms": [1_000_000],
+                                                       "cryptocom_mid": [None]}))
+    store.write("brti_proxy_ws", 2_000, pl.DataFrame({"calc_ms": [2_000_000],
+                                                       "cryptocom_mid": [9.5e4]}))
+    out = store.scan("brti_proxy_ws").collect().sort("calc_ms")
+    assert out["cryptocom_mid"].to_list() == [None, 9.5e4]

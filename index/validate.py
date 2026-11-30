@@ -48,12 +48,15 @@ def proxy_seconds(proxy: pl.DataFrame) -> pl.DataFrame:
     """One proxy value per second.
 
     REST-polled rows (with *_lag_ms columns) are stamped by request time. Streaming rows
-    are computed on a fixed clock grid; we keep the one exactly on each second.
+    are computed on a fixed clock grid; we keep the one on each second. Grid stamps are
+    snapped to the nearest 100 ms first: recordings made before the integer-ms clock fix
+    drifted to ...001.
     """
     lag_cols = [c for c in proxy.columns if c.endswith("_lag_ms")]
     if not lag_cols:
-        p = proxy.filter(pl.col("raw").is_not_null() & (pl.col("calc_ms") % 1000 == 0))
-        return p.select(ts=(pl.col("calc_ms") // 1000).cast(pl.Int64), proxy=pl.col("raw"),
+        grid = (pl.col("calc_ms") + 50) // 100 * 100
+        p = proxy.filter(pl.col("raw").is_not_null() & (grid % 1000 == 0))
+        return p.select(ts=(grid // 1000).cast(pl.Int64), proxy=pl.col("raw"),
                         n_used=pl.col("n_used")).unique("ts", keep="last").sort("ts")
     p = proxy.filter(pl.col("raw").is_not_null()).with_columns(
         req_ms=pl.col("calc_ms") - pl.min_horizontal(lag_cols))

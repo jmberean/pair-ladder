@@ -168,3 +168,17 @@ def test_diagnose_separates_timing_noise_from_bias():
     assert d.corr_next_move > 0.9  # error driven by the next move
     assert d.timing_adjusted_sd_bp < 0.05  # nothing left once timing is removed
     assert abs(d.quiet_bias_bp - 0.4) < 0.1
+
+
+def test_proxy_seconds_snaps_drifted_grid_stamps():
+    import polars as pl
+
+    from index.validate import proxy_seconds
+
+    # Streaming rows from before the integer-ms clock fix drifted to ...001 and ...201.
+    calc = [1_000_000, 1_000_200, 1_001_001, 1_001_201, 1_002_000, 1_002_999]
+    p = pl.DataFrame({"calc_ms": calc, "raw": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                      "n_used": [7] * 6})
+    out = proxy_seconds(p)
+    assert out["ts"].to_list() == [1000, 1001, 1002, 1003]
+    assert out["proxy"].to_list() == [1.0, 3.0, 5.0, 6.0]

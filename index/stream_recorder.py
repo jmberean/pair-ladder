@@ -122,20 +122,20 @@ class StreamRecorder:
         try:
             await asyncio.sleep(warmup_s)
             start = time.time()
-            step = self.sample_ms / 1000
-            next_t = (int(time.time() / step) + 1) * step
+            step = self.sample_ms  # integer ms: adding a float 0.2 s drifts off the grid
+            next_ms = (int(time.time() * 1000) // step + 1) * step
             last_flush = time.time()
             while duration_s is None or time.time() - start < duration_s:
-                await asyncio.sleep(max(0.0, next_t - time.time()))
-                self.sample(next_t)
+                await asyncio.sleep(max(0.0, next_ms / 1000 - time.time()))
+                self.sample(next_ms / 1000)
                 self.stats.ticks += 1
                 if time.time() - last_flush >= self.flush_every_s:
                     self.flush()
                     last_flush = time.time()
-                next_t += step
-                if time.time() > next_t:  # fell behind: skip, never burst
+                next_ms += step
+                if time.time() * 1000 > next_ms:  # fell behind: skip, never burst
                     self.stats.late_ticks += 1
-                    next_t = (int(time.time() / step) + 1) * step
+                    next_ms = (int(time.time() * 1000) // step + 1) * step
             self.last_health = self.health()
         finally:
             stop.set()
