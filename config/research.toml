@@ -1,0 +1,82 @@
+# Research-environment parameters (read-only international data).
+# Every value here is a starting guess (plan_v2.md section 9); nothing is venue truth.
+
+[data]
+root = "data"
+
+[http]
+# Public endpoints, no auth. Limits for these hosts are not documented; stay polite.
+gamma_base = "https://gamma-api.polymarket.com"
+clob_base = "https://clob.polymarket.com"
+data_api_base = "https://data-api.polymarket.com"
+requests_per_second = 8.0
+max_concurrency = 4
+timeout_s = 30.0
+max_retries = 6
+user_agent = "pair-ladder-research/0.1"
+
+[products.btc-5m]
+asset = "btc"
+slug_prefix = "btc-updown-5m"
+tenor_s = 300
+# Seconds relative to window start. Bucket i is [edges[i], edges[i+1]).
+time_edges = [0, 60, 120, 180, 240, 270, 300]
+
+[products.btc-15m]
+asset = "btc"
+slug_prefix = "btc-updown-15m"
+tenor_s = 900
+time_edges = [0, 180, 360, 540, 720, 810, 900]
+
+[census]
+# |p - 0.5| bucket edges (Up terms).
+moneyness_edges = [0.0, 0.10, 0.20, 0.30, 0.40]
+hour_block_h = 6
+bootstrap_reps = 2000
+bootstrap_seed = 20261130
+top_wallets = 10
+
+# E2 decision rule (plan_v2.md section 11). Edges in cents per contract.
+[census.e2]
+target_max_abs_moneyness = 0.30   # p between 0.2 and 0.8
+target_min_seconds_left = 15
+stop_point_below_c = 0.3
+stop_lower_at_or_below_c = 0.0
+go_point_at_least_c = 0.5
+go_lower_at_least_c = 0.2
+
+[books]
+# Live book recorder (international, read-only). One POST /books per tick for all
+# active markets: the current window plus those already trading before their open.
+interval_s = 1.0
+lead_s = 900          # record markets starting up to this far ahead
+levels = 10           # levels per side kept per snapshot
+flush_s = 60
+market_refresh_s = 15
+
+# BRTI proxy (plan_v2.md B4, section 7.3). Methodology: CME CF Real Time Indices v17.0
+# (21 Sep 2026); constituents: CME CF Constituent Exchanges List v13.7 (24 Aug 2026).
+# Recheck both documents on every methodology or list version change.
+[brti]
+deviation_from_mid = 0.005        # D, BRTI
+potentially_erroneous = 0.05      # PED parameter; reinstate below half of it
+retrieval_lag_s = 10.0
+lambda_factor = 0.3               # lambda = 1 / (0.3 x utilized depth)
+target_levels = 100               # tau, dynamic spacing
+cap_window = 0.05                 # levels within 5% of best enter the size sample
+cap_min_levels = 50
+cap_sigmas = 5.0
+trim_frac = 0.01
+precision = 0.01                  # dissemination precision, USD
+keep_within = 0.06                # levels kept per exchange book, fraction from best
+poll_interval_s = 1.0
+
+[brti.exchanges]
+# name = [url, parser]. Public, unauthenticated order-book endpoints.
+coinbase = ["https://api.exchange.coinbase.com/products/BTC-USD/book?level=2", "coinbase"]
+kraken = ["https://api.kraken.com/0/public/Depth?pair=XBTUSD&count=500", "kraken"]
+bitstamp = ["https://www.bitstamp.net/api/v2/order_book/btcusd/", "bitstamp"]
+gemini = ["https://api.gemini.com/v1/book/btcusd?limit_bids=500&limit_asks=500", "gemini"]
+cryptocom = ["https://api.crypto.com/exchange/v1/public/get-book?instrument_name=BTC_USD&depth=150", "cryptocom"]
+bullish = ["https://api.exchange.bullish.com/trading-api/v1/markets/BTCUSDC/orderbook/hybrid?depth=100", "bullish"]
+lmax = ["https://public-data-api.london-digital.lmax.com/v1/orderbook/btc-usd", "lmax"]
