@@ -45,7 +45,16 @@ def fetch_rtis(user_agent: str, timeout: float = 30.0) -> pl.DataFrame:
 
 
 def proxy_seconds(proxy: pl.DataFrame) -> pl.DataFrame:
+    """One proxy value per second.
+
+    REST-polled rows (with *_lag_ms columns) are stamped by request time. Streaming rows
+    are computed on a fixed clock grid; we keep the one exactly on each second.
+    """
     lag_cols = [c for c in proxy.columns if c.endswith("_lag_ms")]
+    if not lag_cols:
+        p = proxy.filter(pl.col("raw").is_not_null() & (pl.col("calc_ms") % 1000 == 0))
+        return p.select(ts=(pl.col("calc_ms") // 1000).cast(pl.Int64), proxy=pl.col("raw"),
+                        n_used=pl.col("n_used")).unique("ts", keep="last").sort("ts")
     p = proxy.filter(pl.col("raw").is_not_null()).with_columns(
         req_ms=pl.col("calc_ms") - pl.min_horizontal(lag_cols))
     return p.select(ts=(pl.col("req_ms") / 1000).round(0).cast(pl.Int64), proxy=pl.col("raw"),

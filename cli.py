@@ -5,7 +5,8 @@
   pl coverage --product btc-5m --start ... --end ...
   pl record-books --product btc-5m [--duration 3600]
   pl record-brti [--duration 3600]
-  pl validate-brti
+  pl stream-brti [--duration 3600]
+  pl validate-brti [--table brti_proxy_ws]
 """
 
 from __future__ import annotations
@@ -115,6 +116,22 @@ def cmd_record_brti(a: argparse.Namespace, cfg: dict) -> int:
     return 0
 
 
+def cmd_stream_brti(a: argparse.Namespace, cfg: dict) -> int:
+    import json as _json
+
+    from index.stream_recorder import StreamRecorder
+    from recorder.store import Store
+
+    rec = StreamRecorder(cfg, Store(cfg["data"]["root"], "btc-usd", venue="index"),
+                         sample_ms=a.sample_ms)
+    with contextlib.suppress(KeyboardInterrupt):
+        st = asyncio.run(rec.run(a.duration))
+        print(st)
+    for name, h in (rec.last_health or rec.health()).items():
+        print(f"  {name:<10} {_json.dumps(h)}")
+    return 0
+
+
 def cmd_validate_brti(a: argparse.Namespace, cfg: dict) -> int:
     import polars as pl
 
@@ -139,7 +156,7 @@ def cmd_validate_brti(a: argparse.Namespace, cfg: dict) -> int:
         out.parent.mkdir(parents=True, exist_ok=True)
         rtis.write_parquet(out)  # keep every reference pull; the page only holds an hour
         print(f"saved {rtis.height} reference prints to {out}")
-    proxy = store.scan("brti_proxy").collect()
+    proxy = store.scan(a.table).collect()
     lo, hi = rtis["ts"].min(), rtis["ts"].max()
     print(f"reference {rtis.height} prints, {lo} to {hi}")
     proxy = proxy.filter(pl.col("calc_ms").is_between((lo - 5) * 1000, (hi + 5) * 1000))
@@ -206,10 +223,17 @@ def main(argv: list[str] | None = None) -> int:
     rx.add_argument("--env", default="research")
     rx.add_argument("--duration", type=float, help="seconds to run (default: forever)")
     rx.add_argument("-v", "--verbose", action="store_true")
+    sb = sub.add_parser("stream-brti", help="BRTI proxy from streaming WebSocket books")
+    sb.add_argument("--env", default="research")
+    sb.add_argument("--duration", type=float, help="seconds to run (default: forever)")
+    sb.add_argument("--sample-ms", type=int, default=200)
+    sb.add_argument("-v", "--verbose", action="store_true")
     vb = sub.add_parser("validate-brti", help="compare recorded proxy with published BRTI")
     vb.add_argument("--env", default="research")
     vb.add_argument("--page-file", help="saved BRTI page HTML instead of fetching")
     vb.add_argument("--reference", help="saved brti_reference Parquet instead of fetching")
+    vb.add_argument("--table", default="brti_proxy",
+                    help="brti_proxy (REST polling) or brti_proxy_ws (streaming)")
     vb.add_argument("-v", "--verbose", action="store_true")
     v = sub.add_parser("coverage", help="list windows missing from the store")
     _common(v)
@@ -219,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = loader.load(a.env)
     return {"backfill": cmd_backfill, "census": cmd_census, "coverage": cmd_coverage,
             "record-books": cmd_record_books, "record-brti": cmd_record_brti,
-            "validate-brti": cmd_validate_brti}[a.cmd](
+            "validate-brti": cmd_validate_brti, "stream-brti": cmd_stream_brti}[a.cmd](
         a, cfg)
 
 

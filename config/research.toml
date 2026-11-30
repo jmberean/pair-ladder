@@ -70,6 +70,12 @@ trim_frac = 0.01
 precision = 0.01                  # dissemination precision, USD
 keep_within = 0.06                # levels kept per exchange book, fraction from best
 poll_interval_s = 1.0
+# Streaming (pl stream-brti). Crypto.com's WebSocket stops at depth 50 (about 0.05%
+# from mid) and Bitstamp's full-book channel at 100 levels (about 0.4%); both are
+# supplemented beyond the stream's last level by their REST books below.
+ws_cryptocom_depth = 50
+ws_deep_rest = ["cryptocom", "bitstamp"]
+ws_deep_interval_s = 1.0
 
 [brti.exchanges]
 # name = [url, parser]. Public, unauthenticated order-book endpoints.

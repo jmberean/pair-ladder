@@ -49,8 +49,9 @@ uv run pl coverage --product btc-5m --start 2026-11-01T00:00 --end 2026-12-01T00
 uv run pl record-books --product btc-5m --duration 3600
 
 # BRTI proxy from the constituent exchanges, then compare with published BRTI
-uv run pl record-brti --duration 3900
-uv run pl validate-brti
+uv run pl record-brti --duration 3900          # REST polling
+uv run pl stream-brti --duration 3900          # WebSocket books, 200 ms grid
+uv run pl validate-brti --table brti_proxy_ws
 ```
 
 ## Checks against known numbers
