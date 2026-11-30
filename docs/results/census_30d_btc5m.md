@@ -42,15 +42,33 @@ The metadata diff found one rule change: on **2026-11-20 16:15 UTC** the taker f
 | Nov 20 16:15 to Nov 24 | 0.05 | 1,434 | **+0.81c** | [+0.46, +1.17] |
 | Nov 25 to Nov 30 | 0.05 | 1,452 | +0.08c | [-0.40, +0.55] |
 
+### Maker-wallet split, E2 target buckets (plan E2 stop rule: top 10 wallets take all the positive edge while the rest lose)
+
+Ranked by maker shares within each regime. Built one day at a time (`census/wallets.py`). Maker records reconcile with minus the taker records to $0.01 (A) and $0.06 (B).
+
+| | A (fee 0.01) | B (fee 0.05) |
+|---|---|---|
+| Maker wallets | 10,250 | 6,931 |
+| Top 10 by shares | +0.22c, 95% [-0.11, +0.56] | **+0.85c**, 95% [+0.39, +1.30] |
+| Everyone else | **-0.33c**, 95% [-0.62, -0.05] | +0.33c, 95% [+0.02, +0.64] |
+| Concentration flag | **YES** | no |
+
+Weekly blocks counted from each regime's first window (`pl census` now reports these):
+
+| Regime | Blocks (E2 target) | Positive |
+|---|---|---|
+| A | -0.08c, -0.32c, -0.24c | 0 of 3 |
+| B | +0.48c [+0.16, +0.80]; +0.38c [-0.20, +0.99] (partial block, 873 windows) | 2 of 2 |
+
 ## Reading
 
-1. **At the low fee, makers as a group did not earn an edge where a quoter would trade.** Regime A is a STOP by the plan's rule. Two of its three blocks are negative and none is significantly positive.
-2. **At the higher fee, maker edge is positive but not yet stable.** Regime B's 10 days pass the "lower bound above 0" test, but one block carries most of it (+0.81c, then +0.08c), and it has only two blocks so far. By the plan's rule that's EXTEND, not GO.
+1. **At the low fee, makers as a group did not earn an edge where a quoter would trade.** Regime A is a STOP by the plan's rule, and it also trips the concentration rule: the top 10 wallets were slightly positive while everyone else lost significantly. A new, slower maker would most likely sit in "everyone else".
+2. **At the higher fee, maker edge is positive and broader.** Both blocks so far are positive, and the rest of the makers, not only the top 10, earned +0.33c with a lower bound just above zero. It's still EXTEND, not GO: the point estimate is +0.45c against the 0.5c Go bar, and phase 1b needs at least 3 of 4 weekly blocks. Calendar-week splits are less even (+0.81c, then +0.08c), so the result depends on where the blocks fall.
 3. **Near 50c is negative in both regimes.** That's where most of a symmetric quoter's fills land. This matches the review's one-day finding.
 4. **Hypothesis (not established): taker fees matter.** A higher taker fee may deter the fastest, best-informed takers, which would raise maker edge. If so, it matters for Polymarket US: the API taker Theta of 0.0695 is above 0.05, but the 70% API taker rebate running until Dec 31, 2026 brings the net cost down to about 0.021. That is closer to regime A. Effective taker cost should be tracked as a regime variable.
 
 ## Not yet done
 
-- Maker-wallet split for 30 days. It needs about 37M full-feed records, so it should run per week instead of in one load.
+- The main census pass still loads every taker fill in the range: 7 GB peak for 30 days. It should be chunked by day like the wallet split.
 - BTC 15m census.
 - Regime B continues: rerun weekly until it has at least 4 blocks.
