@@ -7,6 +7,7 @@
 
 Results:
 
+- [`results/census_30d_btc5m.md`](results/census_30d_btc5m.md): 30-day maker census, international BTC 5m, split at the Nov 20 fee change.
 - [`results/brti_proxy_validation.md`](results/brti_proxy_validation.md): BRTI proxy against published BRTI (plan B4).
 
 Project conventions for contributors and coding agents are in [`../CLAUDE.md`](../CLAUDE.md).
