@@ -267,29 +267,58 @@ def block_table(tgt: pl.DataFrame, windows: np.ndarray, p: CensusParams,
     return out
 
 
+CELL_KEYS = ["window_start", "regime", "time_bucket", "mny_bucket", "hour_block", "target"]
+
+
+def census_cells(markets: pl.DataFrame, taker: pl.DataFrame, product: Product,
+                 p: CensusParams) -> pl.DataFrame:
+    """Reduce taker fills to per-window bucket totals (at most ~40 rows per window).
+
+    Every census statistic is a sum over fills within (window, bucket), so the cells
+    carry everything the report needs while a month fits in memory. `markets` must be
+    prepared (regime column). Column names match the fill frame (maker_pnl, size), so
+    stat_for and bucket_table work on cells unchanged.
+    """
+    tf = taker_fills(markets, taker, product, p).with_columns(target=target_filter(product, p))
+    return tf.group_by(CELL_KEYS).agg(
+        maker_pnl=pl.col("maker_pnl").sum(),
+        size=pl.col("size").sum(),
+        notional=pl.col("notional").sum(),
+        taker_fee=pl.col("taker_fee").sum(),
+        n_fills=pl.len(),
+    )
+
+
 def run_census(markets: pl.DataFrame, taker: pl.DataFrame, all_: pl.DataFrame | None,
                product: Product, p: CensusParams) -> CensusResult:
-    """Census per rule regime. Regimes are never pooled."""
+    """Census per rule regime from in-memory fills. Regimes are never pooled."""
     markets = prepare_markets(markets.filter(pl.col("up_won").is_not_null()))
-    rng = np.random.default_rng(p.bootstrap_seed)
-    tf_all = taker_fills(markets, taker, product, p)
-    mf_all = maker_fills(markets, all_, taker, product, p) if all_ is not None else None
+    cells = census_cells(markets, taker, product, p)
+    res = run_census_cells(markets, cells, product, p)
+    if all_ is not None:
+        rng = np.random.default_rng(p.bootstrap_seed + 1)
+        mf_all = maker_fills(markets, all_, taker, product, p)
+        for r in res.regimes:
+            mk = markets.filter(pl.col("regime") == r.regime)
+            mf = mf_all.filter(pl.col("regime") == r.regime)
+            r.wallets = wallet_split(mf, mk["window_start"].to_numpy(), product, p, rng)
+            tf_pnl = cells.filter(pl.col("regime") == r.regime)["maker_pnl"].sum()
+            r.maker_minus_taker_pnl = float(mf["maker_pnl"].sum() - tf_pnl)
+    return res
 
+
+def run_census_cells(markets: pl.DataFrame, cells: pl.DataFrame, product: Product,
+                     p: CensusParams) -> CensusResult:
+    """Census per rule regime from census_cells output. `markets` must be prepared."""
+    rng = np.random.default_rng(p.bootstrap_seed)
     out = []
     for regime in markets["regime"].unique(maintain_order=True).to_list():
         mk = markets.filter(pl.col("regime") == regime)
         windows = mk["window_start"].to_numpy()
-        tf = tf_all.filter(pl.col("regime") == regime)
+        tf = cells.filter(pl.col("regime") == regime)
         per_w = _per_window(tf, windows)[0]
-        tgt = tf.filter(target_filter(product, p))
+        tgt = tf.filter(pl.col("target"))
         pre = tf.filter(pl.col("time_bucket") == "pre")
-
-        wallets = recon = None
-        if mf_all is not None:
-            mf = mf_all.filter(pl.col("regime") == regime)
-            wallets = wallet_split(mf, windows, product, p, rng)
-            recon = float(mf["maker_pnl"].sum() - tf["maker_pnl"].sum())
-
         rules = {k: mk[k][0] for k in RULE_FIELDS}
         blocks = block_table(tgt, windows, p, rng)
         out.append(RegimeCensus(
@@ -300,7 +329,7 @@ def run_census(markets: pl.DataFrame, taker: pl.DataFrame, all_: pl.DataFrame | 
             n_windows=len(windows),
             up_wins=int(mk["up_won"].sum()),
             taker_notional=float(tf["notional"].sum()),
-            taker_fills=tf.height,
+            taker_fills=int(tf["n_fills"].sum()),
             est_taker_fees=float(tf["taker_fee"].sum()),
             window_pnl=mean_stat(per_w),
             overall=stat_for(tf, windows, p, rng),
@@ -312,8 +341,8 @@ def run_census(markets: pl.DataFrame, taker: pl.DataFrame, all_: pl.DataFrame | 
                                  p, rng),
             e2=e2_decision(stat_for(tgt, windows, p, rng), p),
             e8_pre=stat_for(pre, windows, p, rng) if pre.height else None,
-            wallets=wallets,
-            maker_minus_taker_pnl=recon,
+            wallets=None,
+            maker_minus_taker_pnl=None,
             blocks=blocks,
             blocks_positive=sum(1 for _, b in blocks if b.edge_c > 0),
         ))

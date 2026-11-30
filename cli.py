@@ -169,27 +169,32 @@ def cmd_validate_brti(a: argparse.Namespace, cfg: dict) -> int:
 
 
 def cmd_census(a: argparse.Namespace, cfg: dict) -> int:
-    from census.maker_census import CensusParams, run_census
+    from census.maker_census import CensusParams
     from census.report import format_result, to_json
     from recorder.store import Store
 
     prod = loader.product(cfg, a.product)
     store = Store(cfg["data"]["root"], prod.name)
     s, e = _ts(a.start), _ts(a.end)
+    import numpy as np
+    import polars as pl
+
+    from census.maker_census import census_cells, prepare_markets, run_census_cells
+    from census.wallets import day_ranges, wallet_split_chunked
+
     params = CensusParams.from_config(cfg)
     markets = store.load("markets", s, e)
-    taker = store.load("trades_taker", s, e)
     expected = len(prod.window_starts(s, e))
-    # Wallet split runs day by day so a month never loads ~40M full-feed rows at once.
-    res = run_census(markets, taker, None, prod, params)
+    pm = prepare_markets(markets.filter(pl.col("up_won").is_not_null()))
+    # Fills are reduced to per-window bucket totals one UTC day at a time, so a month
+    # of fills is never held in memory at once.
+    cells = []
+    for lo, hi in day_ranges(s, e):
+        mk_day = pm.filter(pl.col("window_start").is_between(lo, hi - 1))
+        if mk_day.height:
+            cells.append(census_cells(mk_day, store.load("trades_taker", lo, hi), prod, params))
+    res = run_census_cells(pm, pl.concat(cells), prod, params)
     if not a.no_wallets:
-        import numpy as np
-        import polars as pl
-
-        from census.maker_census import prepare_markets
-        from census.wallets import wallet_split_chunked
-
-        pm = prepare_markets(markets.filter(pl.col("up_won").is_not_null()))
         rng = np.random.default_rng(params.bootstrap_seed + 1)
         for r in res.regimes:
             r.wallets, r.maker_minus_taker_pnl = wallet_split_chunked(

@@ -134,3 +134,24 @@ def test_weekly_blocks(btc5m, params):
     r = res.regimes[0]
     assert len(r.blocks) == 1 and r.blocks[0][0].endswith("+4w")
     assert r.blocks_positive == int(r.blocks[0][1].edge_c > 0)
+
+
+def test_cells_built_per_day_equal_cells_built_at_once(btc5m, params):
+    from census.maker_census import census_cells, prepare_markets, run_census_cells
+
+    markets, tk, _ = _two_day_data()
+    p = dataclasses.replace(params, bootstrap_reps=0)
+    pm = prepare_markets(markets)
+    whole = run_census_cells(pm, census_cells(pm, tk, btc5m, p), btc5m, p).regimes[0]
+    parts = []
+    for lo, hi in ((0, 86400), (86400, 2 * 86400)):
+        mk = pm.filter(pl.col("window_start").is_between(lo, hi - 1))
+        parts.append(census_cells(mk, tk.filter(pl.col("window_start").is_between(lo, hi - 1)),
+                                  btc5m, p))
+    split = run_census_cells(pm, pl.concat(parts), btc5m, p).regimes[0]
+    for x, y in [(split.overall, whole.overall), *[(a[1], b[1]) for a, b in
+                                                    zip(split.by_time, whole.by_time,
+                                                        strict=True)]]:
+        assert (x.n_windows, x.shares) == (y.n_windows, y.shares)
+        assert x.pnl == pytest.approx(y.pnl) and x.edge_c == pytest.approx(y.edge_c)
+    assert split.taker_fills == whole.taker_fills == 4

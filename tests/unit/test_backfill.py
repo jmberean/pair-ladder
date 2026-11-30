@@ -106,3 +106,13 @@ def test_store_write_is_atomic_and_load_filters(tmp_path):
     assert store.load("markets", 300, 600)["window_start"].to_list() == [300]
     with pytest.raises(FileNotFoundError):
         store.load("trades_all")
+
+
+def test_load_reads_only_files_in_range(tmp_path):
+    store = Store(tmp_path, "p")
+    for ws in (0, 300, 86400 * 3):
+        store.write("trades_taker", ws, pl.DataFrame({"window_start": [ws]}))
+    assert [f.stem for f in store.files("trades_taker", 300, 86400)] == ["300"]
+    assert store.load("trades_taker", 0, 301)["window_start"].to_list() == [0, 300]
+    with pytest.raises(FileNotFoundError):
+        store.load("trades_taker", 600, 900)

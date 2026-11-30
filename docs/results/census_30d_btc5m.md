@@ -69,6 +69,6 @@ Weekly blocks counted from each regime's first window (`pl census` now reports t
 
 ## Not yet done
 
-- The main census pass still loads every taker fill in the range: 7 GB peak for 30 days. It should be chunked by day like the wallet split.
+- Memory: the census now reduces fills to per-window bucket totals one day at a time, and `Store.load` reads only the files in range. Peak memory is 2.9 GB for 1 day, 3.5 GB for 7 days and 5.4 GB for 30 days (it was 7 GB). Most of the remainder is one busy day's maker-record join in the wallet pass.
 - BTC 15m census.
 - Regime B continues: rerun weekly until it has at least 4 blocks.

@@ -14,6 +14,7 @@ from pathlib import Path
 import polars as pl
 
 TABLES = ("markets", "trades_taker", "trades_all")
+PER_WINDOW_TABLES = frozenset(TABLES)
 
 TRADE_SCHEMA = {
     "transaction_hash": pl.String,
@@ -57,17 +58,44 @@ class Store:
         self.write("trades_all", window_start, pl.DataFrame(all_, schema=TRADE_SCHEMA))
         self.write("markets", window_start, pl.DataFrame([market]))
 
-    def scan(self, table: str) -> pl.LazyFrame:
-        files = sorted((self.base / table).glob("date=*/*.parquet"))
+    def files(self, table: str, start_ts: int | None = None, end_ts: int | None = None
+              ) -> list[Path]:
+        """Files of a table, optionally only those whose window lies in [start, end).
+
+        Per-window tables are named <window_start>.parquet, so the range is applied to
+        file names before anything is read. Other tables (live recorders) are named by
+        first receive time in ms and are selected by date partition only.
+        """
+        root = self.base / table
+        if start_ts is None and end_ts is None:
+            return sorted(root.glob("date=*/*.parquet"))
+        lo = start_ts if start_ts is not None else 0
+        hi = end_ts if end_ts is not None else 2**62
+        out = []
+        for d in sorted(root.glob("date=*")):
+            day = int(datetime.strptime(d.name[5:], "%Y-%m-%d").replace(tzinfo=UTC).timestamp())
+            if day + 86400 <= lo or day >= hi:
+                continue
+            for f in sorted(d.glob("*.parquet")):
+                stem = f.stem
+                if table in PER_WINDOW_TABLES and stem.isdigit() and not lo <= int(stem) < hi:
+                    continue
+                out.append(f)
+        return out
+
+    def scan(self, table: str, start_ts: int | None = None, end_ts: int | None = None
+             ) -> pl.LazyFrame:
+        files = self.files(table, start_ts, end_ts)
         if not files:
-            raise FileNotFoundError(f"no {table} data under {self.base}")
+            raise FileNotFoundError(f"no {table} data under {self.base} in range")
         return pl.scan_parquet(files)
 
     def load(self, table: str, start_ts: int | None = None, end_ts: int | None = None
              ) -> pl.DataFrame:
-        lf = self.scan(table)
-        if start_ts is not None:
-            lf = lf.filter(pl.col("window_start") >= start_ts)
-        if end_ts is not None:
-            lf = lf.filter(pl.col("window_start") < end_ts)
+        lf = self.scan(table, start_ts, end_ts)
+        if table in PER_WINDOW_TABLES:
+            if start_ts is not None:
+                lf = lf.filter(pl.col("window_start") >= start_ts)
+            if end_ts is not None:
+                lf = lf.filter(pl.col("window_start") < end_ts)
         return lf.collect()
