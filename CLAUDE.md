@@ -24,8 +24,8 @@ Tick is not a regime field for international data: Gamma's `orderPriceMinTickSiz
 
 Data API v2 `taker_only=false` records carry no maker/taker flag. Maker records are all records minus taker records (a multiset on tx hash, wallet, token, side, size, price). The census checks that maker P&L equals minus taker P&L.
 
-- `plan_v2.md` is the source of truth: the design for an automated maker on Polymarket US BTC Up/Down markets. Its Appendix A maps each review issue to the section that addresses it. Section 18 lists v1 ideas that were removed on purpose, so don't bring them back without a new argument.
-- `Pair Ladder v2 Adversarial Review.md` is the evidence behind the plan, which was rewritten after it. Issue numbers (#1 to #33), source tags ([S1] to [S40]) and experiment numbers in the plan refer to this file. Sections that help when writing code:
+- `docs/plan_v2.md` is the source of truth: the design for an automated maker on Polymarket US BTC Up/Down markets. Its Appendix A maps each review issue to the section that addresses it. Section 18 lists v1 ideas that were removed on purpose, so don't bring them back without a new argument.
+- `docs/Pair Ladder v2 Adversarial Review.md` is the evidence behind the plan, which was rewritten after it. Issue numbers (#1 to #33), source tags ([S1] to [S40]) and experiment numbers in the plan refer to this file. Sections that help when writing code:
   - 0b and 0c: verified claims and market data findings (one mirrored book, spreads and depth, the one-day maker census).
   - 3: formula audit (F1 to F24) with worked numbers. Use these as test cases for `model/` and `risk/`.
   - Appendix A: public international endpoints (Gamma, CLOB `/book` and `/books`, Data API `/v2/trades` with `taker_only=false`; v1 returns 410) and the census logic in JavaScript. It is the starting point for `venues/pm_intl_ro/` and `census/`.

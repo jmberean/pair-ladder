@@ -4,11 +4,11 @@
 
 Research pipeline for a possible maker-only quoting strategy on Polymarket US Bitcoin Up/Down markets.
 
-**Status: research only.** This repository contains no trading, order, signing or wallet code, and none will be added until the research gates in [`plan_v2.md`](plan_v2.md) pass. Nothing here is investment advice.
+**Status: research only.** This repository contains no trading, order, signing or wallet code, and none will be added until the research gates in [`docs/plan_v2.md`](docs/plan_v2.md) pass. Nothing here is investment advice.
 
 ## What it does
 
-The plan ([`plan_v2.md`](plan_v2.md)) asks one question before any trading code gets written: do passive quotes at the touch earn more spread than they lose to adverse selection? The evidence behind the plan is in [`Pair Ladder v2 Adversarial Review.md`](Pair%20Ladder%20v2%20Adversarial%20Review.md). This repo builds the tools to answer that question from public data.
+The plan ([`docs/plan_v2.md`](docs/plan_v2.md)) asks one question before any trading code gets written: do passive quotes at the touch earn more spread than they lose to adverse selection? The evidence behind the plan is in [`docs/Pair Ladder v2 Adversarial Review.md`](docs/Pair%20Ladder%20v2%20Adversarial%20Review.md). This repo builds the tools to answer that question from public data.
 
 | Module | Purpose |
 |---|---|
@@ -78,6 +78,7 @@ index/       BRTI proxy, exchange parsers, recorder, validation
 ledger/      fees
 analytics/   power calculations
 tests/       unit tests and fixtures
+docs/        plan and adversarial review
 cli.py       `pl` entry point
 ```
 

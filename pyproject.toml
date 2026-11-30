@@ -1,7 +1,7 @@
 [project]
 name = "pair-ladder"
 version = "0.1.0"
-description = "Research pipeline and (later) maker for Polymarket US BTC Up/Down markets. See plan_v2.md."
+description = "Research pipeline and (later) maker for Polymarket US BTC Up/Down markets. See docs/plan_v2.md."
 requires-python = ">=3.12,<3.13"
 license = "MIT"
 license-files = ["LICENSE"]
