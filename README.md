@@ -4,7 +4,7 @@
 
 Research pipeline for a possible maker-only quoting strategy on Polymarket US Bitcoin Up/Down markets.
 
-**Status: research only.** This repository contains no trading, order, signing or wallet code, and none will be added until the research gates in [`docs/plan_v2.md`](docs/plan_v2.md) pass. Nothing here is investment advice.
+**Status: research, plus a $10 plumbing test.** The strategy itself waits on the research gates in [`docs/plan_v2.md`](docs/plan_v2.md). The one exception is a capped live test on Polymarket US that proves the order path end to end; its worst-case loss is limited to $10 ([`docs/mvp_live_us.md`](docs/mvp_live_us.md)). Nothing here is investment advice.
 
 ## What it does
 
@@ -18,6 +18,9 @@ The plan ([`docs/plan_v2.md`](docs/plan_v2.md)) asks one question before any tra
 | `census/` | Maker census: maker P&L per contract by time in window, distance from 50c and hour, with window-clustered confidence intervals, the E2/E8 decision readouts and a maker-wallet split. |
 | `model/` | Exact fair value of Up on the venue's discrete sampling grid (plan section 7.3), plus continuous-averaging formulas as checks. |
 | `index/` | BRTI proxy: the CME CF Real Time Index methodology (v17.0) applied to the public order books of the 7 constituent exchanges, with a recorder and validation against published BRTI. |
+| `venues/pm_us/` | Polymarket US client for the $10 MVP: Ed25519 request signing, keys from the macOS Keychain, orders mapped from Up terms, private WebSocket, lifecycle probes. |
+| `risk/guard.py` | Pre-trade guard: worst-case loss budget, size, position and open-order caps, kill file. |
+| `strategy/mvp_maker.py` | Join-the-touch maker that exercises the plumbing; no fair value. |
 | `ledger/fees.py` | Taker fees from market metadata; Polymarket US cent rounding (banker's). |
 | `analytics/power.py` | Window counts needed to detect a given edge. |
 
@@ -52,6 +55,11 @@ uv run pl record-books --product btc-5m --duration 3600
 uv run pl record-brti --duration 3900          # REST polling
 uv run pl stream-brti --duration 3900          # WebSocket books, 200 ms grid
 uv run pl validate-brti --table brti_proxy_ws
+
+# Polymarket US $10 MVP (docs/mvp_live_us.md); key in macOS Keychain
+uv run pl us-check --public                    # market data only, no key
+uv run pl us-probe --live                      # post-only lifecycle probes
+uv run pl us-maker --live --duration 900
 ```
 
 ## Checks against known numbers

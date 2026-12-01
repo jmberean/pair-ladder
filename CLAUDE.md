@@ -15,6 +15,7 @@ Commands (uv, Python 3.12; parameters in `config/research.toml`):
 - `uv run pl record-brti [--duration 3600]`: BRTI proxy (`index/brti.py`) from the 7 constituent exchanges' public books, written to `data/index/btc-usd/`. Every 60 s it also saves trimmed books, so the calculation can be re-run later.
 - `uv run pl stream-brti [--duration 3600]`: the same proxy from the exchanges' public WebSocket books (`index/ws_feeds.py`), computed every 200 ms on the clock grid, into `brti_proxy_ws`. Crypto.com and Bitstamp streams are shallower than the index needs and get REST books for levels beyond the stream. Each feed resyncs on a sequence gap or a bad checksum.
 - `uv run pl validate-brti [--table brti_proxy_ws] [--page-file f.html | --reference ref.parquet]`: compare the recorded proxy with the ~1 h of one-second BRTI prints on the public CF Benchmarks page (saved to `brti_reference/` on each pull). B4 rule: error sd at most 0.5 bp; the streaming proxy passed at 0.297 bp over one hour (docs/results/brti_proxy_validation.md, run 3). The page is a validation aid, not a licensed feed: nothing live may depend on it, and fetch it rarely.
+- `uv run pl us-check [--public]`, `pl us-probe --live`, `pl us-maker --live [--duration 900]`: Polymarket US $10 MVP (env `live_us`). See `docs/mvp_live_us.md`.
 - `uv run pl record-books --product btc-5m [--duration 3600]`: 1 s snapshots of the Up book for every active market into `books/`. Long-running; belongs on a server for Phase 1.
 
 Backfill runs one UTC day at a time, newest first, and ends with a request/429/slow-down summary. Census on the review's day (2026-11-29T16:25 to 2026-11-30T16:25) matches the review exactly; use it as a regression check.
@@ -35,7 +36,7 @@ Data API v2 `taker_only=false` records carry no maker/taker flag. Maker records 
 
 ## Order of work
 
-The plan is gated: research comes before any quoting code (section 11, experiments E1 to E10; section 12, phases 0 to 6). Don't write quoter, exit manager or live gateway code until the gates before it pass. Expected build order: data layer, recorder and metadata monitor (Phase 1), census analytics (1b), fair value model (2), backtester (3), then paper and live. Section 13 lists the kill criteria that stop the project.
+The plan is gated: research comes before any quoting code (section 11, experiments E1 to E10; section 12, phases 0 to 6). Don't write quoter, exit manager or live gateway code until the gates before it pass. **One agreed exception (2026-11-30): the $10 plumbing MVP** (`docs/mvp_live_us.md`): `venues/pm_us/` (client, Ed25519 auth, private WebSocket, probes), `risk/guard.py` and `strategy/mvp_maker.py`, a join-the-touch maker on BTC Up/Down with a $10 worst-case loss cap. Keep it within those caps; raising them, adding a fair value quoter or an exit manager still waits for the gates. Every order goes through the guard; `UsClient` refuses to send without one. Creates and modifies are never retried blindly (`OrderStateUnknown` means reconcile first). Credentials live only in the macOS Keychain (`[us.keychain]` in `config/live_us.toml`). Expected build order: data layer, recorder and metadata monitor (Phase 1), census analytics (1b), fair value model (2), backtester (3), then paper and live. Section 13 lists the kill criteria that stop the project.
 
 ## Planned stack and layout (section 14)
 

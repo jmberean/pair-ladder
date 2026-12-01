@@ -7,6 +7,9 @@
   pl record-brti [--duration 3600]
   pl stream-brti [--duration 3600]
   pl validate-brti [--table brti_proxy_ws]
+  pl us-check [--public]           Polymarket US: read-only account and market check
+  pl us-probe --live               Polymarket US: post-only order lifecycle probes
+  pl us-maker --live [--duration]  Polymarket US: $10-capped plumbing maker on BTC 5m
 """
 
 from __future__ import annotations
@@ -222,6 +225,80 @@ def cmd_coverage(a: argparse.Namespace, cfg: dict) -> int:
     return 0 if not missing else 1
 
 
+def _us_client(cfg: dict, keyed: bool):
+    from risk.guard import Caps, Guard
+    from venues.pm_us.auth import load_signer
+    from venues.pm_us.client import UsClient, UsSettings
+
+    guard = Guard(Caps.from_config(cfg), cfg["us"]["short_price_convention"])
+    signer = load_signer(cfg) if keyed else None
+    return UsClient(UsSettings.from_config(cfg), signer, guard.check), guard
+
+
+def cmd_us_check(a: argparse.Namespace, cfg: dict) -> int:
+    import json
+
+    from venues.pm_us.probe import check
+
+    async def go() -> dict:
+        client, _ = _us_client(cfg, keyed=not a.public)
+        async with client:
+            return await check(client, cfg["maker"]["asset"], cfg["maker"]["horizon"])
+
+    print(json.dumps(asyncio.run(go()), indent=2, default=str))
+    return 0
+
+
+def cmd_us_probe(a: argparse.Namespace, cfg: dict) -> int:
+    from venues.pm_us.probe import probe
+
+    if not a.live:
+        print("us-probe places real (post-only, far from the touch) orders on Polymarket US."
+              "\nRe-run with --live to proceed.")
+        return 2
+
+    async def go():
+        client, guard = _us_client(cfg, keyed=True)
+        async with client:
+            return await probe(client, guard, cfg, Path(cfg["data_root"]) / "probes")
+
+    rep = asyncio.run(go())
+    print(f"market {rep.market}")
+    for st in rep.steps:
+        mark = {True: "ok  ", False: "FAIL", None: "--  "}[st.ok]
+        ms = f"{st.ms:7.1f} ms" if st.ms is not None else " " * 10
+        print(f"  {mark} {ms}  {st.name}")
+    for k in ("abort", "post_only_honoured", "short_price_convention", "ws_error",
+              "ws_heartbeats"):
+        if k in rep.findings:
+            print(f"  {k}: {rep.findings[k]}")
+    print(f"  ws messages: {len(rep.findings.get('ws_messages', []))}; report saved under "
+          f"{cfg['data_root']}/probes/")
+    return 0 if all(st.ok is not False for st in rep.steps) else 1
+
+
+def cmd_us_maker(a: argparse.Namespace, cfg: dict) -> int:
+    import json
+
+    from strategy.mvp_maker import EventLog, Maker, MakerParams
+
+    if not a.live:
+        print("us-maker quotes real money on Polymarket US (hard cap: "
+              f"${cfg['guard']['max_loss_usd']:.2f} worst case). Re-run with --live.")
+        return 2
+
+    async def go() -> dict:
+        client, guard = _us_client(cfg, keyed=True)
+        async with client:
+            m = Maker(client, guard, MakerParams.from_config(cfg),
+                      cfg["us"]["short_price_convention"], EventLog(Path(cfg["data_root"])))
+            return await m.run(a.duration)
+
+    with contextlib.suppress(KeyboardInterrupt):
+        print(json.dumps(asyncio.run(go()), indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="pl")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -255,13 +332,27 @@ def main(argv: list[str] | None = None) -> int:
     vb.add_argument("-v", "--verbose", action="store_true")
     v = sub.add_parser("coverage", help="list windows missing from the store")
     _common(v)
+    uc = sub.add_parser("us-check", help="Polymarket US read-only check")
+    uc.add_argument("--env", default="live_us")
+    uc.add_argument("--public", action="store_true", help="market data only, no key")
+    uc.add_argument("-v", "--verbose", action="store_true")
+    up = sub.add_parser("us-probe", help="Polymarket US post-only order lifecycle probes")
+    up.add_argument("--env", default="live_us")
+    up.add_argument("--live", action="store_true", help="required: places real orders")
+    up.add_argument("-v", "--verbose", action="store_true")
+    um = sub.add_parser("us-maker", help="Polymarket US $10-capped plumbing maker")
+    um.add_argument("--env", default="live_us")
+    um.add_argument("--live", action="store_true", help="required: trades real money")
+    um.add_argument("--duration", type=float, help="seconds to run (default: until killed)")
+    um.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = loader.load(a.env)
     return {"backfill": cmd_backfill, "census": cmd_census, "coverage": cmd_coverage,
             "record-books": cmd_record_books, "record-brti": cmd_record_brti,
-            "validate-brti": cmd_validate_brti, "stream-brti": cmd_stream_brti}[a.cmd](
+            "validate-brti": cmd_validate_brti, "stream-brti": cmd_stream_brti,
+            "us-check": cmd_us_check, "us-probe": cmd_us_probe, "us-maker": cmd_us_maker}[a.cmd](
         a, cfg)
 
 

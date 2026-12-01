@@ -1,0 +1,55 @@
+# Polymarket US, $10 plumbing MVP (environment "live_us").
+# Exception to the plan's gate order, agreed 2026-11-30: a capped live test that proves
+# auth, orders, cancels, streams, fills, settlement and the ledger. It is not Phase 5
+# and its P&L is not evidence for or against the strategy.
+#
+# Credentials are never stored here. They live in the macOS Keychain under the
+# services named in [us.keychain]; see README "Polymarket US credentials".
+
+data_root = "data/live_us"
+
+[us]
+api_base = "https://api.polymarket.us"          # keyed REST
+gateway_base = "https://gateway.polymarket.us"  # public market data
+ws_base = "wss://api.polymarket.us"
+# Docs disagree: 25 req/s shared (rate-limits page) or 20 req/s per key (changelog).
+# Stay well under both.
+requests_per_second = 10.0
+max_concurrency = 4
+timeout_s = 10.0
+max_retries = 3            # GETs and cancels only; creates and modifies are never retried
+user_agent = "pair-ladder/0.1 (research)"
+# Price sent with BUY_SHORT/SELL_SHORT: "yes" (Up price) or "no" (1 - Up price).
+# Docs contradict each other; `pl us-probe` checks it with /v1/order/preview.
+short_price_convention = "unverified"
+
+[us.keychain]
+account = "pair-ladder"
+key_id_service = "pair-ladder.pm-us.prod.key-id"
+secret_service = "pair-ladder.pm-us.prod.secret"
+
+# Hard caps, checked before every order. Worst-case loss counts every resting order as
+# filled (plan 7.6): a long of q at p can lose q*p, a short q*(1-p).
+[guard]
+max_loss_usd = 10.0            # worst-case loss over positions plus resting orders
+max_order_contracts = 5.0
+max_position_contracts = 10.0  # absolute net position per market
+max_open_orders = 4
+allowed_slug_prefixes = ["cpc-btc-updown-"]
+kill_file = "data/live_us/KILL"   # if this file exists, cancel all and stop
+
+[probe]
+# Far from the touch so a probe order cannot fill.
+far_bid = 0.02
+contracts = 1.0
+
+[maker]
+horizon = "5m"
+asset = "btc"
+contracts = 1.0          # per quote
+min_seconds_left = 60    # stop quoting this close to the window's end
+min_seconds_after_open = 20
+requote_interval_s = 1.0
+edge_ticks = 0           # 0 = join the touch; never cross (post-only)
+max_spread_ticks = 10    # skip a book wider than this
+max_abs_moneyness = 0.30 # quote only while 0.2 < mid < 0.8
