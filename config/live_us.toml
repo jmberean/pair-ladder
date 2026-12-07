@@ -114,7 +114,10 @@ c0 = 0.005                    # base half-spread (0.5c)
 c1 = 1.5                      # latency-term multiplier
 c2 = 0.0                      # toxicity weight: 0 until a signal passes E7
 our_reaction_p95_s = 0.15     # spot event to cancel ack, New York (E4)
-theta = 0.5                   # requote when fair moves more than theta x h
+theta = 1.5                   # requote when fair moves more than theta x h. Was 0.5: Dec 7 live
+                              # run 2, fair moved ~1c per 0.7 s (p90 3c) with h ~3c, so quotes
+                              # lived ~0.3 s and the account hit 429s on /v1/orders/open
+chase_touch = false           # keep a safe quote someone improved on (81 of 82 were, Dec 7 run 2)
 size = 1.0                    # contracts per quote
 q_max = 10.0                  # contracts per market (guard: 10)
 late_zone_s = 15.0            # no quotes in the last 15 s with p in 0.2..0.8
@@ -129,7 +132,7 @@ model_weight = 0.0
 vol_model = "har5"
 sigma_cap_bp = 20.0
 use_kalman_nowcast = true
-min_requote_ms = 200.0
+min_requote_ms = 1500.0       # was 200; per-side placement cooldown (Dec 7 run 2 churn)
 d_max_usd_per_bp = 1.0
 v_max_usd = 5.0
 l_w_usd = 5.0                 # worst-case loss per window: blocks the adding side; kill switch 14 stops the window

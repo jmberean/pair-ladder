@@ -575,6 +575,7 @@ def simulate_requotes(
                 h=h,
                 theta=params.theta,
                 others_best=others_best,
+                chase_touch=params.chase_touch,
             ):
                 continue
 
@@ -1360,6 +1361,7 @@ def benchmark_internal_spans(
                 h=h,
                 theta=params.theta,
                 others_best=ob,
+                chase_touch=params.chase_touch,
             )
 
     quoter_bench = _make_span_bench("quoter_decision", _time_calls(_run_quoter, n),

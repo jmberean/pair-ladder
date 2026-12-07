@@ -1446,7 +1446,8 @@ class LiveApp:
                     and keep_resting(o.side, o.price, want.price, p_fair=d.fair.p,
                                      p_at_quote=o.p_at_quote, r=d.r, h=d.h,
                                      theta=self.p.theta, others_best=others,
-                                     throttled=d.throttle)):
+                                     throttled=d.throttle,
+                                     chase_touch=self.p.chase_touch)):
                 keep.add(o.side)
                 if d.throttle and abs(o.price - want.price) > 1e-9:
                     self.stats["throttled"] += 1

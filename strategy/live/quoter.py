@@ -8,7 +8,8 @@
 "Others' best" leaves out our own resting size, so we never improve on ourselves, and
 the clamps keep every quote post-only safe (never at or through the opposite touch).
 A resting quote is kept (queue position) unless fair moved more than theta x h since it
-was placed, it sits on the wrong side of r (within h/2), or it fell behind the touch.
+was placed or it sits on the wrong side of r (within h/2). With `chase_touch` it is also
+cancelled when it fell behind the touch (someone improved on it).
 """
 
 from __future__ import annotations
@@ -88,12 +89,18 @@ def target_quotes(p: LiveParams, p_fair: float, h: float, q: float, book: Book,
 
 def keep_resting(side: str, price: float, want: float | None, *, p_fair: float,
                  p_at_quote: float, r: float, h: float, theta: float,
-                 others_best: float | None, throttled: bool = False) -> bool:
+                 others_best: float | None, throttled: bool = False,
+                 chase_touch: bool = True) -> bool:
     """Keep a resting quote instead of cancel-replacing it (queue position matters).
 
     `throttled` (rate headroom low, kill switch 8) skips the requotes that are only price
     drift: a quote still on the safe side of r and behind no one stays, whatever its price.
-    It does not keep a quote that is no longer wanted at all."""
+    It does not keep a quote that is no longer wanted at all.
+
+    `chase_touch` False keeps a safe quote that someone improved on, resting behind the
+    touch (plan 7.4 allows "at or behind"). Dec 7 live run 2: another maker improved on 81
+    of our 82 quotes within milliseconds, so chasing the touch cancel-replaced every quote
+    after ~0.3 s and ran the account into 429s."""
     if want is None:
         return False
     if not throttled:
@@ -102,5 +109,9 @@ def keep_resting(side: str, price: float, want: float | None, *, p_fair: float,
         if abs(p_fair - p_at_quote) > theta * h:
             return False
     if side == "bid":
-        return price <= r - h / 2 + 1e-9 and others_best is not None and price >= others_best
-    return price >= r + h / 2 - 1e-9 and others_best is not None and price <= others_best
+        safe = price <= r - h / 2 + 1e-9
+        at_touch = others_best is not None and price >= others_best
+    else:
+        safe = price >= r + h / 2 - 1e-9
+        at_touch = others_best is not None and price <= others_best
+    return safe and (at_touch or not chase_touch)

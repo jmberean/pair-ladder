@@ -68,6 +68,32 @@ def test_keep_resting_rules():
                             **{**kw, "p_fair": 0.52})                      # fair moved > theta h
 
 
+def test_keep_resting_without_chase_keeps_a_safe_quote_behind_the_touch():
+    """Dec 7 live run 2: someone improved on 81 of 82 quotes; chasing churned into 429s."""
+    kw = dict(p_fair=0.50, p_at_quote=0.50, r=0.50, h=0.02, theta=0.5, chase_touch=False)
+    assert keep_resting("bid", 0.46, 0.48, others_best=0.47, **kw)        # behind: kept
+    assert keep_resting("ask", 0.54, 0.52, others_best=0.53, **kw)
+    assert keep_resting("bid", 0.46, 0.48, others_best=None, **kw)        # alone on the side
+    assert not keep_resting("bid", 0.495, 0.47, others_best=0.47, **kw)   # wrong side of r
+    assert not keep_resting("ask", 0.505, 0.53, others_best=0.53, **kw)
+    assert not keep_resting("bid", 0.46, 0.45, others_best=0.47,
+                            **{**kw, "p_fair": 0.52})                      # fair moved > theta h
+    assert not keep_resting("bid", 0.46, None, others_best=0.47, **kw)    # no longer wanted
+
+
+def test_live_config_does_not_chase_the_touch_and_requotes_less():
+    import tomllib
+    from pathlib import Path
+
+    from strategy.live.params import LiveParams
+    cfg = tomllib.loads((Path(__file__).parents[2] / "config" / "live_us.toml").read_text())
+    p = LiveParams.from_config(cfg)
+    assert p.chase_touch is False
+    assert p.theta >= 1.5
+    assert p.min_requote_ms >= 1500.0
+    assert LiveParams().chase_touch is True   # research default unchanged
+
+
 def test_no_quote_rules():
     base = dict(start=1000.0, end=1300.0, p_fair=0.75, mid=0.75, delta_c_per_bp=1.0,
                 sigma_bp=0.7, h=0.01, nowcast_ok=True)
@@ -180,7 +206,7 @@ def test_live_params_defaults_and_live_us_config():
     assert live.vol_model == "har5"
     assert live.use_kalman_nowcast is True
     assert live.sigma_cap_bp == 20.0
-    assert live.min_requote_ms == 200.0
+    assert live.min_requote_ms == 1500.0   # Dec 7 live run 2 churn
 
     with pytest.raises(ValueError, match="vol_model"):
         LiveParams(vol_model="garch")

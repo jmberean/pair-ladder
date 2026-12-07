@@ -76,7 +76,8 @@ budget bounds the session's loss without tracking cost basis.
 - ~~Short-side price convention~~ **Settled Dec 7, 2026: "yes" (the Up price).** Run
   `20261207T151029Z-99286`, Up book 0.91/0.92: post-only BUY_SHORT at 0.97 rested (echoed
   as SELL, OUTCOME_SIDE_NO), at 0.03 rejected. `[us] short_price_convention = "yes"`.
-- Whether resting bids reduce `currentBalance`. The guard is conservative either way.
+- ~~Whether resting bids reduce `currentBalance`~~ **Settled Dec 7, 2026: they do not**
+  (run `20261207T151459Z-356`: balance unchanged with a 26c bid resting).
 - Sign of `netPositionDecimal` for a short: negative per the portfolio overview and the
   v2 orders overview ("A NO holding has a negative `netPositionDecimal`"). Confirm on
   the first short fill.
@@ -95,7 +96,10 @@ budget bounds the session's loss without tracking cost basis.
   its `cumQuantity` counts as a fill. Expiries and venue cancels, as in a halt, are
   not fills.
 - Private WebSocket message format (the docs mix camelCase and snake_case).
-- Rate limit: 20 or 25 req/s. The client runs at 10.
+- Rate limit: 20 or 25 req/s per the docs. The client runs at 10. **Dec 7, 2026: Cloudflare
+  returned 429 "Error 1015" on `GET /v1/orders/open` after about 345 requests in 60 s (5.7
+  req/s) and about 100 in 10 s** (`docs/results/pilot_live_20261207.md`). Window and scope
+  (per key or per IP) still VERIFY; plan on about 5 req/s sustained.
 - Markets WebSocket (`pl us-record`). Settled on the first live run (2026-12-06, 407
   prints, 878 book frames): camelCase subscribe with string enums works; trade price is
   the Up price for every intent and `side` is the Up-book side (maker and taker always

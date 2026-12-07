@@ -26,6 +26,7 @@ class LiveParams:
     competitor_reaction_s: float = 0.01
     venue_taker_delay_s: float = 0.0
     theta: float = 0.5                  # requote when fair moves more than theta x h
+    chase_touch: bool = True            # cancel a resting quote someone improved on (7.4)
     size: float = 1.0                   # contracts per quote
     q_max: float = 10.0                 # contracts per market
     min_seconds_after_open: float = 3.0

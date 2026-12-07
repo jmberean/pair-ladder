@@ -921,6 +921,7 @@ def simulate_window(
                     h=h,
                     theta=p.theta,
                     others_best=others_best,
+                    chase_touch=p.chase_touch,
                 ):
                     send_cancel(o, t_ms)
 
