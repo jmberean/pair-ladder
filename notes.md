@@ -6,6 +6,38 @@ date and a pointer to the evidence. When an entry turns out wrong, strike it thr
 say what replaced it. Longer write-ups live in `docs/results/`; the plan's status table
 tracks state, this file tracks knowledge.
 
+## Handoff (2026-12-07, ~16:40 UTC)
+
+**Where we are.** Four short live pilot runs today on BTC 5m under the $10 guard: 12 fills, P&L
+-$0.18, cash $34.8236, account flat with no open orders. Mechanically sound after six live-found
+fixes (expiry-check lag, quote churn, rate limit, cancel-all race, short-margin cash, halt vs
+flatten). Profitability unknown: too few fills; 5 s markouts lean negative (adverse selection in
+trends). Branch `pre-pilot-audit`, 14 commits ahead of `main`, not pushed. All 758 unit tests
+and 71 fault drills pass.
+
+**Next, in order.**
+1. A 1-hour live run to get fills:
+   `caffeinate -dims uv run pl us-live --live --duration 3600 --ui-port 8765 --flatten-on-stop`
+   (no clock step needed now: chrony). Watch it with `python3 -u ops/watch/watch_live.py`
+   (fills, rejects, latched halts, crashes; K1/K3 noise only in a 2-min heartbeat) and
+   `python3 -u ops/watch/watch_rate.py` (requests/s per minute, any 429). After it:
+   `uv run python scripts/collect_run.py`, read `data/live_us/runs/live/<run>/report.txt`, add
+   the row below.
+2. Small fixes queued (none started): K7 should time the venue only, not our rate-limiter wait
+   (it read 253 ms p95 while the venue answered in ~68 ms); the dashboard's old "Session P&L"
+   marks a position with no mid at 0 (use the Portfolio strip's marking); K3 trips several times
+   a run (in-process nowcast residual 0.8 to 0.9 bp vs 0.67 bp in research): find out why.
+3. Decision for the operator: raise K12 from 5 ms to ~20 ms (plan parameter; acks are ~65 ms).
+4. An external LLM review prompt is in `docs/prompts/pair_ladder_review_prompt.md` (the user is
+   sending it). Weigh its suggestions against the 1-hour run before changing strategy settings.
+5. Push the branch and open a PR when the user asks.
+
+**How the user wants to work.** Short prose updates like a colleague in a meeting (global
+CLAUDE.md "Communication"); stay quiet while monitoring unless something needs them; ask before
+stopping a live run unless they have said to stop if needed; build risky order-path code
+yourself, delegate only isolated work to subagents and review it; run a short paper session
+after any order-path change.
+
 ## Current performance and KPIs
 
 Updated after every run from its `report.txt` (`scripts/collect_run.py`). The first table is
