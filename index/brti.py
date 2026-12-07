@@ -137,6 +137,9 @@ def uncross(bids: np.ndarray, asks: np.ndarray) -> tuple[np.ndarray, np.ndarray]
 # ---- dynamic spacing ---------------------------------------------------------------------
 
 
+KDE_CUTOFF_H = 12.0
+
+
 def kde_mode(x: np.ndarray, h: float, grid_points: int = 4096) -> float:
     """argmax of a Gaussian KDE (Eq. 6i, 6j).
 
@@ -147,13 +150,25 @@ def kde_mode(x: np.ndarray, h: float, grid_points: int = 4096) -> float:
     lo, hi = float(x.min()), float(x.max())
     if hi <= lo or h <= 0:
         return lo
+    # Order sizes repeat a lot: each distinct value is evaluated once, weighted by count.
+    xs, cnt = np.unique(x, return_counts=True)
+    cnt = cnt.astype(float)
+    reach = KDE_CUTOFF_H * h
 
     def dens(g: np.ndarray) -> np.ndarray:
-        # Chunked to bound memory: (grid, samples).
+        # Chunked to bound memory: (grid, distinct samples). Each chunk only sums samples
+        # within KDE_CUTOFF_H bandwidths of it: farther terms are below exp(-72), under
+        # float64 resolution relative to the density, so the argmax is unchanged (checked
+        # on recorded books: identical index values, 2026-12-06).
         out = np.empty(len(g))
-        for c in range(0, len(g), 512):
-            u = (g[c : c + 512, None] - x[None, :]) / h
-            out[c : c + 512] = np.exp(-0.5 * u * u).sum(axis=1)
+        for c in range(0, len(g), 256):
+            gc = g[c : c + 256]
+            i0, i1 = np.searchsorted(xs, [gc[0] - reach, gc[-1] + reach])
+            if i1 <= i0:
+                out[c : c + 256] = 0.0
+                continue
+            u = (gc[:, None] - xs[None, i0:i1]) / h
+            out[c : c + 256] = np.exp(-0.5 * u * u) @ cnt[i0:i1]
         return out
 
     g = np.linspace(lo, hi, grid_points)

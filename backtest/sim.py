@@ -1,0 +1,1650 @@
+"""Phase 3 event-driven backtester and Dec 6 benchmark runner (plan_v2.md section 7.10).
+
+Design rule (CLAUDE.md):
+    "Same strategy code in sim, paper and live; only the execution gateway changes."
+
+This module implements the simulated execution gateway, causal index/spot replay feed,
+and event-driven matching engine, while delegating all fair-value, quoting, exit, risk,
+and fee logic directly to the production strategy modules:
+  - `strategy/live/fair.py`   (`fair`, `Fair`, `logit`, `expit`)
+  - `strategy/live/quoter.py` (`Want`, `half_spread`, `keep_resting`, `no_quote_reason`,
+                               `reservation`, `target_quotes`)
+  - `strategy/live/exits.py`  (`Exit`, `exit_decision`)
+  - `strategy/live/risk.py`   (`Risk`)
+  - `strategy/live/params.py` (`LiveParams`)
+  - `ledger/fees.py`          (`us_taker_fee` with banker's rounding to the cent)
+  - `census/e3_analysis.py`   (`attribute_window` FIFO round-trip vs leftover attribution)
+
+Execution & latency mechanics (plan 7.10):
+  - Separate `order_latency_ms` and `cancel_latency_ms` (plus optional `book_lag_ms`,
+    `spot_lead_ms`, `index_lag_ms`, and recorded `recv_ms` delivery timestamps).
+  - Post-only resting quotes arrive at `t_decision + order_latency_ms` at the back of the
+    displayed venue queue at that price, or are rejected if post-only would cross the true
+    venue touch at arrival.
+  - Cancel-first with realistic in-flight cancel race: a cancel sent at `t_cancel` removes
+    the resting order at `t_cancel + cancel_latency_ms`. Any historical taker fill in
+    `[t_cancel, t_cancel + cancel_latency_ms)` STILL hits our resting quote and is tagged
+    `in_cancel_race=True`. Replacement orders wait until cancel ack.
+  - Conservative queue depletion: taker volume at our price depletes `queue_ahead` first;
+    trade-through fills remaining leaves in full; displayed book depth dropping below
+    `queue_ahead` shrinks `queue_ahead` to displayed depth (no pro-rata credit for cancels
+    behind us).
+  - Aggressive taker exits cross the true venue touch at `t_decision + order_latency_ms`
+    and pay exact Polymarket US taker fees (`ledger.fees.us_taker_fee`, banker's rounded
+    to the cent per order, net of `taker_rebate`).
+  - Live rules as app.py calls them (Dec 6 rerun): a post-only order that crosses the true
+    touch on arrival is reported to `Risk.on_order(postonly=True)`; `exit_decision` gets the
+    `[live]` exit guards (buffer, min_qty, fee_unrebated, and the book age against the nowcast
+    time); `Risk.blocked_sides` gets the resting bid and ask quantities and the order size.
+  - Historical recorded books do NOT contain our simulated orders, so they already
+    represent "others' book"; `own={"bid": {}, "ask": {}}` is passed to `target_quotes`
+    and `keep_resting` so we never subtract other makers' displayed liquidity.
+"""
+
+from __future__ import annotations
+
+import heapq
+import math
+import statistics
+from collections import deque
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Literal
+
+import numpy as np
+import polars as pl
+
+from census.e3_analysis import WindowAttribution, attribute_window
+from census.queue_sim import EPS, SimFill
+from census.stats import RatioStat, ratio_stat
+from census.us_data import day_bounds, load_prints
+from census.us_sides import infer_sides
+from ledger.fees import us_taker_fee
+from model.blend_fit import load_index
+from recorder import tns as tns_mod
+from recorder.store import Store
+from recorder.us_settle import load_markets
+from strategy.live.exits import Exit, exit_decision
+from strategy.live.fair import Fair, expit, fair, logit
+from strategy.live.params import LiveParams
+from strategy.live.quoter import (
+    Want,
+    half_spread,
+    keep_resting,
+    no_quote_reason,
+    target_quotes,
+)
+from strategy.live.risk import Risk
+from venues.pm_us.books import Book
+
+# Event priority ordering within the exact same millisecond `t_ms`.
+# Key invariant:
+#   - ORDER_ARRIVE (2) and CANCEL_ACK (3) run BEFORE TAKER_FILL (4), so:
+#       * a cancel sent at `t_cancel` leaves the order exposed on `[t_cancel, t_cancel + L)`
+#         and removed at `t_ms == t_cancel + L` (fill at `t_cancel + L` does NOT hit);
+#       * an order sent at `t_dec` enters the book at `t_ms == t_dec + L`.
+_PRI_INDEX_PRINT = 0
+_PRI_VENUE_BOOK = 1
+_PRI_ORDER_ARRIVE = 2
+_PRI_EXIT_ARRIVE = 2
+_PRI_CANCEL_ACK = 3
+_PRI_TAKER_FILL = 4
+_PRI_MARKOUT = 5
+_PRI_SPOT_TICK = 6
+_PRI_STRATEGY_BOOK = 7
+_PRI_BOUNDARY = 8
+
+
+# ---- Configuration & data structures -----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LatencyModel:
+    """Latency parameters (all in milliseconds)."""
+
+    order_latency_ms: int = 150
+    cancel_latency_ms: int = 150
+    book_lag_ms: int = 0
+    spot_lead_ms: int = 0
+    index_lag_ms: int = 0
+    use_recorded_recv_ms: bool = True
+
+
+@dataclass(frozen=True)
+class BacktestConfig:
+    """Configuration for an event-driven window or multi-window backtest."""
+
+    params: LiveParams = LiveParams()
+    latency: LatencyModel = LatencyModel()
+    strategy_mode: Literal["plan", "naive_touch"] = "plan"
+    spot_cancel_first: bool = True
+    use_risk_manager: bool = True
+    use_exit_manager: bool = True
+    fixed_s_e_bp: float | None = None
+    tick: float = 0.01
+    # Naive touch-joiner settings (for apples-to-apples E3 reproduction)
+    naive_max_abs_moneyness: float = 0.30
+    naive_min_seconds_left: float = 15.0
+    naive_instant_cancel: bool = False
+
+
+@dataclass(frozen=True)
+class BacktestFill:
+    """One simulated fill (passive maker fill or aggressive taker exit)."""
+
+    window_start: int
+    ts_ns: int
+    maker_buys_up: bool
+    price: float
+    qty: float
+    is_exit: bool = False
+    fee_usd: float = 0.0
+    in_cancel_race: bool = False
+    trade_through: bool = False
+    queue_at_place: float = 0.0
+
+
+@dataclass(frozen=True)
+class WindowResult:
+    """Complete simulation output and Section 4.1 attribution for one window."""
+
+    slug: str
+    window_start: int
+    window_end: int
+    up_won: bool
+    fills: tuple[BacktestFill, ...]
+    attribution: WindowAttribution
+    exit_fees_usd: float
+    net_settlement_pnl: float
+    exit_contracts: float
+    cancel_race_fills: int
+    cancel_race_contracts: float
+    cancel_race_pnl: float
+    post_only_rejects: int
+    orders_placed: int
+    cancels_sent: int
+    exits_triggered: int
+    peak_abs_q: float
+    quote_uptime_s: float
+    resting_uptime_s: float
+    window_duration_s: float
+    reason_seconds: dict[str, float]
+
+
+@dataclass(frozen=True)
+class BacktestSummary:
+    """Aggregated Section 4.1 P&L attribution and diagnostics with window bootstrap CIs."""
+
+    windows: int
+    fills: int
+    total_contracts: float
+    per_window_contracts: float
+    peak_abs_q: float
+    round_trip_pairs: float
+    round_trip_contracts: float
+    leftover_contracts: float
+    round_trip_share: float
+    leftover_share: float
+    net_edge: RatioStat
+    gross_edge: RatioStat
+    round_trip_capture_per_pair: RatioStat
+    round_trip_contrib: RatioStat
+    leftover_markout: RatioStat
+    leftover_contrib: RatioStat
+    leftover_win_rate: RatioStat
+    exit_fee_drag: RatioStat
+    exit_contracts: float
+    exit_volume_share: float
+    exit_fees_usd: float
+    cancel_race_fills: int
+    cancel_race_contracts: float
+    cancel_race_fill_share: float
+    cancel_race_edge: RatioStat
+    post_only_rejects: int
+    orders_placed: int
+    cancels_sent: int
+    exits_triggered: int
+    quote_uptime_share: float
+    resting_uptime_share: float
+    reason_time_share: dict[str, float]
+    max_identity_error: float
+    per_window: tuple[WindowResult, ...]
+
+
+# ---- Causal index & spot feed (mirrors strategy/live/index_feed.py) ----------------------
+
+
+class SimIndexFeed:
+    """Strictly causal replica of `strategy/live/index_feed.py` for historical replay."""
+
+    def __init__(
+        self,
+        *,
+        ret_s: int = 5,
+        halflife_s: float = 300.0,
+        keep_s: int = 1800,
+    ) -> None:
+        self.prints: dict[int, float] = {}
+        self.ret_s = ret_s
+        self.halflife_s = halflife_s
+        self.keep_s = keep_s
+        self.var_ewma: float | None = None
+        self.n_ret: int = 0
+        self.resid_bp: deque[float] = deque(maxlen=120)
+        self.now_val: float | None = None
+        self.now_t: float | None = None
+        self.now_hist: deque[tuple[float, float]] = deque(maxlen=4000)
+        self._now_at_print: float | None = None
+        self.last_print_t: int | None = None
+
+    def on_nowcast(self, t: float, v: float) -> None:
+        self.now_val = float(v)
+        self.now_t = float(t)
+        self.now_hist.append((self.now_t, self.now_val))
+
+    def on_print(self, s: int, v: float) -> None:
+        val = float(v)
+        ih = self.i_hat()
+        if ih is not None and val > 0:
+            self.resid_bp.append((val - ih) / val * 1e4)
+        prev = self.prints.get(s - self.ret_s)
+        if prev and prev > 0 and val > 0:
+            r = math.log(val / prev)
+            a = 1.0 - 0.5 ** (1.0 / self.halflife_s)
+            x = r * r / self.ret_s
+            self.var_ewma = x if self.var_ewma is None else (1.0 - a) * self.var_ewma + a * x
+            self.n_ret += 1
+        self.prints[s] = val
+        self.last_print_t = s
+        self._now_at_print = self.now_val
+        if s % 60 == 0:
+            cutoff = s - self.keep_s
+            for old_k in [k for k in self.prints if k < cutoff]:
+                del self.prints[old_k]
+
+    def warmup(
+        self,
+        print_lookup: Callable[[int], float | None],
+        start_sec: int,
+        end_sec: int,
+        spot_updates: Sequence[tuple[int, float]] = (),
+    ) -> None:
+        """Feed causal historical prints and spot updates in `[start_sec, end_sec]`."""
+        sp_idx = 0
+        n_sp = len(spot_updates)
+        start_ms = start_sec * 1000
+        while sp_idx < n_sp and spot_updates[sp_idx][0] < start_ms:
+            sp_idx += 1
+        for sec in range(start_sec, end_sec + 1):
+            sec_ms = sec * 1000
+            while sp_idx < n_sp and spot_updates[sp_idx][0] <= sec_ms:
+                t_ms, sv = spot_updates[sp_idx]
+                self.on_nowcast(t_ms / 1000.0, sv)
+                sp_idx += 1
+            pv = print_lookup(sec)
+            if pv is not None:
+                self.on_print(sec, pv)
+
+    def print_at(self, t: float) -> float | None:
+        return self.prints.get(int(round(t)))
+
+    def i_hat(self) -> float | None:
+        if self.last_print_t is None:
+            return None
+        v = self.prints[self.last_print_t]
+        if self.now_val is None or self._now_at_print is None:
+            return v
+        return v + (self.now_val - self._now_at_print)
+
+    def sigma(self, floor_bp: float, cap_bp: float) -> float:
+        bp = 1e4 * math.sqrt(self.var_ewma) if self.var_ewma else floor_bp
+        return min(max(bp, floor_bp), cap_bp) * 1e-4
+
+    def s_e_bp(self) -> float | None:
+        r = list(self.resid_bp)[-60:]
+        return statistics.pstdev(r) if len(r) >= 10 else None
+
+    def last_resid_bp(self, n: int = 3) -> list[float]:
+        return list(self.resid_bp)[-n:]
+
+    def move_bp(self, now: float, window_s: float) -> float | None:
+        if self.now_val is None:
+            return None
+        cutoff = now - window_s
+        old = next((v for t, v in self.now_hist if t >= cutoff), None)
+        if old is None or old <= 0:
+            return None
+        return (self.now_val - old) / old * 1e4
+
+    def staleness(self, now: float, index_max_s: float, spot_max_s: float) -> str | None:
+        if self.last_print_t is None or now - self.last_print_t > index_max_s:
+            return "index print stale"
+        if self.now_t is None or now - self.now_t > spot_max_s:
+            return "spot nowcast stale"
+        return None
+
+
+# ---- Internal matching-engine helpers ----------------------------------------------------
+
+
+@dataclass
+class _SimOrder:
+    oid: int
+    side: str               # "bid" | "ask" (Up terms)
+    price: float
+    qty: float
+    leaves: float
+    decision_ms: int
+    arrive_ms: int
+    p_at_quote: float
+    state: str = "pending_new"   # "pending_new" | "open" | "closed"
+    queue_ahead: float = 0.0
+    initial_queue: float = 0.0
+    cancel_sent_ms: int | None = None
+    cancel_ack_ms: int | None = None
+
+
+@dataclass
+class _SimExitOrder:
+    oid: int
+    side: str               # "ask" sells Up (reduces long); "bid" buys Up (reduces short)
+    qty: float
+    price: float
+    reason: str
+    decision_ms: int
+    arrive_ms: int
+    done: bool = False
+
+
+def _make_book(
+    t_ms: int,
+    best_bid: float | None,
+    best_ask: float | None,
+    bid_px: Sequence[float] | None,
+    bid_sz: Sequence[float] | None,
+    ask_px: Sequence[float] | None,
+    ask_sz: Sequence[float] | None,
+) -> Book:
+    bids: list[tuple[float, float]] = []
+    if bid_px is not None and bid_sz is not None:
+        for p, s in zip(bid_px, bid_sz, strict=False):
+            if p is not None and s is not None and s > 0:
+                bids.append((float(p), float(s)))
+    if not bids and best_bid is not None:
+        bids.append((float(best_bid), 1.0))
+    bids.sort(key=lambda x: x[0], reverse=True)
+
+    asks: list[tuple[float, float]] = []
+    if ask_px is not None and ask_sz is not None:
+        for p, s in zip(ask_px, ask_sz, strict=False):
+            if p is not None and s is not None and s > 0:
+                asks.append((float(p), float(s)))
+    if not asks and best_ask is not None:
+        asks.append((float(best_ask), 1.0))
+    asks.sort(key=lambda x: x[0])
+
+    return Book(tuple(bids), tuple(asks), t_ms / 1000.0)
+
+
+def _displayed_size(book: Book | None, side: str, price: float) -> float:
+    if book is None:
+        return 0.0
+    levels = book.bids if side == "bid" else book.asks
+    for px, sz in levels:
+        if abs(px - price) < EPS:
+            return sz
+    return 0.0
+
+
+def _make_print_lookup(
+    index_prints: dict[int, float] | tuple[int, np.ndarray] | None,
+) -> Callable[[int], float | None]:
+    if index_prints is None:
+        return lambda _s: None
+    if isinstance(index_prints, tuple):
+        t0, arr = index_prints
+        n = int(arr.size)
+
+        def lookup_arr(sec: int) -> float | None:
+            idx = sec - t0
+            if 0 <= idx < n:
+                v = float(arr[idx])
+                return v if math.isfinite(v) else None
+            return None
+
+        return lookup_arr
+    return lambda sec: index_prints.get(sec)
+
+
+def _taker_fee_net(theta: float, rebate: float, qty: float, price: float) -> float:
+    """Exact US banker's-rounded per-order taker fee in USD, net of rebate."""
+    if qty <= EPS:
+        return 0.0
+    gross = float(us_taker_fee(f"{theta}", f"{qty:.6f}", f"{price:.2f}"))
+    return gross * (1.0 - rebate)
+
+
+def _spot_propagated_mid(
+    book_mid: float, p_model_now: float, p_model_at_book: float | None
+) -> float:
+    """Propagate between-book spot innovations in logit space while preserving `book_mid`
+    identically whenever a fresh venue book frame arrives."""
+    if p_model_at_book is None:
+        return book_mid
+    dl = logit(p_model_now) - logit(p_model_at_book)
+    if abs(dl) < 1e-12:
+        return book_mid
+    shifted = expit(logit(book_mid) + dl)
+    return min(max(shifted, 0.01), 0.99)
+
+
+# ---- Core event-driven window simulator --------------------------------------------------
+
+
+def simulate_window(
+    books: pl.DataFrame,
+    fills: pl.DataFrame,
+    *,
+    slug: str = "window",
+    window_start: int,
+    window_end: int,
+    k: float | None,
+    up_won: bool,
+    index_prints: dict[int, float] | tuple[int, np.ndarray] | None = None,
+    spot_updates: Sequence[tuple[int, float]] = (),
+    config: BacktestConfig | None = None,
+    risk: Risk | None = None,
+    warmup_s: int = 3600,
+) -> WindowResult:
+    """Event-driven causal simulation of one window using the production strategy code.
+
+    Parameters
+    ----------
+    books:
+        One window's recorded book frames with columns `server_ms`, `best_bid`, `best_ask`,
+        `bid_px`, `bid_sz`, `ask_px`, `ask_sz` (and optionally `recv_ms`, `state`).
+    fills:
+        One window's complete sided Time & Sales fills with columns `ts_ns`, `price`, `qty`,
+        `taker_buys_up`.
+    window_start, window_end:
+        Window open and close epoch seconds.
+    k:
+        Opening benchmark `priceToBeat` (or `None` to compute from opening grid prints).
+    up_won:
+        Settled binary outcome (`True` if Up won, `False` if Down won).
+    index_prints:
+        1-second BRTI prints (`dict[int, float]` or `(t0, np.ndarray)`). Only prints with
+        `sec <= floor(now)` are ever visible to the strategy.
+    spot_updates:
+        Sorted sequence of `(t_ms, price)` fast spot ticks (e.g. Coinbase BTC-USD ticker
+        at local `recv_ms`, or `brti_nowcast_ws` at `calc_ms`). Strictly causal.
+    config:
+        `BacktestConfig` containing `LiveParams` and `LatencyModel`.
+    risk:
+        Optional persistent `strategy.live.risk.Risk` instance across windows. If `None`,
+        a fresh `Risk(config.params)` is created for this window.
+    warmup_s:
+        Seconds before `window_start` to causally warm up `SimIndexFeed` (EWMA sigma and
+        nowcast residuals).
+    """
+    cfg = config or BacktestConfig()
+    p = cfg.params
+    lat = cfg.latency
+    risk_mgr = risk if risk is not None else Risk(p)
+    print_lookup = _make_print_lookup(index_prints)
+
+    start_ms = int(window_start) * 1000
+    end_ms = int(window_end) * 1000
+
+    # 1. Warm up causal index/spot feed strictly BEFORE `window_start`
+    feed = SimIndexFeed(ret_s=p.sigma_return_s, halflife_s=p.sigma_halflife_s)
+    if cfg.strategy_mode == "plan":
+        warm_start = int(window_start) - max(warmup_s, 120)
+        # Apply spot_lead_ms shift to spot stream consistently
+        shifted_spot = (
+            [(int(t) - lat.spot_lead_ms, float(v)) for t, v in spot_updates]
+            if lat.spot_lead_ms != 0
+            else [(int(t), float(v)) for t, v in spot_updates]
+        )
+        shifted_spot.sort(key=lambda x: x[0])
+        feed.warmup(print_lookup, warm_start, int(window_start) - 1, shifted_spot)
+    else:
+        shifted_spot = []
+
+    # 2. Build causal priority queue of exogenous market events
+    heap: list[tuple[int, int, int, str, object]] = []
+    ev_seq = 0
+
+    def push(t_ms: int, pri: int, kind: str, payload: object = None) -> None:
+        nonlocal ev_seq
+        heapq.heappush(heap, (int(t_ms), pri, ev_seq, kind, payload))
+        ev_seq += 1
+
+    # 2a. Books -> VENUE_BOOK at `server_ms`, STRATEGY_BOOK at `book_seen_ms`
+    if not books.is_empty():
+        has_recv = "recv_ms" in books.columns and lat.use_recorded_recv_ms
+        has_state = "state" in books.columns
+        cols = ["server_ms", "best_bid", "best_ask", "bid_px", "bid_sz", "ask_px", "ask_sz"]
+        if has_recv:
+            cols.append("recv_ms")
+        if has_state:
+            cols.append("state")
+        bk = books.filter(pl.col("server_ms").is_not_null()).sort("server_ms")
+        for row in bk.select(cols).iter_rows():
+            srv_ms = int(row[0])
+            if srv_ms > end_ms + 5000:
+                continue
+            bb, ba, bpx, bsz, apx, asz = row[1:7]
+            idx_extra = 7
+            recv_ms = srv_ms
+            if has_recv:
+                rv = row[idx_extra]
+                if rv is not None:
+                    recv_ms = max(srv_ms, int(rv))
+                idx_extra += 1
+            state = "MARKET_STATE_OPEN"
+            if has_state:
+                st = row[idx_extra]
+                if st is not None:
+                    state = str(st)
+            seen_ms = recv_ms + lat.book_lag_ms
+            venue_b = _make_book(srv_ms, bb, ba, bpx, bsz, apx, asz)
+            push(srv_ms, _PRI_VENUE_BOOK, "venue_book", (venue_b, state))
+            if seen_ms <= end_ms:
+                seen_b = _make_book(seen_ms, bb, ba, bpx, bsz, apx, asz)
+                push(seen_ms, _PRI_STRATEGY_BOOK, "strategy_book", (seen_b, state))
+
+    # 2b. Complete sided Time & Sales fills -> TAKER_FILL at `ts_ns // 1_000_000`
+    if not fills.is_empty():
+        fl = fills.filter(pl.col("taker_buys_up").is_not_null()).sort("ts_ns")
+        for ts_ns, price, qty, taker_buys_up in fl.select(
+            "ts_ns", "price", "qty", "taker_buys_up"
+        ).iter_rows():
+            t_ms = int(ts_ns) // 1_000_000
+            if t_ms < start_ms or t_ms > end_ms:
+                continue
+            push(
+                t_ms,
+                _PRI_TAKER_FILL,
+                "taker_fill",
+                (int(ts_ns), float(price), float(qty), bool(taker_buys_up)),
+            )
+
+    # 2c. 1-second BRTI index prints inside `[window_start, window_end]`
+    if cfg.strategy_mode == "plan":
+        for sec in range(int(window_start), int(window_end) + 1):
+            pv = print_lookup(sec)
+            if pv is not None:
+                push(sec * 1000 + lat.index_lag_ms, _PRI_INDEX_PRINT, "index_print", (sec, pv))
+
+        # 2d. Fast spot updates inside `(window_start - 1s, window_end]`
+        for t_ms, sv in shifted_spot:
+            if start_ms - 1000 <= t_ms <= end_ms:
+                push(t_ms, _PRI_SPOT_TICK, "spot_tick", sv)
+
+        # 2e. Exact time-boundary triggers for no-quote zones & window close
+        for b_s in (
+            window_start + p.min_seconds_after_open,
+            window_end - p.late_zone_s,
+            window_end - p.stop_quoting_s,
+            window_end,
+        ):
+            b_ms = int(round(b_s * 1000))
+            if start_ms <= b_ms <= end_ms:
+                push(b_ms, _PRI_BOUNDARY, "boundary", None)
+    else:
+        # Naive touch-joiner window close boundary
+        stop_ms = int(round((window_end - cfg.naive_min_seconds_left) * 1000))
+        if start_ms <= stop_ms <= end_ms:
+            push(stop_ms, _PRI_BOUNDARY, "boundary", None)
+        push(end_ms, _PRI_BOUNDARY, "boundary", None)
+
+    # 3. Mutable matching engine & strategy state
+    venue_book: Book | None = None
+    venue_state: str = "MARKET_STATE_OPEN"
+    seen_book: Book | None = None
+    seen_state: str = "MARKET_STATE_OPEN"
+    p_model_at_book: float | None = None
+
+    orders: dict[int, _SimOrder] = {}
+    active_exit: _SimExitOrder | None = None
+    next_oid = 1
+
+    inventory = 0.0
+    peak_abs_q = 0.0
+    sim_fills: list[BacktestFill] = []
+
+    post_only_rejects = 0
+    orders_placed = 0
+    cancels_sent = 0
+    exits_triggered = 0
+
+    # Uptime and no-quote breakdown accounting over `[start_ms, end_ms]`
+    reason_ms: dict[str, int] = {}
+    current_state_label = "initializing"
+    last_accounting_ms = start_ms
+    resting_uptime_ms = 0
+
+    def has_open_maker() -> bool:
+        return any(o.state == "open" for o in orders.values())
+
+    def advance_accounting(t_ms: int, new_label: str | None = None) -> None:
+        nonlocal last_accounting_ms, current_state_label, resting_uptime_ms
+        clamped = min(max(t_ms, start_ms), end_ms)
+        if clamped > last_accounting_ms:
+            dt = clamped - last_accounting_ms
+            reason_ms[current_state_label] = reason_ms.get(current_state_label, 0) + dt
+            if has_open_maker():
+                resting_uptime_ms += dt
+            last_accounting_ms = clamped
+        if new_label is not None:
+            current_state_label = new_label
+
+    def side_orders(side: str) -> list[_SimOrder]:
+        return [o for o in orders.values() if o.side == side and o.state != "closed"]
+
+    def send_cancel(o: _SimOrder, t_ms: int) -> None:
+        nonlocal cancels_sent
+        if o.state == "closed" or o.cancel_sent_ms is not None:
+            return
+        o.cancel_sent_ms = t_ms
+        ack_ms = max(o.arrive_ms, t_ms + lat.cancel_latency_ms)
+        o.cancel_ack_ms = ack_ms
+        cancels_sent += 1
+        push(ack_ms, _PRI_CANCEL_ACK, "cancel_ack", o.oid)
+
+    def cancel_all(t_ms: int) -> None:
+        for o in list(orders.values()):
+            send_cancel(o, t_ms)
+
+    def send_order(want: Want, t_ms: int, p_at_quote: float) -> None:
+        nonlocal next_oid, orders_placed
+        if want.qty <= EPS:
+            return
+        oid = next_oid
+        next_oid += 1
+        arrive_ms = t_ms + lat.order_latency_ms
+        o = _SimOrder(
+            oid=oid,
+            side=want.side,
+            price=round(want.price, 2),
+            qty=want.qty,
+            leaves=want.qty,
+            decision_ms=t_ms,
+            arrive_ms=arrive_ms,
+            p_at_quote=p_at_quote,
+        )
+        orders[oid] = o
+        orders_placed += 1
+        push(arrive_ms, _PRI_ORDER_ARRIVE, "order_arrive", oid)
+
+    def send_exit(ext: Exit, t_ms: int) -> None:
+        nonlocal active_exit, next_oid, exits_triggered
+        if active_exit is not None and not active_exit.done:
+            return
+        cancel_all(t_ms)
+        oid = next_oid
+        next_oid += 1
+        arrive_ms = t_ms + lat.order_latency_ms
+        active_exit = _SimExitOrder(
+            oid=oid,
+            side=ext.side,
+            qty=ext.qty,
+            price=round(ext.price, 2),
+            reason=ext.reason,
+            decision_ms=t_ms,
+            arrive_ms=arrive_ms,
+        )
+        exits_triggered += 1
+        push(arrive_ms, _PRI_EXIT_ARRIVE, "exit_arrive", oid)
+
+    def _eval_naive_touch(t_ms: int) -> None:
+        """Naive venue-reactive touch-joiner with inventory cap `p.q_max` (E3 baseline)."""
+        if t_ms < start_ms or t_ms >= end_ms:
+            return
+        now = t_ms / 1000.0
+        b = seen_book
+        ok = (
+            b is not None
+            and seen_state == "MARKET_STATE_OPEN"
+            and b.bid is not None
+            and b.ask is not None
+            and (window_end - now) > cfg.naive_min_seconds_left
+            and abs(b.mid - 0.5) < cfg.naive_max_abs_moneyness
+        )
+        advance_accounting(t_ms, "quoting" if ok else "outside naive target")
+        for side in ("bid", "ask"):
+            touch = None if b is None else (b.bid if side == "bid" else b.ask)
+            avail = (
+                max(0.0, p.q_max - inventory)
+                if side == "bid"
+                else max(0.0, p.q_max + inventory)
+            )
+            order_sz = min(p.size, avail)
+            allowed = ok and touch is not None and order_sz > EPS
+            existing = side_orders(side)
+            for o in existing:
+                if not allowed or abs(touch - o.price) > EPS:
+                    if cfg.naive_instant_cancel and o.state == "open":
+                        o.state = "closed"
+                        orders.pop(o.oid, None)
+                    else:
+                        send_cancel(o, t_ms)
+            if allowed and not side_orders(side):
+                send_order(Want(side, float(touch), order_sz), t_ms, float(b.mid))
+
+    def _eval_plan_strategy(t_ms: int, *, book_refreshed: bool = False) -> None:
+        """Production strategy decision using `fair.py`, `quoter.py`, `exits.py`, `risk.py`."""
+        nonlocal p_model_at_book
+        if t_ms < start_ms or t_ms >= end_ms:
+            if t_ms >= end_ms:
+                cancel_all(t_ms)
+            return
+        now = t_ms / 1000.0
+
+        if cfg.use_risk_manager and (reason := risk_mgr.paused(now)):
+            advance_accounting(t_ms, f"breaker: {reason}")
+            cancel_all(t_ms)
+            return
+
+        if seen_book is None:
+            advance_accounting(t_ms, "no venue book")
+            cancel_all(t_ms)
+            return
+        if seen_state != "MARKET_STATE_OPEN":
+            advance_accounting(t_ms, f"market {seen_state.removeprefix('MARKET_STATE_').lower()}")
+            cancel_all(t_ms)
+            return
+        if now - seen_book.recv > p.book_stale_s:
+            advance_accounting(t_ms, "venue book stale")
+            cancel_all(t_ms)
+            return
+
+        late = (
+            window_end - now < 120.0
+            and seen_book.mid is not None
+            and p.late_zone_lo < seen_book.mid < p.late_zone_hi
+        )
+        spot_max = p.spot_stale_late_s if late else p.spot_stale_s
+        if bad := feed.staleness(now, p.index_stale_s, spot_max):
+            advance_accounting(t_ms, bad)
+            cancel_all(t_ms)
+            return
+
+        if feed.n_ret < p.sigma_min_obs:
+            advance_accounting(t_ms, "warming up: volatility")
+            cancel_all(t_ms)
+            return
+
+        s_e = cfg.fixed_s_e_bp if cfg.fixed_s_e_bp is not None else feed.s_e_bp()
+        if s_e is None:
+            advance_accounting(t_ms, "warming up: nowcast residuals")
+            cancel_all(t_ms)
+            return
+
+        sigma = feed.sigma(p.sigma_floor_bp, p.sigma_cap_bp)
+        sigma_bp = sigma * 1e4
+        if cfg.use_risk_manager and risk_mgr.spot_shock(
+            feed.move_bp(now, p.spot_shock_window_s), sigma_bp
+        ):
+            advance_accounting(t_ms, "spot shock")
+            cancel_all(t_ms)
+            return
+
+        i_hat = feed.i_hat()
+        if i_hat is None:
+            advance_accounting(t_ms, "no index print")
+            cancel_all(t_ms)
+            return
+
+        # Compute base discrete-grid model fair value via `strategy/live/fair.py`
+        try:
+            fv_base = fair(
+                now,
+                float(window_start),
+                float(window_end),
+                k,
+                feed.print_at,
+                i_hat,
+                sigma,
+                s_e,
+                seen_book.mid,
+                p.model_weight,
+            )
+        except ValueError:
+            advance_accounting(t_ms, "missing index print")
+            cancel_all(t_ms)
+            return
+
+        if book_refreshed or p_model_at_book is None:
+            p_model_at_book = fv_base.p_model
+
+        # Spot-driven cancel-first: when quoting centers on mid (`model_weight == 0.0`),
+        # propagate between-book spot innovations through `fair()` so stale resting quotes
+        # are cancelled immediately via `keep_resting()` BEFORE the venue book updates.
+        if (
+            cfg.spot_cancel_first
+            and p.model_weight == 0.0
+            and seen_book.mid is not None
+            and p_model_at_book is not None
+        ):
+            mid_eff = _spot_propagated_mid(seen_book.mid, fv_base.p_model, p_model_at_book)
+            fv = Fair(
+                fv_base.p_model,
+                mid_eff,
+                fv_base.delta_c_per_bp,
+                fv_base.z,
+            )
+        else:
+            fv = fv_base
+
+        if cfg.fixed_s_e_bp is not None:
+            nowcast_ok = cfg.fixed_s_e_bp < p.s_e_max_bp
+        else:
+            last3 = feed.last_resid_bp(3)
+            nowcast_ok = (
+                len(last3) == 3
+                and all(abs(e) < p.nowcast_resid_bp for e in last3)
+                and s_e < p.s_e_max_bp
+            )
+        widen = 0.0 if nowcast_ok else abs(fv.delta_c_per_bp) / 100.0 * s_e
+        h = half_spread(p, fv.delta_c_per_bp, sigma_bp, widen)
+
+        # Historical book does NOT include our simulated orders -> already "others' book".
+        empty_own: dict[str, dict[float, float]] = {"bid": {}, "ask": {}}
+
+        ext: Exit | None = None
+        if cfg.use_exit_manager:
+            # Evaluate exit_decision against `fv_base.p` (never against a spot-shifted
+            # `mid_eff` paired with a stale pre-move `seen_book`, which would mistake a
+            # stale venue touch for a profitable taker exit; spot_cancel_first is strictly
+            # cancel-first for resting quotes per plan 7.4).
+            # Book age as app.py `_exit`: the strategy's view of the venue book (its receive
+            # time, `seen_book.recv`) against the time of the spot nowcast the fair value uses.
+            fair_t = feed.now_t if feed.now_t is not None else now
+            book_age = max(0.0, fair_t - seen_book.recv)
+            ext = exit_decision(
+                inventory,
+                fv_base.p,
+                h,
+                p.q_max,
+                seen_book.best_excluding("bid", empty_own["bid"]),
+                seen_book.best_excluding("ask", empty_own["ask"]),
+                p.api_taker_theta,
+                p.taker_rebate,
+                buffer=p.exit_buffer,
+                min_qty=p.exit_min_qty,
+                fee_unrebated=p.exit_fee_unrebated,
+                book_age_s=book_age,
+                max_book_age_s=p.exit_book_max_age_s,
+            )
+
+        if ext is not None and (active_exit is None or active_exit.done):
+            advance_accounting(t_ms, f"exit: {ext.reason}")
+            send_exit(ext, t_ms)
+            return
+
+        reason = no_quote_reason(
+            p,
+            now=now,
+            start=float(window_start),
+            end=float(window_end),
+            p_fair=fv.p,
+            mid=seen_book.mid,
+            delta_c_per_bp=fv.delta_c_per_bp,
+            sigma_bp=sigma_bp,
+            h=h,
+            nowcast_ok=nowcast_ok,
+        )
+        if reason is not None:
+            advance_accounting(t_ms, reason)
+            cancel_all(t_ms)
+            return
+
+        wants, r = target_quotes(p, fv.p, h, inventory, seen_book, empty_own, cfg.tick)
+        if cfg.use_risk_manager:
+            # Resting quantities as app.py `_own` sums them: every order we still have up,
+            # pending or not yet cancel-acked.
+            rest_bid = sum(o.leaves for o in orders.values() if o.side == "bid")
+            rest_ask = sum(o.leaves for o in orders.values() if o.side == "ask")
+            blocked = risk_mgr.blocked_sides(
+                inventory, fv.p, fv.delta_c_per_bp,
+                resting_bid=rest_bid, resting_ask=rest_ask, size=p.size,
+            )
+            wants = [w for w in wants if w.side not in blocked]
+        else:
+            blocked = {}
+
+        if wants:
+            advance_accounting(t_ms, "quoting")
+        else:
+            why = "; ".join(f"{s} blocked: {r_}" for s, r_ in blocked.items()) or "inventory limit"
+            advance_accounting(t_ms, why)
+
+        wanted = {w.side: w for w in wants}
+        # Cancel-first evaluation of existing resting / pending orders
+        for side in ("bid", "ask"):
+            want = wanted.get(side)
+            others_best = seen_book.best_excluding(side, empty_own[side])
+            for o in side_orders(side):
+                if o.cancel_sent_ms is not None:
+                    continue
+                if not keep_resting(
+                    o.side,
+                    o.price,
+                    want.price if want is not None else None,
+                    p_fair=fv.p,
+                    p_at_quote=o.p_at_quote,
+                    r=r,
+                    h=h,
+                    theta=p.theta,
+                    others_best=others_best,
+                ):
+                    send_cancel(o, t_ms)
+
+        # Place new quotes only on sides with no active/pending/cancelling order (cancel-first)
+        for side, want in wanted.items():
+            if not side_orders(side):
+                send_order(want, t_ms, fv.p)
+
+    def evaluate(t_ms: int, *, book_refreshed: bool = False) -> None:
+        if cfg.strategy_mode == "naive_touch":
+            _eval_naive_touch(t_ms)
+        else:
+            _eval_plan_strategy(t_ms, book_refreshed=book_refreshed)
+
+    # 4. Run strict causal event loop
+    last_t_ms = -10**18
+    while heap:
+        t_ms, _pri, _seq, kind, payload = heapq.heappop(heap)
+        if t_ms < last_t_ms:
+            raise AssertionError(f"causality violation: {t_ms} < {last_t_ms}")
+        last_t_ms = t_ms
+
+        if kind == "index_print":
+            sec, pv = payload  # type: ignore[misc]
+            feed.on_print(int(sec), float(pv))
+            if start_ms <= t_ms < end_ms:
+                evaluate(t_ms)
+
+        elif kind == "venue_book":
+            vb, vst = payload  # type: ignore[misc]
+            venue_book = vb
+            venue_state = vst
+            # Conservative queue shrinkage on true venue depth changes
+            for o in orders.values():
+                if o.state != "open":
+                    continue
+                shown = _displayed_size(venue_book, o.side, o.price)
+                touch = venue_book.bid if o.side == "bid" else venue_book.ask
+                if touch is not None:
+                    at_or_behind = (
+                        o.price <= touch + EPS if o.side == "bid" else o.price >= touch - EPS
+                    )
+                    if at_or_behind:
+                        o.queue_ahead = min(o.queue_ahead, shown)
+
+        elif kind == "order_arrive":
+            oid = int(payload)  # type: ignore[arg-type]
+            o = orders.get(oid)
+            if o is None or o.state != "pending_new":
+                continue
+            # Reject on arrival against the true current venue book. A post-only order that
+            # would cross the touch is the routine post-only reject: `on_order(postonly=True)`,
+            # as app.py `_is_postonly_reject` classifies it. A market that is not open refuses
+            # for another reason (ASSUMPTION: a genuine error, counted toward the error-rate
+            # breaker, not the post-only one).
+            closed_venue = venue_book is None or venue_state != "MARKET_STATE_OPEN"
+            crosses = False
+            if not closed_venue:
+                if o.side == "bid":
+                    crosses = venue_book.ask is not None and o.price >= venue_book.ask - EPS
+                else:
+                    crosses = venue_book.bid is not None and o.price <= venue_book.bid + EPS
+
+            if closed_venue or crosses:
+                if crosses:
+                    post_only_rejects += 1
+                o.state = "closed"
+                orders.pop(oid, None)
+                if cfg.use_risk_manager and cfg.strategy_mode == "plan":
+                    risk_mgr.on_order(t_ms / 1000.0, False, postonly=crosses)
+                continue
+
+            if cfg.use_risk_manager and cfg.strategy_mode == "plan":
+                risk_mgr.on_order(t_ms / 1000.0, True)
+
+            # Determine initial back-of-queue position
+            touch = venue_book.bid if o.side == "bid" else venue_book.ask
+            if touch is not None and (
+                (o.side == "bid" and o.price > touch + EPS)
+                or (o.side == "ask" and o.price < touch - EPS)
+            ):
+                q_ahead = 0.0
+            else:
+                q_ahead = _displayed_size(venue_book, o.side, o.price)
+            o.queue_ahead = q_ahead
+            o.initial_queue = q_ahead
+            o.state = "open"
+            advance_accounting(t_ms)
+
+        elif kind == "exit_arrive":
+            oid = int(payload)  # type: ignore[arg-type]
+            if active_exit is None or active_exit.oid != oid or active_exit.done:
+                continue
+            active_exit.done = True
+            if venue_book is None or venue_state != "MARKET_STATE_OPEN":
+                continue
+            # Ensure we only reduce current inventory (never flip sign)
+            if active_exit.side == "ask":
+                max_red = max(0.0, inventory)
+                opp_levels = venue_book.bids
+                crosses_fn = lambda px, lim=active_exit.price: px >= lim - EPS  # noqa: E731
+            else:
+                max_red = max(0.0, -inventory)
+                opp_levels = venue_book.asks
+                crosses_fn = lambda px, lim=active_exit.price: px <= lim + EPS  # noqa: E731
+            rem = min(active_exit.qty, max_red)
+            forced = active_exit.reason.startswith("forced")
+            for lv_px, lv_sz in opp_levels:
+                if rem <= EPS:
+                    break
+                if not forced and not crosses_fn(lv_px):
+                    break
+                got = min(rem, lv_sz) if lv_sz > EPS else rem
+                if got <= EPS:
+                    continue
+                fee_usd = _taker_fee_net(p.api_taker_theta, p.taker_rebate, got, lv_px)
+                maker_buys = active_exit.side == "bid"
+                inventory += got if maker_buys else -got
+                peak_abs_q = max(peak_abs_q, abs(inventory))
+                sim_fills.append(
+                    BacktestFill(
+                        window_start=window_start,
+                        ts_ns=t_ms * 1_000_000,
+                        maker_buys_up=maker_buys,
+                        price=float(lv_px),
+                        qty=got,
+                        is_exit=True,
+                        fee_usd=fee_usd,
+                        in_cancel_race=False,
+                        trade_through=False,
+                        queue_at_place=0.0,
+                    )
+                )
+                rem -= got
+            evaluate(t_ms)
+
+        elif kind == "cancel_ack":
+            oid = int(payload)  # type: ignore[arg-type]
+            o = orders.pop(oid, None)
+            if o is not None:
+                advance_accounting(t_ms)
+                o.state = "closed"
+                if start_ms <= t_ms < end_ms:
+                    evaluate(t_ms)
+
+        elif kind == "taker_fill":
+            ts_ns, price, qty, taker_buys_up = payload  # type: ignore[misc]
+            # Taker buying Up lifts asks; taker selling Up hits bids
+            hit_side = "ask" if taker_buys_up else "bid"
+            matched_any = False
+            for o in list(orders.values()):
+                if o.state != "open" or o.side != hit_side:
+                    continue
+                is_bid = o.side == "bid"
+                not_ours = (price > o.price + EPS) if is_bid else (price < o.price - EPS)
+                if not_ours:
+                    continue
+                through = (price < o.price - EPS) if is_bid else (price > o.price + EPS)
+                if through:
+                    got = o.leaves
+                else:
+                    left = qty - o.queue_ahead
+                    o.queue_ahead = max(0.0, o.queue_ahead - qty)
+                    got = min(max(left, 0.0), o.leaves)
+                if got > EPS:
+                    matched_any = True
+                    o.leaves -= got
+                    inventory += got if is_bid else -got
+                    peak_abs_q = max(peak_abs_q, abs(inventory))
+                    in_race = o.cancel_sent_ms is not None
+                    sim_fills.append(
+                        BacktestFill(
+                            window_start=window_start,
+                            ts_ns=ts_ns,
+                            maker_buys_up=is_bid,
+                            price=o.price,
+                            qty=got,
+                            is_exit=False,
+                            fee_usd=0.0,
+                            in_cancel_race=in_race,
+                            trade_through=through,
+                            queue_at_place=o.initial_queue,
+                        )
+                    )
+                    if cfg.use_risk_manager and cfg.strategy_mode == "plan":
+                        risk_mgr.on_fill(t_ms / 1000.0, o.side)
+                        mo_t = t_ms + 5000
+                        if mo_t <= end_ms:
+                            push(mo_t, _PRI_MARKOUT, "markout", (is_bid, o.price))
+                    if o.leaves <= EPS:
+                        advance_accounting(t_ms)
+                        o.state = "closed"
+                        orders.pop(o.oid, None)
+            if matched_any and start_ms <= t_ms < end_ms:
+                evaluate(t_ms)
+
+        elif kind == "markout":
+            is_bid, fill_px = payload  # type: ignore[misc]
+            if seen_book is not None and seen_book.mid is not None:
+                mo_c = 100.0 * (
+                    (seen_book.mid - fill_px) if is_bid else (fill_px - seen_book.mid)
+                )
+                risk_mgr.on_markout(t_ms / 1000.0, mo_c)
+
+        elif kind == "spot_tick":
+            feed.on_nowcast(t_ms / 1000.0, float(payload))  # type: ignore[arg-type]
+            if start_ms <= t_ms < end_ms:
+                evaluate(t_ms)
+
+        elif kind == "strategy_book":
+            sb, sst = payload  # type: ignore[misc]
+            seen_book = sb
+            seen_state = sst
+            if start_ms <= t_ms < end_ms:
+                evaluate(t_ms, book_refreshed=True)
+
+        elif kind == "boundary":
+            if t_ms >= end_ms:
+                advance_accounting(end_ms)
+                cancel_all(end_ms)
+            else:
+                evaluate(t_ms)
+
+    advance_accounting(end_ms)
+
+    # 5. Exact Section 4.1 FIFO attribution + exit fees
+    plain_fills = [
+        SimFill(f.window_start, f.ts_ns, f.maker_buys_up, f.price, f.qty) for f in sim_fills
+    ]
+    attr = attribute_window(plain_fills, window_start, up_won)
+    exit_fees = sum(f.fee_usd for f in sim_fills if f.is_exit)
+    net_pnl = attr.settlement_pnl - exit_fees
+    exit_contracts = sum(f.qty for f in sim_fills if f.is_exit)
+
+    payout = 1.0 if up_won else 0.0
+    race_fills = [f for f in sim_fills if f.in_cancel_race]
+    race_contracts = sum(f.qty for f in race_fills)
+    race_pnl = sum(
+        f.qty * ((payout - f.price) if f.maker_buys_up else (f.price - payout))
+        for f in race_fills
+    )
+
+    if cfg.use_risk_manager and cfg.strategy_mode == "plan":
+        risk_mgr.on_window(float(window_end), net_pnl if sim_fills else None)
+
+    reason_s = {k_r: v / 1000.0 for k_r, v in reason_ms.items()}
+    win_dur = max((end_ms - start_ms) / 1000.0, 1.0)
+    return WindowResult(
+        slug=slug,
+        window_start=window_start,
+        window_end=window_end,
+        up_won=up_won,
+        fills=tuple(sim_fills),
+        attribution=attr,
+        exit_fees_usd=exit_fees,
+        net_settlement_pnl=net_pnl,
+        exit_contracts=exit_contracts,
+        cancel_race_fills=len(race_fills),
+        cancel_race_contracts=race_contracts,
+        cancel_race_pnl=race_pnl,
+        post_only_rejects=post_only_rejects,
+        orders_placed=orders_placed,
+        cancels_sent=cancels_sent,
+        exits_triggered=exits_triggered,
+        peak_abs_q=peak_abs_q,
+        quote_uptime_s=reason_s.get("quoting", 0.0),
+        resting_uptime_s=resting_uptime_ms / 1000.0,
+        window_duration_s=win_dur,
+        reason_seconds=reason_s,
+    )
+
+
+# ---- Multi-window aggregation with window-clustered bootstrap CIs ------------------------
+
+
+def summarize_backtest(
+    results: Sequence[WindowResult],
+    *,
+    reps: int = 2000,
+    seed: int = 20261130,
+) -> BacktestSummary:
+    """Aggregate Section 4.1 attribution and execution metrics across windows."""
+    res = tuple(results)
+    n_win = len(res)
+
+    tot_q = np.array([r.attribution.total_contracts for r in res], dtype=float)
+    rt_pairs = np.array([r.attribution.round_trip_pairs for r in res], dtype=float)
+    rt_q = np.array([r.attribution.round_trip_contracts for r in res], dtype=float)
+    lo_q = np.array([r.attribution.leftover_contracts for r in res], dtype=float)
+    lo_win = np.array([r.attribution.leftover_win_contracts for r in res], dtype=float)
+    rt_pnl = np.array([r.attribution.round_trip_pnl for r in res], dtype=float)
+    lo_pnl = np.array([r.attribution.leftover_pnl for r in res], dtype=float)
+    gross_pnl = np.array([r.attribution.settlement_pnl for r in res], dtype=float)
+    exit_fees = np.array([r.exit_fees_usd for r in res], dtype=float)
+    net_pnl = np.array([r.net_settlement_pnl for r in res], dtype=float)
+    race_q = np.array([r.cancel_race_contracts for r in res], dtype=float)
+    race_pnl = np.array([r.cancel_race_pnl for r in res], dtype=float)
+
+    net_edge = ratio_stat(net_pnl, tot_q, reps=reps, rng=np.random.default_rng(seed))
+    rng = np.random.default_rng(seed + 1)
+    gross_edge = ratio_stat(gross_pnl, tot_q, reps=reps, rng=rng)
+    rt_pair_stat = ratio_stat(rt_pnl, rt_pairs, reps=reps, rng=rng)
+    rt_contrib = ratio_stat(rt_pnl, tot_q, reps=reps, rng=rng)
+    lo_markout = ratio_stat(lo_pnl, lo_q, reps=reps, rng=rng)
+    lo_contrib = ratio_stat(lo_pnl, tot_q, reps=reps, rng=rng)
+    lo_win_rate = ratio_stat(lo_win, lo_q, reps=reps, rng=rng)
+    exit_fee_drag = ratio_stat(exit_fees, tot_q, reps=reps, rng=rng)
+    race_edge = ratio_stat(race_pnl, race_q, reps=reps, rng=rng)
+
+    sum_tot = float(tot_q.sum())
+    sum_rt_q = float(rt_q.sum())
+    sum_lo_q = float(lo_q.sum())
+    sum_exit_q = float(sum(r.exit_contracts for r in res))
+    sum_race_q = float(race_q.sum())
+
+    total_dur = sum(r.window_duration_s for r in res)
+    reason_totals: dict[str, float] = {}
+    for r in res:
+        for k_r, v in r.reason_seconds.items():
+            reason_totals[k_r] = reason_totals.get(k_r, 0.0) + v
+    reason_shares = (
+        {
+            k_r: v / total_dur
+            for k_r, v in sorted(reason_totals.items(), key=lambda kv: -kv[1])
+        }
+        if total_dur > 0
+        else {}
+    )
+
+    max_err = (
+        float(np.max(np.abs((rt_pnl + lo_pnl - exit_fees) - net_pnl))) if n_win else 0.0
+    )
+
+    return BacktestSummary(
+        windows=n_win,
+        fills=sum(len(r.fills) for r in res),
+        total_contracts=sum_tot,
+        per_window_contracts=sum_tot / max(n_win, 1),
+        peak_abs_q=max((r.peak_abs_q for r in res), default=0.0),
+        round_trip_pairs=float(rt_pairs.sum()),
+        round_trip_contracts=sum_rt_q,
+        leftover_contracts=sum_lo_q,
+        round_trip_share=sum_rt_q / sum_tot if sum_tot > 0 else float("nan"),
+        leftover_share=sum_lo_q / sum_tot if sum_tot > 0 else float("nan"),
+        net_edge=net_edge,
+        gross_edge=gross_edge,
+        round_trip_capture_per_pair=rt_pair_stat,
+        round_trip_contrib=rt_contrib,
+        leftover_markout=lo_markout,
+        leftover_contrib=lo_contrib,
+        leftover_win_rate=lo_win_rate,
+        exit_fee_drag=exit_fee_drag,
+        exit_contracts=sum_exit_q,
+        exit_volume_share=sum_exit_q / sum_tot if sum_tot > 0 else float("nan"),
+        exit_fees_usd=float(exit_fees.sum()),
+        cancel_race_fills=sum(r.cancel_race_fills for r in res),
+        cancel_race_contracts=sum_race_q,
+        cancel_race_fill_share=sum_race_q / sum_tot if sum_tot > 0 else float("nan"),
+        cancel_race_edge=race_edge,
+        post_only_rejects=sum(r.post_only_rejects for r in res),
+        orders_placed=sum(r.orders_placed for r in res),
+        cancels_sent=sum(r.cancels_sent for r in res),
+        exits_triggered=sum(r.exits_triggered for r in res),
+        quote_uptime_share=(
+            sum(r.quote_uptime_s for r in res) / total_dur if total_dur > 0 else float("nan")
+        ),
+        resting_uptime_share=(
+            sum(r.resting_uptime_s for r in res) / total_dur if total_dur > 0 else float("nan")
+        ),
+        reason_time_share=reason_shares,
+        max_identity_error=max_err,
+        per_window=res,
+    )
+
+
+# ---- Dec 6 recorded dataset loader & apples-to-apples benchmark --------------------------
+
+
+@dataclass(frozen=True)
+class Dec6Dataset:
+    """Recorded Dec 6 BTC 5m windows, books, sided T&S, 1s BRTI prints, and Coinbase spot."""
+
+    windows: pl.DataFrame
+    books_by_slug: dict[str, pl.DataFrame]
+    fills_by_slug: dict[str, pl.DataFrame]
+    index_prints: tuple[int, np.ndarray]
+    spot_updates: list[tuple[int, float]]
+    spot_source: str
+
+
+def _load_coinbase_spot(root: Path, lo_s: int, hi_s: int) -> list[tuple[int, float]]:
+    """Causal Coinbase BTC-USD spot series from public signals (`data/signals/coinbase/`).
+
+    Uses ticker mid `(best_bid + best_ask) / 2` (11 ms p50 arrival lag) merged with trade
+    prints that carry a strictly newer Coinbase exchange timestamp, both indexed by local
+    `recv_ms`. Never touches Kalshi directories.
+    """
+    cb_store = Store(root, "coinbase", venue="signals")
+    raw_events: list[tuple[int, int, float]] = []  # (recv_ms, exch_ts_ns, price)
+
+    try:
+        tk = (
+            cb_store.scan("ticker", lo_s, hi_s)
+            .collect()
+            .filter(pl.col("product") == "BTC-USD")
+            .filter(pl.col("recv_ms").is_between(lo_s * 1000, hi_s * 1000))
+        )
+        for recv_ms, ts_ns, bb, ba, px in tk.select(
+            "recv_ms", "ts_ns", "best_bid", "best_ask", "price"
+        ).iter_rows():
+            mid = (
+                (float(bb) + float(ba)) / 2.0
+                if bb is not None and ba is not None and bb > 0 and ba > 0
+                else (float(px) if px is not None and px > 0 else None)
+            )
+            if mid is not None:
+                raw_events.append((int(recv_ms), int(ts_ns or 0), mid))
+    except FileNotFoundError:
+        pass
+
+    try:
+        tr = (
+            cb_store.scan("trades", lo_s, hi_s)
+            .collect()
+            .filter(pl.col("product") == "BTC-USD")
+            .filter(pl.col("recv_ms").is_between(lo_s * 1000, hi_s * 1000))
+        )
+        for recv_ms, ts_ns, px in tr.select("recv_ms", "ts_ns", "price").iter_rows():
+            if px is not None and px > 0:
+                raw_events.append((int(recv_ms), int(ts_ns or 0), float(px)))
+    except FileNotFoundError:
+        pass
+
+    raw_events.sort(key=lambda x: (x[0], x[1]))
+    # Keep strictly causal, exchange-time monotonic prices (avoids stale batched trades
+    # overwriting a fresher ticker mid already received).
+    out: list[tuple[int, float]] = []
+    max_exch_ns = -1
+    for recv_ms, exch_ns, price in raw_events:
+        if exch_ns > 0 and exch_ns < max_exch_ns:
+            continue
+        if exch_ns > max_exch_ns:
+            max_exch_ns = exch_ns
+        if out and out[-1][0] == recv_ms:
+            out[-1] = (recv_ms, price)
+        else:
+            out.append((recv_ms, price))
+    return out
+
+
+def load_dec6_dataset(
+    root: Path = Path("data"),
+    *,
+    day: str = "2026-12-06",
+    product: str = "btc-5m",
+    require_spot: bool = True,
+) -> Dec6Dataset:
+    """Load Dec 6 BTC 5m full-book windows with US books, T&S, 1s BRTI prints, and Coinbase spot."""
+    lo, hi = day_bounds(day)
+    us_store = Store(root, product, venue="us")
+    book_cols = [
+        "slug",
+        "server_ms",
+        "recv_ms",
+        "state",
+        "best_bid",
+        "best_ask",
+        "bid_px",
+        "bid_sz",
+        "ask_px",
+        "ask_sz",
+    ]
+    lf = us_store.scan("books", lo, hi)
+    have = lf.collect_schema().names()
+    books = (
+        lf.select([c for c in book_cols if c in have])
+        .collect()
+        .filter(pl.col("server_ms").is_between(lo * 1000 - 5000, hi * 1000))
+    )
+    mk = load_markets(root, product).filter(pl.col("up_won").is_not_null())
+    cov = books.group_by("slug").agg(
+        b0=pl.col("server_ms").min(),
+        b1=pl.col("server_ms").max(),
+    )
+    win = (
+        mk.join(cov, on="slug")
+        .filter(
+            (pl.col("b0") <= pl.col("window_start") * 1000 + 5000)
+            & (pl.col("b1") >= pl.col("window_end") * 1000 - 20000)
+        )
+        .sort("window_start")
+    )
+
+    t_min = int(win["window_start"].min())
+    t_max = int(win["window_end"].max())
+    spot = _load_coinbase_spot(root, t_min - 3600, t_max + 60)
+
+    if require_spot and spot:
+        spot_ts = np.array([t for t, _ in spot], dtype=np.int64)
+        keep_slugs = []
+        for r in win.iter_rows(named=True):
+            ws_ms = int(r["window_start"]) * 1000
+            we_ms = int(r["window_end"]) * 1000
+            c = int(
+                np.searchsorted(spot_ts, we_ms, side="left")
+                - np.searchsorted(spot_ts, ws_ms, side="left")
+            )
+            if c >= 100:
+                keep_slugs.append(r["slug"])
+        win = win.filter(pl.col("slug").is_in(keep_slugs)).sort("window_start")
+
+    slugs = win["slug"].to_list()
+    tns_df = tns_mod.load(root, product, day, day).filter(pl.col("slug").is_in(slugs))
+    prints_df = load_prints(root, product, lo, hi)
+    sided = infer_sides(tns_df, prints_df, books)
+
+    books_by_slug = {
+        k_s[0]: df
+        for k_s, df in books.filter(pl.col("slug").is_in(slugs))
+        .partition_by("slug", as_dict=True)
+        .items()
+    }
+    fills_by_slug = {
+        k_s[0]: df
+        for k_s, df in sided.filter(pl.col("slug").is_in(slugs))
+        .partition_by("slug", as_dict=True)
+        .items()
+    }
+    index_prints = load_index(root, asset="btc")
+    return Dec6Dataset(
+        windows=win,
+        books_by_slug=books_by_slug,
+        fills_by_slug=fills_by_slug,
+        index_prints=index_prints,
+        spot_updates=spot,
+        spot_source="coinbase_btc_usd_ticker_trades",
+    )
+
+
+def run_dataset(
+    ds: Dec6Dataset,
+    config: BacktestConfig,
+    *,
+    reps: int = 2000,
+    seed: int = 20261130,
+    persist_risk: bool = True,
+) -> BacktestSummary:
+    """Run one `BacktestConfig` across every window in `ds`."""
+    risk_mgr = Risk(config.params) if persist_risk else None
+    results: list[WindowResult] = []
+    for r in ds.windows.iter_rows(named=True):
+        slug = str(r["slug"])
+        bk_w = ds.books_by_slug.get(slug)
+        fl_w = ds.fills_by_slug.get(slug)
+        if bk_w is None or fl_w is None:
+            continue
+        k_val = float(r["price_to_beat"]) if r["price_to_beat"] is not None else None
+        results.append(
+            simulate_window(
+                bk_w,
+                fl_w,
+                slug=slug,
+                window_start=int(r["window_start"]),
+                window_end=int(r["window_end"]),
+                k=k_val,
+                up_won=bool(r["up_won"]),
+                index_prints=ds.index_prints,
+                spot_updates=ds.spot_updates,
+                config=config,
+                risk=risk_mgr if persist_risk else Risk(config.params),
+            )
+        )
+    return summarize_backtest(results, reps=reps, seed=seed)
+
+
+def _phase5_params(**overrides) -> LiveParams:
+    """Section 9 Phase 5 parameter preset (`q_max=50, size=10`)."""
+    base = LiveParams(
+        size=10.0,
+        q_max=50.0,
+        d_max_usd_per_bp=2.0,
+        v_max_usd=25.0,
+        l_w_usd=25.0,
+        model_weight=0.0,
+        min_abs_moneyness=0.20,
+        max_abs_moneyness=0.40,
+        our_reaction_p95_s=0.15,
+    )
+    return replace(base, **overrides)
+
+
+def _live10_params(**overrides) -> LiveParams:
+    """$10 live guard parameter preset (`q_max=10, size=1`)."""
+    base = LiveParams(
+        size=1.0,
+        q_max=10.0,
+        d_max_usd_per_bp=1.0,
+        v_max_usd=5.0,
+        l_w_usd=5.0,
+        model_weight=0.0,
+        min_abs_moneyness=0.20,
+        max_abs_moneyness=0.40,
+        our_reaction_p95_s=0.15,
+    )
+    return replace(base, **overrides)
+
+
+def run_dec6_comparison(
+    root: Path = Path("data"),
+    *,
+    require_spot: bool = True,
+    reps: int = 2000,
+    seed: int = 20261130,
+) -> dict[str, BacktestSummary]:
+    """Run apples-to-apples Dec 6 BTC 5m comparison across strategies and latencies.
+
+    Strategies compared on the exact same recorded windows:
+      1. `naive_touch_e3_q50_p95`: E3 instant-cancel back-of-queue touch joiner (reproduces
+         `census/e3_analysis.py` on identical windows).
+      2. `naive_touch_q50_p50/p95/p99`: realistic cancel-race naive touch joiner (`q_max=50`,
+         `size=10`) at 50 / 150 / 250 ms latency.
+      3. `plan_mid_q50_p50/p95/p99`: plan strategy (`model_weight=0.0`, band `[0.20, 0.40]`,
+         skew, delta/latency no-quote, spot-driven cancel-first, exit manager, `q_max=50`,
+         `size=10`) at 50 / 150 / 250 ms latency.
+      4. `plan_mid_q10_p50/p95/p99`: same with `$10` live params (`q_max=10, size=1`).
+      5. `plan_blend_q50_p50/p95/p99`: same with `model_weight=0.5` (`q_max=50, size=10`).
+      6. `plan_mid_fullband_q50_p95`: `model_weight=0.0` on `[0.00, 0.40]` band at 150 ms
+         (isolates the `[0.20, 0.40]` band vs skew + spot cancel-first).
+      7. `plan_mid_nospotcancel_q50_p95`: `model_weight=0.0` on `[0.20, 0.40]` with
+         `spot_cancel_first=False` at 150 ms (isolates spot-driven cancel-first).
+      8. `plan_mid_proxy_se_q50_p95`: sensitivity check using the E5 7-exchange Kalman proxy
+         residual `s_e = 0.26 bp` instead of single-exchange Coinbase's `~0.97 bp`.
+    """
+    ds = load_dec6_dataset(root, require_spot=require_spot)
+    configs: dict[str, BacktestConfig] = {
+        "naive_touch_e3_q50_p95": BacktestConfig(
+            params=_phase5_params(),
+            latency=LatencyModel(
+                order_latency_ms=150,
+                cancel_latency_ms=0,
+                use_recorded_recv_ms=False,
+            ),
+            strategy_mode="naive_touch",
+            naive_instant_cancel=True,
+        ),
+        "naive_touch_q50_p50": BacktestConfig(
+            params=_phase5_params(),
+            latency=LatencyModel(order_latency_ms=50, cancel_latency_ms=50),
+            strategy_mode="naive_touch",
+        ),
+        "naive_touch_q50_p95": BacktestConfig(
+            params=_phase5_params(),
+            latency=LatencyModel(order_latency_ms=150, cancel_latency_ms=150),
+            strategy_mode="naive_touch",
+        ),
+        "naive_touch_q50_p99": BacktestConfig(
+            params=_phase5_params(),
+            latency=LatencyModel(order_latency_ms=250, cancel_latency_ms=250),
+            strategy_mode="naive_touch",
+        ),
+    }
+
+    for tag, lat_ms in (("p50", 50), ("p95", 150), ("p99", 250)):
+        lat = LatencyModel(order_latency_ms=lat_ms, cancel_latency_ms=lat_ms)
+        configs[f"plan_mid_q50_{tag}"] = BacktestConfig(
+            params=_phase5_params(model_weight=0.0),
+            latency=lat,
+            spot_cancel_first=True,
+        )
+        configs[f"plan_mid_q10_{tag}"] = BacktestConfig(
+            params=_live10_params(model_weight=0.0),
+            latency=lat,
+            spot_cancel_first=True,
+        )
+        configs[f"plan_blend_q50_{tag}"] = BacktestConfig(
+            params=_phase5_params(model_weight=0.5),
+            latency=lat,
+            spot_cancel_first=True,
+        )
+
+    lat_p95 = LatencyModel(order_latency_ms=150, cancel_latency_ms=150)
+    configs["plan_mid_fullband_q50_p95"] = BacktestConfig(
+        params=_phase5_params(model_weight=0.0, min_abs_moneyness=0.0, max_abs_moneyness=0.40),
+        latency=lat_p95,
+        spot_cancel_first=True,
+    )
+    configs["plan_mid_nospotcancel_q50_p95"] = BacktestConfig(
+        params=_phase5_params(model_weight=0.0),
+        latency=lat_p95,
+        spot_cancel_first=False,
+    )
+    configs["plan_mid_proxy_se_q50_p95"] = BacktestConfig(
+        params=_phase5_params(model_weight=0.0),
+        latency=lat_p95,
+        spot_cancel_first=True,
+        fixed_s_e_bp=0.26,
+    )
+    configs["plan_blend_proxy_se_q50_p95"] = BacktestConfig(
+        params=_phase5_params(model_weight=0.5),
+        latency=lat_p95,
+        spot_cancel_first=True,
+        fixed_s_e_bp=0.26,
+    )
+
+    return {
+        name: run_dataset(ds, cfg, reps=reps, seed=seed)
+        for name, cfg in configs.items()
+    }

@@ -1,0 +1,169 @@
+"""Live parameters (plan section 9 starting guesses, scaled to the $10 guard).
+
+Every key lives in config/live_us.toml [live]; `from_config` rejects unknown keys.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, fields
+
+from strategy.live.calendar import Schedule
+
+
+@dataclass(frozen=True)
+class LiveParams:
+    asset: str = "btc"
+    horizon: str = "5m"
+    # quoter (7.4)
+    h_min: float = 0.01                 # 1 tick
+    c0: float = 0.005                   # base half-spread, price units
+    c1: float = 1.5                     # latency-term multiplier
+    c2: float = 0.0                     # toxicity weight: 0 until a signal passes E7
+    tau_floor_s: float = 0.05
+    our_reaction_p95_s: float = 0.15    # spot event to cancel ack (E4, New York)
+    competitor_reaction_s: float = 0.01
+    venue_taker_delay_s: float = 0.0
+    theta: float = 0.5                  # requote when fair moves more than theta x h
+    size: float = 1.0                   # contracts per quote
+    q_max: float = 10.0                 # contracts per market
+    min_seconds_after_open: float = 3.0
+    late_zone_s: float = 15.0           # no quotes this close to the end with p in 0.2..0.8
+    late_zone_lo: float = 0.2
+    late_zone_hi: float = 0.8
+    stop_quoting_s: float = 5.0         # no quotes at all in the last seconds
+    min_abs_moneyness: float = 0.20     # census band (hypothesis under test)
+    max_abs_moneyness: float = 0.40
+    # fair value (7.3)
+    model_weight: float = 0.5           # logit blend: b1 on the model, 1 - b1 on mid
+    vol_model: str = "ewma"             # "ewma" | "har5" (E6 5s HAR-RV on 1m/5m/30m/6h)
+    use_kalman_nowcast: bool = False    # E5 section 7.3 Kalman nowcast filter
+    sigma_return_s: int = 5             # returns used for the EWMA variance
+    sigma_halflife_s: float = 300.0
+    sigma_floor_bp: float = 0.3         # per root-second
+    sigma_cap_bp: float = 20.0
+    sigma_min_obs: int = 30             # returns before sigma is trusted
+    nowcast_resid_bp: float = 1.0       # |e| limit on the last 3 prints (quote rule)
+    s_e_max_bp: float = 0.5
+    k_match_bp: float = 1.0             # our recomputed K vs the stamped K
+    # staleness (7.1)
+    spot_stale_late_s: float = 0.2      # last 120 s with p in 0.2..0.8
+    spot_stale_s: float = 0.5
+    index_stale_s: float = 2.0
+    book_stale_s: float = 1.0
+    print_without_book_s: float = 1.0
+    feed_reset_s: float = 5.0           # #1: quoting resumes after this long healthy (plan 7.6)
+    # risk (7.6), scaled to $10
+    d_max_usd_per_bp: float = 1.0
+    v_max_usd: float = 5.0
+    l_w_usd: float = 5.0                # worst-case loss per window (block, and kill switch 14)
+    l_d_usd: float = 15.0               # daily loss: kill switch 14 stops the day ($75 scaled)
+    markout_breaker_c: float = -1.0
+    markout_n: int = 20
+    markout_pause_s: float = 900.0
+    streak_n: int = 5
+    streak_window_s: float = 10.0
+    streak_pause_s: float = 60.0
+    losing_windows: int = 6
+    losing_pause_s: float = 3600.0
+    spot_shock_sigma: float = 4.0
+    spot_shock_window_s: float = 5.0
+    reject_rate_max: float = 0.05       # genuine order errors (not post-only crosses)
+    reject_min_orders: int = 10
+    reject_pause_s: float = 300.0
+    # post-only crossing rejects: routine when the book moves, so their own, looser breaker.
+    # The regex matches the venue's reject text (VERIFY: no recorded body yet); only 4xx
+    # answers to post-only creates are considered.
+    postonly_reject_re: str = "cross|participat|post.?only"
+    postonly_reject_rate_max: float = 0.5
+    postonly_reject_pause_s: float = 60.0
+    loop_stall_s: float = 0.25
+    # exits (7.5): a taker exit must clear the hold value by fee + buffer, on a position big
+    # enough to be worth its fee, and only from a venue book that tracks the fair input
+    exit_buffer: float = 0.0            # price units beyond the fee (0.01 = 1c)
+    exit_min_qty: float = 0.0           # no aggressive exit below this many contracts
+    exit_fee_unrebated: bool = False    # threshold on the full taker fee, not the rebated one
+    exit_book_max_age_s: float = 0.5    # no exit when the book trails the fair input by more
+    # kill switches (7.6 table); each one logs its trips and clears
+    kill_nowcast_bp: float = 2.0        # #3: |e| above this on any of the last 3 prints
+    ack_window_s: float = 60.0          # #7: current ack median over this window
+    ack_baseline_s: float = 600.0       # #7: rolling baseline from the acks before that
+    ack_min_n: int = 3                  # acks needed in each window before judging
+    ack_widen_x: float = 3.0            # #7: widen at this multiple of the baseline
+    ack_cancel_x: float = 5.0           # #7: cancel all at this multiple
+    ack_widen_factor: float = 1.5       # half-spread multiplier while widened
+    # #8: the client's rate_headroom() is the NON-reserved share of the request budget (0..1),
+    # 0.0 right after a 429. Each level trips only after its headroom stays low for the
+    # dwell, so one 429 does not cancel everything; it clears once headroom is above the
+    # level plus the clear margin (hysteresis).
+    headroom_throttle: float = 0.20     # below this for the dwell: skip non-essential requotes
+    headroom_throttle_dwell_s: float = 30.0   # plan 7.6: "below 20% for 30 s"
+    headroom_cancel: float = 0.05       # below this for the dwell: cancel all
+    headroom_cancel_dwell_s: float = 5.0
+    headroom_clear_margin: float = 0.05
+    clock_check_s: float = 60.0         # #12: NTP offset cadence (off the loop)
+    clock_max_ms: float = 5.0           # #12: halt while |offset| is above this
+    clock_max_age_s: float = 180.0      # #12: older than this halts like no reading (3x check)
+    clock_server: str = "time.apple.com"
+    balance_tol_usd: float = 0.02       # #11: unexplained cash tolerance
+    balance_lag_s: float = 180.0        # #11: venue posting lag allowed for our flows
+    balance_reserves_resting: bool = False  # VERIFY whether currentBalance holds back resting bids
+    # calendar (7.6, 7.7): maintenance, macro releases, missing next window
+    calendar_tz: str = "America/New_York"
+    maintenance_weekday: int = 3        # Thursday
+    maintenance_start: str = "06:00"
+    maintenance_end: str = "08:00"
+    maintenance_lead_s: float = 600.0   # stop and cancel this long before maintenance
+    macro_events: tuple[str, ...] = ()  # ISO datetimes (naive = calendar_tz), 8:30 ET and 2 PM ET
+    macro_blackout_s: float = 120.0
+    next_window_lead_s: float = 60.0    # pause if the next window is not listed this early
+    # execution (7.7)
+    loop_interval_s: float = 0.05
+    reconcile_orders_s: float = 5.0
+    reconcile_positions_s: float = 60.0
+    min_requote_ms: float = 0.0         # per-side placement cooldown; cancels/exits never delayed
+    api_taker_theta: float = 0.0695
+    taker_rebate: float = 0.70          # API taker rebate program, to Dec 31, 2026
+    exit_cancel_after_s: float = 1.0    # a taker exit's unfilled rest is cancelled
+    # dead-man quotes (7.7): good-till-date this far ahead, replaced this long before expiry.
+    # 0 turns them off (GTC, cancelled on every exit path). Checked on the wire per run.
+    gtd_s: float = 10.0
+    gtd_refresh_s: float = 3.0
+    gtd_check_ahead_s: float = 5.0      # expiry of the check's far bid
+
+    def __post_init__(self) -> None:
+        if self.vol_model not in ("ewma", "har5"):
+            raise ValueError(f"unknown vol_model {self.vol_model!r}; expected 'ewma' or 'har5'")
+        if self.min_requote_ms < 0.0:
+            raise ValueError(f"min_requote_ms must be >= 0, got {self.min_requote_ms}")
+        object.__setattr__(self, "macro_events", tuple(self.macro_events))
+        try:
+            re.compile(self.postonly_reject_re)
+        except re.error as e:
+            raise ValueError(f"postonly_reject_re does not compile: {e}") from e
+        if self.ack_cancel_x < self.ack_widen_x:
+            raise ValueError("ack_cancel_x must be at least ack_widen_x")
+        if self.headroom_cancel > self.headroom_throttle:
+            raise ValueError("headroom_cancel must not exceed headroom_throttle")
+        if self.exit_buffer < 0 or self.exit_min_qty < 0 or self.exit_book_max_age_s < 0:
+            raise ValueError("exit_buffer, exit_min_qty and exit_book_max_age_s must be >= 0")
+        if self.clock_max_age_s <= self.clock_check_s:
+            raise ValueError("clock_max_age_s must exceed clock_check_s, or every reading expires "
+                             "between checks")
+        if self.feed_reset_s < 0 or self.l_d_usd <= 0 or self.l_w_usd <= 0:
+            raise ValueError("feed_reset_s must be >= 0; l_w_usd and l_d_usd must be > 0")
+        Schedule.from_params(self)      # raises on a bad zone, time or macro event
+
+    @classmethod
+    def from_config(cls, cfg: dict) -> LiveParams:
+        known = {f.name for f in fields(cls)}
+        live = cfg.get("live", {})
+        unknown = set(live) - known
+        if unknown:
+            raise ValueError(f"unknown [live] keys: {sorted(unknown)}")
+        return cls(**live)
+
+    @property
+    def tau_gap_s(self) -> float:
+        gap = self.our_reaction_p95_s - (self.competitor_reaction_s + self.venue_taker_delay_s)
+        return max(0.0, gap) + self.tau_floor_s

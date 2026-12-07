@@ -1,0 +1,222 @@
+"""KPI math for live runs (plan 10, 12 Phase 5 and 13), shared by the app and pilot_report.
+
+The app computes rolling and per-window KPIs with these functions from the same records it
+writes to disk, and pilot_report rebuilds them from those files, so the two agree.
+
+Conventions: money in USD; prices in Up terms (0 to 1); edges and markouts in cents per
+contract. A markout is favourable to us when positive: a bid (we bought Up at p) marks at
+mid_h - p, an ask (we sold Up at p) at p - mid_h. A settlement mark uses the outcome value
+(1 if Up won). The window is the statistical unit: intervals resample whole windows.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from collections.abc import Sequence
+
+HORIZONS = (1, 5, 30, 60)
+BOOT = 2000
+SEED = 20261206
+TTC_BUCKETS = ((60.0, "<60 s"), (150.0, "60-150 s"), (300.0, "150-300 s"), (math.inf, ">300 s"))
+
+
+def mark_c(side: str, price: float, ref: float) -> float:
+    """Markout in cents per contract in Up terms: positive is favourable."""
+    return 100.0 * ((ref - price) if side == "bid" else (price - ref))
+
+
+def pctl(xs: Sequence[float | None], p: float) -> float | None:
+    """Linear-interpolation percentile (numpy's default); None when there is no data."""
+    v = sorted(x for x in xs if x is not None)
+    if not v:
+        return None
+    k = (len(v) - 1) * p
+    lo, hi = math.floor(k), math.ceil(k)
+    return v[lo] + (v[hi] - v[lo]) * (k - lo)
+
+
+def ratio_ci(
+    rows: Sequence[tuple[str, float, float]],
+    *,
+    boot: int = BOOT,
+    seed: int = SEED,
+    alpha: float = 0.05,
+) -> dict:
+    """sum(num) / sum(den) over rows, with a 95% interval from a cluster bootstrap.
+
+    rows are (cluster, num, den); the cluster is the window. Resampling draws whole clusters
+    with replacement, so the interval reflects the number of windows, not of fills. The
+    interval is None with fewer than two clusters or no denominator."""
+    agg: dict[str, list[float]] = {}
+    for c, n, d in rows:
+        a = agg.setdefault(c, [0.0, 0.0])
+        a[0] += n
+        a[1] += d
+    cl = [(n, d) for n, d in agg.values()]
+    den = sum(d for _, d in cl)
+    num = sum(n for n, _ in cl)
+    out: dict = {
+        "value": num / den if den > 0 else None,
+        "lo": None,
+        "hi": None,
+        "n_clusters": len(cl),
+        "den": den,
+    }
+    if den <= 0 or len(cl) < 2 or boot <= 0:
+        return out  # boot=0: point estimate only (the live loop must not stall on a bootstrap)
+    rng = random.Random(seed)
+    k = len(cl)
+    stats = []
+    for _ in range(boot):
+        sn = sd = 0.0
+        for _ in range(k):
+            n, d = cl[rng.randrange(k)]
+            sn += n
+            sd += d
+        if sd > 0:
+            stats.append(sn / sd)
+    if stats:
+        out["lo"], out["hi"] = pctl(stats, alpha / 2), pctl(stats, 1 - alpha / 2)
+    return out
+
+
+def ttc_bucket(seconds_to_close: float | None) -> str | None:
+    if seconds_to_close is None:
+        return None
+    for limit, label in TTC_BUCKETS:
+        if seconds_to_close < limit:
+            return label
+    return TTC_BUCKETS[-1][1]
+
+
+def marks_of(f: dict) -> dict:
+    return f.get("marks") or {}
+
+
+def markout_table(fills: Sequence[dict], by=None, boot: int = BOOT) -> dict:
+    """Qty-weighted markout per horizon (cents per contract), optionally split by `by(fill)`.
+
+    Fills are dicts with slug, qty and marks {"1","5","30","60","settle": cents or None}."""
+    groups: dict[str, dict] = {}
+    keys = [str(h) for h in HORIZONS] + ["settle"]
+
+    def table(fs: Sequence[dict]) -> dict:
+        return {
+            h: {
+                "n_fills": sum(1 for f in fs if marks_of(f).get(h) is not None),
+                **ratio_ci(
+                    [
+                        (f["slug"], f["qty"] * marks_of(f)[h], f["qty"])
+                        for f in fs
+                        if marks_of(f).get(h) is not None
+                    ],
+                    boot=boot,
+                ),
+            }
+            for h in keys
+        }
+
+    if by is None:
+        return table(fills)
+    for f in fills:
+        groups.setdefault(str(by(f)), []).append(f)
+    return {g: table(fs) for g, fs in sorted(groups.items())}
+
+
+def exit_share(fills: Sequence[dict], boot: int = BOOT) -> dict:
+    """f_exit: contracts exited as taker over all contracts traded (plan target 10% or less)."""
+    return ratio_ci(
+        [(f["slug"], f["qty"] if f.get("exit") else 0.0, f["qty"]) for f in fills], boot=boot
+    )
+
+
+def per_contract_cents(windows: Sequence[dict], boot: int = BOOT) -> dict:
+    """Net P&L per contract traded, in cents, with the window-clustered interval.
+
+    Every settled window counts (a window without fills adds to the cluster count, not to the
+    sums), so the interval reflects the windows that were open to trade."""
+    return ratio_ci(
+        [
+            (w["slug"], float(w.get("net_usd", 0.0)) * 100.0, float(w.get("contracts", 0.0)))
+            for w in windows
+        ],
+        boot=boot,
+    )
+
+
+def score_prob(pairs: Sequence[tuple[str, float, int]], boot: int = BOOT) -> dict:
+    """Brier and log loss of probabilities against outcomes; pairs are (window, p, outcome)."""
+
+    def ll(p: float, y: int) -> float:
+        p = min(max(p, 1e-6), 1 - 1e-6)
+        return -(y * math.log(p) + (1 - y) * math.log(1 - p))
+
+    brier = ratio_ci([(w, (p - y) ** 2, 1.0) for w, p, y in pairs], boot=boot)
+    logl = ratio_ci([(w, ll(p, y), 1.0) for w, p, y in pairs], boot=boot)
+    return {"brier": brier, "log_loss": logl}
+
+
+def pearson(xs: Sequence[float], ys: Sequence[float]) -> float | None:
+    n = len(xs)
+    if n < 10:
+        return None
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    if sxx <= 0 or syy <= 0:
+        return None
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True)) / math.sqrt(sxx * syy)
+
+
+def lead_lag(
+    series: Sequence[tuple[Sequence[float], Sequence[float]]], max_lag: int = 5
+) -> dict[int, float | None]:
+    """Correlation of 1 s changes of a with changes of b, k seconds later, pooled per window.
+
+    Each series is one window's aligned 1 Hz values (a, b). Lag k > 0 means b moves k seconds
+    after a; lag k < 0 means b moves first. Pairs never cross a window boundary."""
+    diffs = [
+        ([a[i] - a[i - 1] for i in range(1, len(a))], [b[i] - b[i - 1] for i in range(1, len(b))])
+        for a, b in series
+    ]
+    out: dict[int, float | None] = {}
+    for k in range(-max_lag, max_lag + 1):
+        xs: list[float] = []
+        ys: list[float] = []
+        for da, db in diffs:
+            for i in range(len(da)):
+                j = i + k
+                if 0 <= j < len(db):
+                    xs.append(da[i])
+                    ys.append(db[j])
+        out[k] = pearson(xs, ys)
+    return out
+
+
+def status(value: float | None, n: int | None, min_n: int, passed: bool | None) -> str:
+    """pass or fail when the sample is large enough; insufficient-n below it; no data if None."""
+    if value is None or passed is None:
+        return "no data"
+    if min_n and (n or 0) < min_n:
+        return "insufficient-n"
+    return "pass" if passed else "fail"
+
+
+def fill_rate(fills: int, quote_s: float, windows_quoted: int, windows_with_fill: int) -> dict:
+    """Fills per minute with a quote resting, and the share of quoted windows with a fill."""
+    return {
+        "per_quote_minute": fills / (quote_s / 60.0) if quote_s > 0 else None,
+        "windows_quoted": windows_quoted,
+        "windows_with_fill": windows_with_fill,
+        "share_windows_with_fill": (windows_with_fill / windows_quoted if windows_quoted else None),
+    }
+
+
+def time_weighted(samples: Sequence[tuple[float, float]]) -> dict:
+    """(dt seconds, value) pairs: time-weighted mean and max of the value."""
+    tot = sum(dt for dt, _ in samples)
+    return {
+        "mean": sum(dt * v for dt, v in samples) / tot if tot > 0 else None,
+        "max": max((v for dt, v in samples if dt > 0), default=None),
+    }

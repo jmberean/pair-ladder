@@ -9,12 +9,13 @@ cannot fill except the cross test, which checks that post-only rejects:
   2. place a far bid, read it back          (ack latency, order state, balance fields)
   3. modify its price                       (does the id survive a cancel-replace)
   4. cancel it                              (state after cancel)
-  5. post-only bid at the best ask          (must be rejected, not filled)
-  6. post-only BUY_SHORT at 0.97            (short-side price convention: rests -> the
-                                             price is the Up price; rejected as crossing
-                                             -> the price is the Down price)
-  7. cancel-all for the market              (nothing left open)
-  8. private WebSocket                      (which events arrived, and how fast)
+  5. good-till-date far bid, 5 s ahead     (accepted, and expired by the venue)
+  6. post-only bid at the best ask          (must be rejected, not filled)
+  7. post-only BUY_SHORT at 0.97 and 0.03   (short-side price convention: the one that
+                                             rests says which price the venue reads;
+                                             see venues/pm_us/venue_checks.py)
+  8. cancel-all for the market              (nothing left open)
+  9. private WebSocket                      (which events arrived, and how fast)
 
 Worst case if post-only were ignored: one contract at the ask, under $1.
 """
@@ -30,8 +31,16 @@ from typing import Any
 
 from risk.guard import Guard
 from venues.pm_us.account import net_up, usd_cash
+from venues.pm_us.books import VenueBooks, ws_books
 from venues.pm_us.client import ApiError, UsClient
-from venues.pm_us.markets import Window, current_window, top_of_book, updown_windows
+from venues.pm_us.markets import (
+    Window,
+    current_window,
+    top_of_book,
+    updown_windows,
+    window_at,
+)
+from venues.pm_us.venue_checks import check_good_till, check_short_convention, limit_req
 from venues.pm_us.ws import PrivateStream
 
 
@@ -67,11 +76,11 @@ async def find_window(client: UsClient, asset: str, horizon: str, min_left: floa
     ms = await client.markets(categories="crypto", active=True, closed=False)
     ws = updown_windows(ms, asset, horizon)
     now = time.time()
-    w = current_window(ws, now)
+    w = current_window(ws, now) or await window_at(client, asset, horizon, now)
     if w and w.seconds_left(now) >= min_left:
         return w
     nxt = [x for x in ws if x.start > now]
-    return nxt[0] if nxt else None
+    return nxt[0] if nxt else await window_at(client, asset, horizon, now, ahead=1)
 
 
 async def check(client: UsClient, asset: str, horizon: str) -> dict:
@@ -100,10 +109,7 @@ async def _sync(client: UsClient, guard: Guard, slug: str) -> tuple[list[dict], 
 
 
 def _req(slug: str, intent: str, px: float, qty: float) -> dict:
-    return {"marketSlug": slug, "intent": intent, "type": "ORDER_TYPE_LIMIT",
-            "price": {"value": f"{px:.2f}", "currency": "USD"}, "quantity": qty,
-            "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL", "participateDontInitiate": True,
-            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC"}
+    return limit_req(slug, intent, px, qty)
 
 
 async def _timed(coro) -> tuple[Any, float, Exception | None]:
@@ -126,9 +132,11 @@ async def probe(client: UsClient, guard: Guard, cfg: dict, out_dir: Path) -> Rep
         return rep
     slug = rep.market = w.slug
     assert client.signer is not None
-    async with PrivateStream(client.s.ws_base, client.signer, [slug]) as stream:
+    async with (PrivateStream(client.s.ws_base, client.signer, [slug]) as stream,
+                ws_books(client.s.ws_base, client.signer, [slug]) as (books, _)):
         try:
-            await _run_steps(client, guard, rep, slug, qty, far)
+            await _run_steps(client, guard, rep, slug, qty, far, books,
+                             float(m.get("max_book_age_s", 3.0)))
         finally:
             s = rep.step("cancel_all (cleanup)")
             ids, s.ms, err = await _timed(client.cancel_all([slug]))
@@ -156,15 +164,34 @@ async def _ws_settle(stream: PrivateStream) -> None:
     await asyncio.sleep(2.0)  # let trailing order events arrive
 
 
+def _fresh_top(books: VenueBooks, slug: str, max_age: float
+               ) -> tuple[float | None, float | None, str | None]:
+    """Best bid and ask from the WebSocket book, plus a reason if it is too stale or
+    extreme to probe against.
+
+    The post-only and short-convention checks price against the touch. A frozen book (Dec 6,
+    2026: the REST book served one snapshot for minutes) would make them rest or cross by
+    accident and report a wrong finding.
+    """
+    bad = books.staleness(slug, time.time(), max_age, print_gap=1.0)
+    b = books.get(slug)
+    bid, ask = (b.bid, b.ask) if b else (None, None)
+    if bad:
+        return bid, ask, f"stale book ({bad})"
+    if bid is None or ask is None or bid < 0.05 or ask > 0.95:
+        return bid, ask, f"book unsuitable for probes: bid {bid} ask {ask}"
+    return bid, ask, None
+
+
 async def _run_steps(client: UsClient, guard: Guard, rep: Report, slug: str, qty: float,
-                     far: float) -> None:
+                     far: float, books: VenueBooks, max_age: float = 3.0) -> None:
     oo, bal0 = await _sync(client, guard, slug)
     rep.findings["balance_start"] = bal0
     rep.findings["open_orders_start"] = oo
-    bid, ask = top_of_book(await client.book(slug))
+    bid, ask, bad = _fresh_top(books, slug, max_age)
     rep.findings["top"] = (bid, ask)
-    if bid is None or ask is None or bid < 0.05 or ask > 0.95 or far >= bid:
-        rep.findings["abort"] = f"book unsuitable for probes: bid {bid} ask {ask}"
+    if bad or far >= bid:
+        rep.findings["abort"] = bad or f"far bid {far} not below the bid {bid}"
         return
 
     s = rep.step("preview far bid")
@@ -206,8 +233,19 @@ async def _run_steps(client: UsClient, guard: Guard, rep: Report, slug: str, qty
     s.detail = {"order_id": live_id, "state": order.get("state"),
                 "error": str(err) if err else None}
 
+    s = rep.step("good-till-date far bid (venue must expire it)")
+    t0 = time.perf_counter()
+    r = await check_good_till(client, slug, px=far, qty=qty)
+    s.ms = (time.perf_counter() - t0) * 1000
+    s.ok, s.detail = bool(r["ok"]), r
+    rep.findings["good_till_date"] = "ok" if r["ok"] else r.get("why")
+    await _sync(client, guard, slug)
+
+    bid, ask, bad = _fresh_top(books, slug, max_age)
+    if bad:
+        rep.findings["abort"] = f"before the post-only check: {bad}"
+        return
     s = rep.step("post-only at best ask (must reject)")
-    bid, ask = top_of_book(await client.book(slug))
     r, s.ms, err = await _timed(client.create(_req(slug, "ORDER_INTENT_BUY_LONG", ask, qty)))
     execs = (r or {}).get("executions") or []
     filled = any(e.get("type") in ("EXECUTION_TYPE_FILL", "EXECUTION_TYPE_PARTIAL_FILL")
@@ -221,16 +259,14 @@ async def _run_steps(client: UsClient, guard: Guard, rep: Report, slug: str, qty
         rep.findings["abort"] = "post-only was not honoured; convention test skipped"
         return
 
-    s = rep.step("BUY_SHORT post-only at 0.97 (price convention)")
-    bid, ask = top_of_book(await client.book(slug))
-    r, s.ms, err = await _timed(client.create(_req(slug, "ORDER_INTENT_BUY_SHORT", 0.97, qty)))
-    oid = (r or {}).get("id")
-    oo, _ = await _sync(client, guard, slug)
-    rests = any(o.get("id") == oid for o in oo) if oid else False
-    txt = (str(err) if err else json.dumps(r)).upper()
-    crossed = "CROSS" in txt or "PARTICIPATE" in txt or "POST_ONLY" in txt
-    conv = "yes" if rests else ("no" if crossed else "inconclusive")
-    s.ok = conv != "inconclusive"
-    s.detail = {"order_id": oid, "top": (bid, ask), "rests": rests, "response": r,
-                "open_after": oo, "error": str(err) if err else None, "convention": conv}
-    rep.findings["short_price_convention"] = conv
+    bid, ask, bad = _fresh_top(books, slug, max_age)
+    if bad:
+        rep.findings["abort"] = f"before the convention check: {bad}"
+        return
+    s = rep.step("BUY_SHORT post-only at 0.97 and 0.03 (price convention)")
+    t0 = time.perf_counter()
+    r = await check_short_convention(client, slug, bid, ask, qty=qty)
+    s.ms = (time.perf_counter() - t0) * 1000
+    s.ok, s.detail = r["convention"] in ("yes", "no"), r
+    rep.findings["short_price_convention"] = r["convention"]
+    await _sync(client, guard, slug)

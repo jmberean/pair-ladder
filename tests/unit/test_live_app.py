@@ -1,0 +1,957 @@
+"""The live maker's loop against a fake venue and a fake index feed."""
+import asyncio
+import json
+import threading
+import time
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from metadata.monitor import extract_rule_snapshot, snapshot_regime_id
+from risk.guard import Caps, Guard
+from strategy.live import calendar
+from strategy.live.app import LiveApp
+from strategy.live.exits import net_fee_per_contract
+from strategy.live.params import LiveParams
+from strategy.live.quoter import Want
+from strategy.mvp_maker import EventLog
+from venues.pm_us.books import VenueBooks
+from venues.pm_us.client import ApiError
+from venues.pm_us.markets import slug_for
+from venues.pm_us.venue_checks import good_till_iso, parse_time
+
+T0 = 1796000000.0            # window start; the clock starts 100 s in
+SLUG = "cpc-btc-updown-5m-2026-11-29-1013z"
+K = 90000.0
+
+
+def iso(t: float) -> str:
+    return datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%dT%H:%M:%S.%f") + "000Z"
+
+
+def market(status="MARKET_STATUS_OPEN", resolved_up=None, *,
+           slug=SLUG, start=T0, end=T0 + 300, tick=0.01, fee=0.11) -> dict:
+    m = {"slug": slug, "status": status, "orderPriceMinTickSize": tick, "minimumTradeQty": 0.01,
+         "feeCoefficient": fee, "outcomes": ["Yes", "No"],
+         "assetPriceTerms": {"marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
+                             "asset": {"symbol": "btc"}, "horizon": "5m", "priceToBeat": K,
+                             "windowStart": iso(start), "windowEnd": iso(end)}}
+    if resolved_up is not None:
+        m["status"] = "MARKET_STATUS_RESOLVED"
+        m["outcomePrices"] = ["1", "0"] if resolved_up else ["0", "1"]
+    return m
+
+
+class FakeFeed:
+    def __init__(self, clock):
+        self.clock, self.level = clock, K * (1 + 3e-4)
+        self.n_ret, self.var_ewma, self.books = 100, (0.7e-4) ** 2, {}
+
+    @property
+    def now_t(self):
+        return self.clock[0]
+
+    def staleness(self, now, a, b):
+        return None
+
+    def s_e_bp(self):
+        return 0.2
+
+    def sigma(self, lo, hi):
+        return 0.7e-4
+
+    def move_bp(self, now, w):
+        return 0.0
+
+    def i_hat(self):
+        return self.level
+
+    def print_at(self, t):
+        return self.level if t <= self.clock[0] else None
+
+    def mean_prints(self, last):
+        return K
+
+    def last_resid_bp(self, n):
+        return [0.1, -0.1, 0.1]
+
+    async def run(self):
+        await asyncio.sleep(3600)
+
+
+class FakeStream:
+    def __init__(self):
+        self.subs = []
+
+    async def add(self, kind, slugs):
+        self.subs.append((kind, tuple(slugs)))
+
+    async def run(self):
+        await asyncio.sleep(3600)
+
+
+class FakeVenue:
+    """Open orders, positions and cash; post-only against its own touch; good-till-date
+    expiry on the test clock; `convention` is the price a short intent carries."""
+
+    def __init__(self, guard, clock, convention="yes", gtd_ok=True, post_only=True):
+        self.guard, self.clock, self.orders, self.n, self.pos = guard, clock, [], 0, 0.0
+        self.convention, self.gtd_ok, self.post_only = convention, gtd_ok, post_only
+        self.cash, self.market_doc = 35.0, market()
+        self.cancel_all_calls, self.created, self.docs = [], [], {}
+        self.open_orders_calls = self.positions_calls = self.balances_calls = 0
+        self.bid, self.ask = 0.74, 0.75
+        self.lag_cash, self.cash_lag, self.unlisted = False, [], set()
+
+    def _expire(self):
+        for o in list(self.orders):
+            if o.get("gtt") is not None and self.clock[0] >= o["gtt"]:
+                self.orders.remove(o)
+                self.docs[o["id"]]["state"] = "ORDER_STATE_EXPIRED"
+
+    def _up(self, intent, px):
+        if intent in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_LONG"):
+            return px
+        return px if self.convention == "yes" else round(1 - px, 2)
+
+    async def market(self, slug):
+        if slug in self.unlisted:
+            raise ApiError(404, '{"message":"not found"}', f"/v1/markets/{slug}")
+        return self.market_doc
+
+    def post_cash(self):                      # the venue posts the lagged cash movements
+        self.cash += sum(self.cash_lag)
+        self.cash_lag.clear()
+
+    async def balances(self):
+        self.balances_calls += 1
+        return [{"currency": "USD", "currentBalance": self.cash}]
+
+    async def open_orders(self, slugs):
+        self.open_orders_calls += 1
+        self._expire()
+        return [{k: v for k, v in o.items() if k != "gtt"} for o in self.orders]
+
+    async def order(self, oid):
+        self._expire()
+        return dict(self.docs.get(oid, {}))
+
+    async def positions(self):
+        self.positions_calls += 1
+        return {SLUG: {"netPositionDecimal": str(self.pos)}} if self.pos else {}
+
+    async def create(self, req):
+        self.guard.check(req)
+        self.created.append(req)
+        gtt = None
+        if req["tif"] == "TIME_IN_FORCE_GOOD_TILL_DATE":
+            if not self.gtd_ok:
+                raise ApiError(400, '{"message":"invalid goodTillTime"}', "/v1/orders")
+            gtt = parse_time(req["goodTillTime"])
+        self.n += 1
+        oid = f"o{self.n}"
+        intent, qty = req["intent"], float(req["quantity"])
+        up = self._up(intent, float(req["price"]["value"]))
+        sells_up = intent in ("ORDER_INTENT_SELL_LONG", "ORDER_INTENT_BUY_SHORT")
+        crosses = up <= self.bid if sells_up else up >= self.ask
+        self.docs[oid] = {"id": oid, "state": "ORDER_STATE_NEW", "cumQuantity": "0"}
+        if crosses and self.post_only and req["participateDontInitiate"]:
+            raise ApiError(400, '{"message":"order would cross (participateDontInitiate)"}',
+                           "/v1/orders")
+        o = {"id": oid, "marketSlug": req["marketSlug"], "intent": intent,
+             "price": dict(req["price"]), "quantity": qty, "leavesQuantity": qty,
+             "postOnly": req["participateDontInitiate"], "tif": req["tif"], "gtt": gtt}
+        self.orders.append(o)
+        if crosses:
+            self.fill(oid)
+            return {"id": oid, "executions": [{"type": "EXECUTION_TYPE_FILL"}]}
+        return {"id": oid}
+
+    async def cancel(self, oid, slug):
+        self._cancel(oid)
+
+    def _cancel(self, oid):
+        if oid in self.docs and any(o["id"] == oid for o in self.orders):
+            self.docs[oid]["state"] = "ORDER_STATE_CANCELED"
+        self.orders = [o for o in self.orders if o["id"] != oid]
+
+    async def cancel_all(self, slugs=None):
+        self.cancel_all_calls.append(slugs)
+        ids = [o["id"] for o in self.orders]
+        for i in ids:
+            self._cancel(i)
+        return ids
+
+    def fill(self, oid):                      # the venue fills one of our orders
+        o = next(o for o in self.orders if o["id"] == oid)
+        self.orders.remove(o)
+        qty, intent = float(o["quantity"]), o["intent"]
+        self.pos += qty if intent in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_SHORT") \
+            else -qty
+        up = self._up(intent, float(o["price"]["value"]))
+        flow = {"ORDER_INTENT_BUY_LONG": -qty * up, "ORDER_INTENT_SELL_LONG": qty * up,
+                "ORDER_INTENT_BUY_SHORT": -qty * (1 - up),
+                "ORDER_INTENT_SELL_SHORT": qty * (1 - up)}[intent]
+        if self.lag_cash:
+            self.cash_lag.append(flow)
+        else:
+            self.cash += flow
+        self.docs[oid].update(state="ORDER_STATE_FILLED", cumQuantity=str(qty))
+
+
+def make_app(tmp_path, clock, config_conv="unverified", checks=False, params=None, **venue_kw):
+    caps = Caps(10.0, 5.0, 10.0, 4, ("cpc-btc-updown-",), tmp_path / "KILL")
+    guard = Guard(caps, config_conv)
+    venue = FakeVenue(guard, clock, **venue_kw)
+    books = VenueBooks()
+    app = LiveApp(venue, guard, params or LiveParams(), config_conv, EventLog(tmp_path / "ev"),
+                  FakeFeed(clock), books, FakeStream(), clock_probe=lambda: (0.0, 0.1))
+    asyncio.run(app.clock_check(clock[0]))   # kill switch 12 needs a reading before quoting
+
+    async def sleep(dt):
+        clock[0] += dt
+    app._sleep = sleep
+    if not checks:                     # the older tests: no checks, GTC, shorts off
+        app.gtd_checked = app.conv_checked = True
+    return venue, books, app
+
+
+@pytest.fixture
+def env(tmp_path: Path, monkeypatch):
+    clock = [T0 + 100]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    venue, books, app = make_app(tmp_path, clock)
+    return clock, venue, books, app
+
+
+def frame(books, clock, bid=0.74, ask=0.75, state="MARKET_STATE_OPEN", slug=SLUG):
+    books.on_frame(int(clock[0] * 1000), {"marketData": {
+        "marketSlug": slug, "state": state, "bids": [{"px": {"value": f"{bid}"}, "qty": "300"}],
+        "offers": [{"px": {"value": f"{ask}"}, "qty": "300"}]}})
+
+
+def run(app, clock, n=1):
+    for _ in range(n):
+        # the live loop runs the NTP check every clock_check_s (off the loop); a test loop that
+        # jumps the clock must too, or the reading goes stale (kill switch 12, B8)
+        if clock[0] - app._clock_at >= app.p.clock_check_s:
+            asyncio.run(app.clock_check(clock[0]))
+        asyncio.run(app.tick(clock[0]))
+
+
+def test_quotes_post_only_bid_once_everything_is_ready(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock, 2)
+    assert app.decision.reason is None, app.decision.reason
+    d = app.decision
+    from strategy.live.quoter import floor_tick
+    expect = min(floor_tick(d.r - d.h, 0.01), 0.75, 0.74)     # plan 7.4 bid
+    assert [(o["intent"], float(o["price"]["value"]), o["postOnly"]) for o in venue.orders] == \
+        [("ORDER_INTENT_BUY_LONG", expect, True)]   # no ask while the convention is unverified
+    run(app, clock, 3)
+    assert len(venue.orders) == 1                      # stable: no churn
+
+
+def test_halted_market_or_stale_book_pulls_quotes(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders
+    frame(books, clock, state="MARKET_STATE_HALTED")
+    run(app, clock)
+    assert venue.orders == [] and app.decision.reason == "market halted"
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders
+    clock[0] += 3.0                                    # no frame for 3 s
+    run(app, clock)
+    assert venue.orders == [] and "venue book" in app.decision.reason
+
+
+def test_fill_is_booked_and_window_pnl_settles(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    oid = venue.orders[0]["id"]
+    venue.fill(oid)
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    buy = app.fills[0]
+    assert buy.side == "bid" and not buy.exit and buy.price <= 0.74
+    assert app.stats["fills"] >= 1
+    clock[0] += 5.5
+    frame(books, clock, bid=0.76, ask=0.77)
+    run(app, clock)
+    assert buy.markout_c == pytest.approx(100 * (0.765 - buy.price))
+    clock[0] = T0 + 330                                       # window over, settled Up
+    venue.market_doc = market(resolved_up=True)
+    app.settle_due[SLUG] = clock[0] - 1
+    asyncio.run(app._settlements(clock[0]))
+    # bought Up at px and paid 1; any taker exit sold at its price, less its net fee
+    expect = sum(f.qty * ((1 - f.price) if f.side == "bid" else (f.price - 1))
+                 - (f.qty * net_fee_per_contract(app.p.api_taker_theta, app.p.taker_rebate,
+                                                 f.qty, f.price) if f.exit else 0.0)
+                 for f in app.fills)
+    assert app.results[-1]["pnl"] == pytest.approx(expect, abs=1e-4)
+
+
+def test_operator_stop_cancels_everything(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+
+    async def go():
+        task = asyncio.create_task(app.run(duration_s=None))
+        for _ in range(200):
+            await asyncio.sleep(0)
+            if venue.orders:
+                break
+        app.stop_request = True
+        return await asyncio.wait_for(task, 5)
+
+    out = asyncio.run(go())
+    assert venue.orders == [] and venue.cancel_all_calls
+    assert out["placed"] >= 1
+
+
+# ---- venue checks, dead-man orders, orders leaving the book --------------------------------
+
+@pytest.fixture
+def checked(tmp_path: Path, monkeypatch):
+    clock = [T0 + 100]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    def build(**kw):
+        venue, books, app = make_app(tmp_path, clock, checks=True, **kw)
+        return clock, venue, books, app
+    return build
+
+
+def quote_after_checks(clock, books, app):
+    frame(books, clock)
+    run(app, clock)                     # checks run here (the fake sleep moves the clock)
+    frame(books, clock)
+    run(app, clock)
+
+
+@pytest.mark.parametrize("conv", ["yes", "no"])
+def test_checks_settle_convention_and_gtd_then_quote_both_sides(checked, conv):
+    clock, venue, books, app = checked(convention=conv)
+    quote_after_checks(clock, books, app)
+    assert app.conv == conv and app.g.convention == conv and app.gtd_on
+    assert [c["check"] for c in app.checks] == ["good_till_date", "short_price_convention"]
+    by_intent = {o["intent"]: o for o in venue.orders}
+    assert set(by_intent) == {"ORDER_INTENT_BUY_LONG", "ORDER_INTENT_BUY_SHORT"}
+    ask = next(o for o in app.orders.values() if o.side == "ask")
+    sent = float(by_intent["ORDER_INTENT_BUY_SHORT"]["price"]["value"])
+    assert sent == (ask.price if conv == "yes" else round(1 - ask.price, 2))
+    for o in venue.orders:
+        assert o["tif"] == "TIME_IN_FORCE_GOOD_TILL_DATE" and o["postOnly"]
+    assert ask.good_till == pytest.approx(clock[0] + app.p.gtd_s)
+
+
+def test_gtd_rejected_falls_back_to_gtc(checked):
+    clock, venue, books, app = checked(convention="yes", gtd_ok=False)
+    quote_after_checks(clock, books, app)
+    assert not app.gtd_on and app.conv == "yes"
+    assert venue.orders and all(o["tif"] == "TIME_IN_FORCE_GOOD_TILL_CANCEL"
+                                for o in venue.orders)
+
+
+def test_post_only_ignored_stops_the_run(checked):
+    clock, venue, books, app = checked(convention="yes", post_only=False)
+    quote_after_checks(clock, books, app)
+    assert app.stop_request and app.conv == "unverified"
+    assert venue.orders == []
+
+
+def test_quotes_are_refreshed_before_they_expire(checked):
+    clock, venue, books, app = checked(convention="yes")
+    quote_after_checks(clock, books, app)
+    first = {o["id"] for o in venue.orders}
+    clock[0] += app.p.gtd_s - app.p.gtd_refresh_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders and first.isdisjoint(o["id"] for o in venue.orders)
+    assert app.stats["refreshed"] == 2 and app.stats["fills"] == 0
+
+
+def test_expired_or_venue_cancelled_order_is_not_a_fill(checked):
+    clock, venue, books, app = checked(convention="yes")
+    quote_after_checks(clock, books, app)
+    clock[0] += app.p.gtd_s + 0.5            # the loop died: the venue expires the quotes
+    frame(books, clock)
+    run(app, clock)
+    assert app.stats["expired"] == 2 and app.stats["fills"] == 0 and not app.q
+    for o in list(venue.orders):             # a halt: the venue cancels what rests
+        venue._cancel(o["id"])
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.stats["venue_canceled"] == 2
+    assert app.stats["fills"] == 0 and app.stats["mismatches"] == 0
+
+
+def test_short_fill_reduces_with_sell_short(checked):
+    clock, venue, books, app = checked(convention="yes")
+    quote_after_checks(clock, books, app)
+    ask = next(o for o in venue.orders if o["intent"] == "ORDER_INTENT_BUY_SHORT")
+    venue.fill(ask["id"])
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.q[SLUG] == -1.0 and app.fills[-1].side == "ask"
+    intents = {o["intent"] for o in venue.orders}
+    assert "ORDER_INTENT_SELL_SHORT" in intents       # the bid now buys the short back
+
+
+def test_good_till_time_format_round_trips():
+    t = 1796598300.123
+    s = good_till_iso(t)
+    assert s == "2026-12-06T23:05:00.123Z"
+    assert parse_time(s) == pytest.approx(t)
+    assert parse_time("2026-12-06T23:05:00.123456789Z") == pytest.approx(1796598300.123456)
+
+
+def test_short_check_inconclusive_when_both_legs_reject_or_book_unsuitable(tmp_path, monkeypatch):
+    from venues.pm_us.venue_checks import check_short_convention
+    clock = [T0 + 100]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    caps = Caps(10.0, 5.0, 10.0, 4, ("cpc-btc-updown-",), tmp_path / "KILL")
+    venue = FakeVenue(Guard(caps, "unverified"), clock)
+
+    async def no_shorts(req):
+        raise ApiError(403, '{"message":"short intents not enabled"}', "/v1/orders")
+    venue.create = no_shorts
+    r = asyncio.run(check_short_convention(venue, SLUG, 0.74, 0.75))
+    assert r["convention"] == "inconclusive" and [x["result"] for x in r["legs"]] == \
+        ["rejected", "rejected"]
+    r = asyncio.run(check_short_convention(venue, SLUG, 0.97, 0.98))
+    assert r["convention"] == "inconclusive" and "legs" not in r
+
+
+# ---- E10 kill switch #4, B6 recon cadence, B6 min_requote_ms --------------------------------
+
+def test_rule_change_kill_switch_cancels_pauses_and_approves(env):
+    clock, venue, books, app = env
+    # Window 1 establishes baseline and quotes normally.
+    frame(books, clock, slug=SLUG)
+    run(app, clock)
+    assert venue.orders and not app.snapshot()["rule_paused"]
+
+    # Window 2 has identical rules (only slug & timestamps change): stays unpaused and quotes.
+    slug2 = "cpc-btc-updown-5m-2026-11-29-1018z"
+    clock[0] = T0 + 350.0
+    venue.market_doc = market(slug=slug2, start=T0 + 300, end=T0 + 600, tick=0.01, fee=0.11)
+    frame(books, clock, slug=slug2)
+    run(app, clock)
+    assert app.window.slug == slug2
+    assert not app.rule_monitor.is_paused("btc-5m")
+    assert not app.snapshot()["rule_paused"]
+    assert venue.orders
+
+    # Window 3 changes tick size and fee while orders rest on Window 2: cancels all & latches.
+    slug3 = "cpc-btc-updown-5m-2026-11-29-1023z"
+    clock[0] = T0 + 650.0
+    venue.market_doc = market(slug=slug3, start=T0 + 600, end=T0 + 900, tick=0.001, fee=0.0695)
+    frame(books, clock, slug=slug3)
+    run(app, clock)
+    assert venue.orders == []
+    assert app.stats["rule_changes"] == 1
+    assert app.rule_monitor.is_paused("btc-5m")
+    assert app.snapshot()["rule_paused"] is True
+    assert app.decision.reason.startswith("rule change paused:")
+    assert any(ev["kind"] == "rule_change" and ev["slug"] == slug3 for ev in app.recent)
+
+    # Window 4 reverts to original rules, but Kill Switch #4 stays latched until manual approval.
+    slug4 = "cpc-btc-updown-5m-2026-11-29-1028z"
+    clock[0] = T0 + 950.0
+    venue.market_doc = market(slug=slug4, start=T0 + 900, end=T0 + 1200, tick=0.01, fee=0.11)
+    frame(books, clock, slug=slug4)
+    run(app, clock)
+    assert app.rule_monitor.is_paused("btc-5m")
+    assert venue.orders == []
+
+    # Manual approval clears the latch and quoting resumes on the next tick.
+    rec = app.approve_rule_change(approved_by="operator", note="verified restored rules")
+    assert rec.approved_by == "operator"
+    assert not app.rule_monitor.is_paused("btc-5m")
+    assert app.snapshot()["rule_paused"] is False
+    run(app, clock)
+    assert venue.orders and app.decision.reason is None
+
+
+def test_reconcile_cadence_respects_intervals_and_queries_positions_on_fill(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == 1
+    assert venue.positions_calls == 1
+    assert venue.balances_calls == 1
+    assert len(venue.orders) == 1
+
+    # Sub-5s ticks do NOT call open_orders or positions.
+    for _ in range(4):
+        clock[0] += 1.0
+        frame(books, clock)
+        run(app, clock)
+    assert venue.open_orders_calls == 1
+    assert venue.positions_calls == 1
+    assert venue.balances_calls == 1
+
+    # At 5s cadence (< 60s), open_orders runs while positions/balances are skipped.
+    clock[0] += 1.1
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == 2
+    assert venue.positions_calls == 1
+    assert venue.balances_calls == 1
+
+    # Advancing past 60s triggers the periodic positions & balances reconcile.
+    clock[0] += 55.0
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == 3
+    assert venue.positions_calls == 2
+    assert venue.balances_calls == 2
+
+    # If an order disappears (filled) well before the next 60s interval, positions runs immediately.
+    oid = venue.orders[0]["id"]
+    venue.fill(oid)
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == 4
+    assert venue.positions_calls == 3
+    assert venue.balances_calls == 3
+    assert app.stats["fills"] == 1 and app.q[SLUG] == 1.0
+
+
+def test_min_requote_ms_throttles_placements_without_delaying_cancels(tmp_path, monkeypatch):
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    params = LiveParams(min_requote_ms=200.0)
+    venue, books, app = make_app(tmp_path, clock, params=params)
+
+    # First placement at t=100.00 succeeds immediately.
+    frame(books, clock, bid=0.74, ask=0.75)
+    run(app, clock)
+    assert len(venue.orders) == 1
+    assert app.stats["placed"] == 1 and app.stats["canceled"] == 0
+
+    # 50 ms later (< 200 ms cooldown), book & fair jump: cancel is IMMEDIATE, new place deferred.
+    clock[0] += 0.05
+    app.feed.level = K * (1 + 5e-4)
+    venue.bid, venue.ask = 0.80, 0.81
+    frame(books, clock, bid=0.80, ask=0.81)
+    run(app, clock)
+    assert venue.orders == []
+    assert app.stats["canceled"] == 1
+    assert app.stats["placed"] == 1
+    assert app.stats["throttled"] >= 1
+
+    # Once 200 ms have elapsed since the prior placement, the new quote places cleanly.
+    clock[0] += 0.20
+    frame(books, clock, bid=0.80, ask=0.81)
+    run(app, clock)
+    assert len(venue.orders) == 1
+    assert app.stats["placed"] == 2
+
+    # A spot-shock cancel 10 ms after placement is NEVER delayed by min_requote_ms.
+    clock[0] += 0.01
+    app.feed.move_bp = lambda now, w: 50.0
+    frame(books, clock, bid=0.80, ask=0.81)
+    run(app, clock)
+    assert venue.orders == [] and app.decision.shock is True
+
+
+# ---- kill switches, breakers and blackouts (items 1 to 9) ---------------------------------------
+
+def _switch_state(app, name):
+    return next(x for x in app.snapshot()["kill_switches"] if x["name"] == name)
+
+
+def _crossing(req):
+    raise ApiError(400, '{"message":"order would cross (participateDontInitiate)"}',
+                   "/v1/orders")
+
+
+def test_postonly_crosses_are_counted_apart_and_trip_only_their_own_breaker(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    venue.create = _crossing
+    for _ in range(12):
+        asyncio.run(app._place(app.window, Want("bid", 0.5, 1.0), 0.5))
+    assert app.stats["postonly_rejected"] == 12 and app.stats["rejected"] == 0
+    reason = app.risk.paused(clock[0])
+    assert reason is not None and reason.startswith("post-only rejects")
+    assert app.snapshot()["stats"]["postonly_rejected"] == 12
+
+
+def test_genuine_errors_still_trip_the_reject_breaker(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+
+    async def boom(req):
+        raise ApiError(500, '{"message":"internal"}', "/v1/orders")
+    venue.create = boom
+    for _ in range(10):
+        asyncio.run(app._place(app.window, Want("bid", 0.5, 1.0), 0.5))
+    assert app.stats["rejected"] == 10 and app.stats["postonly_rejected"] == 0
+    assert (app.risk.paused(clock[0]) or "").startswith("reject rate")
+
+
+def test_exit_is_held_when_the_book_trails_the_fair_input(env):
+    clock, venue, books, app = env
+    frame(books, clock, bid=0.62, ask=0.64)
+    book = books.get(SLUG)
+    own = {"bid": {}, "ask": {}}
+    fresh = app._exit(4.0, 0.60, 0.02, book, own, clock[0])
+    assert fresh is not None and fresh.side == "ask"
+    clock[0] += 0.8                              # the spot moved on; the book did not
+    assert app._exit(4.0, 0.60, 0.02, book, own, clock[0]) is None
+    assert app._exit_hold and "behind the fair input" in app._exit_hold
+
+
+def test_a_resting_bid_is_pulled_when_the_limits_tighten(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    assert len(venue.orders) == 1
+    app.risk.p = replace(app.p, d_max_usd_per_bp=1e-9)   # any exposure now breaches
+    run(app, clock)
+    assert venue.orders == [] and "delta dollars" in (app.decision.reason or "")
+
+
+def test_nowcast_residual_kill_switch_cancels_and_clears(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders
+    app.feed.last_resid_bp = lambda n: [0.1, 2.5, 0.1]
+    run(app, clock)
+    assert venue.orders == [] and "k3_nowcast" in (app.decision.halt or "")
+    k3 = _switch_state(app, "k3_nowcast")
+    assert k3["state"] == "tripped" and k3["tripped"] and "2.50 bp" in k3["detail"]
+    assert app.stats["kill_trips"] >= 1
+    app.feed.last_resid_bp = lambda n: [0.1, -0.1, 0.1]
+    frame(books, clock)
+    run(app, clock)
+    assert not app.switches.active("k3_nowcast") and venue.orders
+
+
+def _acks(app, ms, times):
+    for t in times:
+        app.ack_ms.append(ms)
+        app.ack_t.append(t)
+
+
+def test_ack_latency_widens_then_cancels_and_recovers(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders
+    now = clock[0]
+    app.ack_ms.clear()
+    app.ack_t.clear()
+    _acks(app, 20.0, [now - 120 - i for i in range(20)])        # baseline, 2 to 10 min old
+    _acks(app, 70.0, [now - 5 - i for i in range(5)])           # this minute at 3.5x
+    frame(books, clock)
+    run(app, clock)
+    assert app.switches.active("k7_ack_widen") and not app.switches.active("k7_ack_cancel")
+    snap = app.snapshot()
+    assert snap["widen"] == app.p.ack_widen_factor
+    assert snap["ack_ratio"] == pytest.approx(3.5, rel=1e-3)
+    assert venue.orders                                          # widened, not cancelled
+
+    app.ack_ms.clear()
+    app.ack_t.clear()
+    _acks(app, 20.0, [now - 120 - i for i in range(20)])
+    _acks(app, 120.0, [now - 5 - i for i in range(5)])          # 6x: cancel all
+    frame(books, clock)
+    run(app, clock)
+    assert app.switches.active("k7_ack_cancel") and venue.orders == []
+    assert "k7_ack_cancel" in (app.decision.halt or "")
+
+    app.ack_ms.clear()
+    app.ack_t.clear()
+    _acks(app, 20.0, [now - 120 - i for i in range(20)])
+    _acks(app, 22.0, [now - 5 - i for i in range(5)])           # back to baseline
+    frame(books, clock)
+    run(app, clock)
+    assert not app.switches.active("k7_ack_cancel") and not app.switches.active("k7_ack_widen")
+    assert venue.orders
+
+
+def test_headroom_cancel_needs_its_dwell_and_clears_with_hysteresis(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders
+    venue.rate_headroom = lambda: 0.0           # just after a 429
+    for _ in range(3):                          # 1.5 s below 5%: not yet
+        clock[0] += 0.5
+        frame(books, clock)
+        run(app, clock)
+    assert not app.switches.active("k8_cancel") and venue.orders
+    clock[0] += 4.0                             # 5.5 s below: cancel all
+    frame(books, clock)
+    run(app, clock)
+    assert app.switches.active("k8_cancel") and venue.orders == []
+    venue.rate_headroom = lambda: 0.07          # above 5%, under the 10% clear level
+    clock[0] += 0.5
+    frame(books, clock)
+    run(app, clock)
+    assert app.switches.active("k8_cancel")
+    venue.rate_headroom = lambda: 0.12
+    clock[0] += 0.5
+    frame(books, clock)
+    run(app, clock)
+    assert not app.switches.active("k8_cancel") and venue.orders
+
+
+def test_throttle_level_trips_only_after_its_longer_dwell(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    venue.rate_headroom = lambda: 0.15
+    for _ in range(29):
+        clock[0] += 1.0
+        frame(books, clock)
+        run(app, clock)
+    assert not app.switches.active("k8_throttle")
+    for _ in range(3):
+        clock[0] += 1.0
+        frame(books, clock)
+        run(app, clock)
+    assert app.switches.active("k8_throttle") and app.snapshot()["throttle"] is True
+    assert not app.switches.active("k8_cancel") and app.decision.halt is None
+
+
+def test_position_mismatch_freezes_until_a_manual_reset(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders
+    venue.pos = 1.0                              # a fill this run never saw
+    clock[0] += app.p.reconcile_positions_s + 1.0
+    frame(books, clock)
+    run(app, clock)
+    assert app.switches.active("k9_reconciliation") and venue.orders == []
+    frozen = app.snapshot()["recon_frozen"]
+    assert isinstance(frozen, dict) and "position mismatch" in frozen["reason"]
+    assert app.q[SLUG] == 1.0 and app.stats["mismatches"] == 1      # the venue position is kept
+    clock[0] += 10.0
+    frame(books, clock)
+    run(app, clock)
+    assert app.switches.active("k9_reconciliation") and venue.orders == []   # no auto-resume
+    app.reset_recon_freeze(approved_by="test", note="checked venue")
+    assert app.snapshot()["recon_frozen"] is False
+    with pytest.raises(ValueError, match="no reconciliation freeze"):
+        app.reset_recon_freeze()
+
+
+def test_an_untracked_venue_order_freezes_and_is_swept(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders
+    venue.orders.append({"id": "stray", "marketSlug": SLUG, "intent": "ORDER_INTENT_BUY_LONG",
+                         "price": {"value": "0.30", "currency": "USD"}, "quantity": 1.0,
+                         "leavesQuantity": 1.0, "postOnly": True,
+                         "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL", "gtt": None})
+    venue.docs["stray"] = {"id": "stray", "state": "ORDER_STATE_NEW", "cumQuantity": "0"}
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.switches.active("k9_reconciliation")
+    assert "did not place" in app.snapshot()["recon_frozen"]["reason"]
+    assert venue.orders == []                    # the sweep took the stray too
+
+
+def test_a_balance_posting_lag_is_pending_then_explained(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    venue.lag_cash = True
+    venue.fill(venue.orders[0]["id"])
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.fills and app.cashm.pending and not app.switches.active("k11_balance")
+    venue.post_cash()
+    clock[0] += 5.1
+    frame(books, clock)
+    run(app, clock)
+    assert not app.cashm.pending and app.cashm.last.status == "explained"
+    assert not app.switches.active("k11_balance")
+
+
+def test_an_unexplained_balance_change_halts_until_a_manual_reset(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders
+    venue.cash -= 5.0                            # a withdrawal nobody made here
+    clock[0] += app.p.reconcile_positions_s + 1.0
+    frame(books, clock)
+    run(app, clock)
+    assert app.switches.active("k11_balance") and venue.orders == []
+    assert app.snapshot()["cash_diff"] == pytest.approx(-5.0)
+    app.reset_balance_halt(approved_by="test")
+    frame(books, clock)
+    run(app, clock)                              # the next read re-anchors on the balance
+    assert not app.switches.active("k11_balance") and venue.orders
+
+
+def test_clock_offset_halts_quoting_until_back_within_limit(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders
+    app.clock_probe = lambda: (6.2, 0.1)
+    asyncio.run(app.clock_check(clock[0]))
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders == [] and "k12_clock" in (app.decision.halt or "")
+    k12 = _switch_state(app, "k12_clock")
+    assert k12["state"] == "tripped" and k12["tripped"] and "6.20 ms" in k12["detail"]
+    app.clock_probe = lambda: (1.0, 0.1)
+    asyncio.run(app.clock_check(clock[0]))
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders and not app.switches.active("k12_clock")
+
+
+def test_clock_probe_runs_off_the_loop_and_failures_keep_the_last_reading(env):
+    clock, venue, books, app = env
+    seen = []
+
+    def probe():
+        seen.append(threading.get_ident())
+        return (0.5, 0.1)
+    app.clock_probe = probe
+    asyncio.run(app.clock_check(clock[0]))
+    assert seen and seen[0] != threading.get_ident()
+    app.clock_probe = lambda: None
+    before = app.stats["clock_failed"]
+    asyncio.run(app.clock_check(clock[0]))
+    assert app.stats["clock_failed"] == before + 1 and app.clock_offset_ms == 0.5
+
+
+def test_clock_checks_run_on_their_own_cadence(env):
+    clock, venue, books, app = env
+    calls = []
+
+    def probe():
+        calls.append(1)
+        return (0.0, 0.1)
+    app.clock_probe = probe
+
+    async def go():
+        app._clock_schedule(clock[0])            # not due: the last check was at the start
+        assert app._clock_task is None
+        clock[0] += app.p.clock_check_s
+        app._clock_schedule(clock[0])
+        await app._clock_task
+    asyncio.run(go())
+    assert len(calls) == 1
+
+
+def test_a_macro_release_halts_and_cancels_inside_its_blackout(tmp_path, monkeypatch):
+    clock = [T0 + 50]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    event = datetime.fromtimestamp(T0 + 200, ZoneInfo("America/New_York")).isoformat()
+    venue, books, app = make_app(tmp_path, clock, params=LiveParams(macro_events=(event,)))
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders                          # the blackout starts 120 s before T0+200
+    clock[0] = T0 + 100
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders == [] and "calendar_macro" in (app.decision.halt or "")
+    bl = app.snapshot()["blackouts"]["calendar_macro"]
+    assert bl["state"] == "tripped" and "macro release" in bl["reason"]
+
+
+def test_maintenance_halts_from_ten_minutes_before_it_starts(env):
+    clock, venue, books, app = env
+    local = datetime.fromtimestamp(clock[0], ZoneInfo("America/New_York"))
+    start = local.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    end = start + timedelta(minutes=1)
+    app.schedule = calendar.Schedule.from_params(replace(
+        app.p, maintenance_weekday=local.weekday(), maintenance_start=start.strftime("%H:%M"),
+        maintenance_end=end.strftime("%H:%M")))
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders == [] and "calendar_maintenance" in (app.decision.halt or "")
+
+
+def test_a_missing_next_window_pauses_the_product_near_the_end(tmp_path, monkeypatch):
+    clock = [T0 + 100]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    venue, books, app = make_app(tmp_path, clock)
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders
+    venue.unlisted.add(slug_for("btc", "5m", T0 + 400))   # the window after this one
+    clock[0] = T0 + 250                                    # 50 s before the end
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders == [] and "calendar_next_window" in (app.decision.halt or "")
+    venue.unlisted.clear()
+    venue.market_doc = market(slug=slug_for("btc", "5m", T0 + 400), start=T0 + 300,
+                              end=T0 + 600)
+    clock[0] = T0 + 255
+    frame(books, clock)
+    run(app, clock)
+    assert not app.switches.active("calendar_next_window")
+
+
+def test_approval_refuses_a_regime_the_operator_did_not_see(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    with pytest.raises(ValueError, match="expected regime"):
+        app.approve_rule_change("op", market=venue.market_doc, expected_regime_id="nope")
+    rid = snapshot_regime_id(extract_rule_snapshot(venue.market_doc, venue="us"))
+    rec = app.approve_rule_change("op", market=venue.market_doc, expected_regime_id=rid)
+    assert rec.new_regime_id == rid
+
+
+def test_rule_change_view_carries_the_baseline_and_the_live_regime(env):
+    clock, venue, books, app = env
+    frame(books, clock, slug=SLUG)
+    run(app, clock)
+    slug3 = "cpc-btc-updown-5m-2026-11-29-1023z"
+    clock[0] = T0 + 650.0
+    venue.market_doc = market(slug=slug3, start=T0 + 600, end=T0 + 900, tick=0.001, fee=0.0695)
+    frame(books, clock, slug=slug3)
+    run(app, clock)
+    rc = app.snapshot()["rule_change"]
+    assert rc is not None and rc["diff"]
+    assert rc["baseline_regime_id"] and rc["live_regime_id"] == rc["latest_regime_id"]
+    assert rc["live_regime_id"] != rc["baseline_regime_id"]
+
+
+def test_snapshot_shapes_for_the_dashboard(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    snap = app.snapshot()
+    names = {x["name"] for x in snap["kill_switches"]}
+    assert {"k3_nowcast", "k7_ack_cancel", "k8_cancel", "k9_reconciliation",
+            "k11_balance", "k12_clock"} <= names
+    assert all({"name", "state", "detail", "tripped"} <= x.keys() for x in snap["kill_switches"])
+    assert snap["recon_frozen"] is False and snap["rule_change"] is None
+    assert set(snap["blackouts"]) == {"calendar_maintenance", "calendar_macro",
+                                      "calendar_next_window"}
+    assert isinstance(snap["breakers"], list)
+    json.dumps(snap, default=str)
+

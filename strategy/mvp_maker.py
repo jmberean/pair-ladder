@@ -5,7 +5,8 @@ read the book; decide the quotes; cancel what no longer matches; place what is m
 Quotes join the touch, post-only, `contracts` each. No fair value model: this proves
 the order path, fills, settlement and the event log, nothing about edge.
 
-Quoting stops near the window's end and in wide or one-sided books. On exit, error, kill
+Quoting stops near the window's end, in wide or one-sided books, when the book snapshot
+is stale, and outside the configured moneyness band. On exit, error, kill
 file or Ctrl-C, every open order in the market is cancelled. Every request, response,
 decision and balance snapshot is appended to data/live_us/events_<UTC date>.jsonl.
 """
@@ -23,7 +24,13 @@ from pathlib import Path
 from risk.guard import Guard, GuardError
 from venues.pm_us.account import net_up, usd_cash
 from venues.pm_us.client import ApiError, OrderStateUnknown, UsClient
-from venues.pm_us.markets import Window, current_window, top_of_book, updown_windows
+from venues.pm_us.markets import (
+    Window,
+    book_age_s,
+    current_window,
+    top_of_book,
+    updown_windows,
+)
 from venues.pm_us.orders import Quote, intent_for, order_request, up_price
 
 log = logging.getLogger(__name__)
@@ -39,7 +46,9 @@ class MakerParams:
     requote_interval_s: float
     edge_ticks: int
     max_spread_ticks: int
+    min_abs_moneyness: float
     max_abs_moneyness: float
+    max_book_age_s: float
 
     @classmethod
     def from_config(cls, cfg: dict) -> MakerParams:
@@ -47,18 +56,25 @@ class MakerParams:
 
 
 def desired_quotes(w: Window, now: float, bid: float | None, ask: float | None, q: float,
-                   p: MakerParams, convention: str, max_pos: float) -> tuple[list[Quote], str]:
-    """Quotes to have resting, in Up terms, and the reason when there are none."""
+                   p: MakerParams, convention: str, max_pos: float,
+                   book_age: float | None = 0.0) -> tuple[list[Quote], str]:
+    """Quotes to have resting, in Up terms, and the reason when there are none.
+
+    `book_age` is seconds since the book snapshot's transactTime; None (unknown) or older
+    than `max_book_age_s` means no quotes.
+    """
     if now - w.start < p.min_seconds_after_open:
         return [], "too early in window"
     if w.end - now < p.min_seconds_left:
         return [], "too close to window end"
+    if book_age is None or book_age > p.max_book_age_s:
+        return [], "stale book"
     if bid is None or ask is None:
         return [], "one-sided book"
     tick = w.tick
     if round((ask - bid) / tick) > p.max_spread_ticks:
         return [], "spread too wide"
-    if abs((bid + ask) / 2 - 0.5) > p.max_abs_moneyness:
+    if not p.min_abs_moneyness <= abs((bid + ask) / 2 - 0.5) <= p.max_abs_moneyness:
         return [], "outside moneyness band"
     out = []
     b = round(bid - p.edge_ticks * tick, 2)
@@ -150,12 +166,15 @@ class Maker:
         pos = net_up(await self.c.positions())
         self.g.sync(usd_cash(bal), oo, pos)
         book = await self.c.book(w.slug)
+        now = time.time()
         bid, ask = top_of_book(book)
+        age = book_age_s(book, now)
         q = pos.get(w.slug, 0.0)
-        want, why = desired_quotes(w, time.time(), bid, ask, q, self.p, self.conv,
-                                   self.g.caps.max_position_contracts)
+        want, why = desired_quotes(w, now, bid, ask, q, self.p, self.conv,
+                                   self.g.caps.max_position_contracts, age)
         cancel, place = diff_orders(want, oo, self.conv)
         self.ev("tick", slug=w.slug, bid=bid, ask=ask, q=q, cash=usd_cash(bal),
+                book_age=None if age is None else round(age, 3),
                 loss_used=round(self.g.loss_used(), 4), open=len(oo),
                 want=[(x.side, x.price_up, x.qty) for x in want], why=why,
                 cancel=[o.get("id") for o in cancel], place=len(place))

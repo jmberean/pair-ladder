@@ -11,6 +11,7 @@ not send one without it.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import random
 import time
@@ -21,11 +22,15 @@ from typing import Any
 import httpx
 
 from venues.pm_us.auth import Signer
+from venues.pm_us.sanitize import Scrubber, redact
 from venues.ratelimit import RateLimiter
 
 log = logging.getLogger(__name__)
 
 RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
+# Statuses on a create or modify that may or may not have placed the order (reconcile first).
+UNKNOWN_STATUS = {408, 502, 503, 504}
+DEFAULT_CANCEL_RESERVE = 0.4  # plan 7.7: share of the bucket kept for cancels
 
 
 class ApiError(RuntimeError):
@@ -48,11 +53,82 @@ class UsSettings:
     timeout_s: float
     max_retries: int
     user_agent: str
+    # Share of requests_per_second kept for cancels (config key [us] cancel_reserve).
+    cancel_reserve: float = DEFAULT_CANCEL_RESERVE
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.cancel_reserve < 1.0:
+            raise ValueError(f"cancel_reserve must be in [0, 1), got {self.cancel_reserve}")
 
     @classmethod
     def from_config(cls, cfg: dict) -> UsSettings:
+        """Required keys raise KeyError as before; optional ones fall back to their default."""
         u = cfg["us"]
-        return cls(**{k: u[k] for k in cls.__dataclass_fields__})
+        kwargs = {}
+        for f in dataclasses.fields(cls):
+            if f.default is dataclasses.MISSING:
+                kwargs[f.name] = u[f.name]
+            else:
+                kwargs[f.name] = u.get(f.name, f.default)
+        return cls(**kwargs)
+
+
+class CancelLaneLimiter(RateLimiter):
+    """Token bucket with a reserved cancel lane (plan 7.7, kill switch 8).
+
+    The bucket holds `capacity` tokens and refills at `rate`. The top `reserve` share of the
+    capacity is kept for cancels: a cancel takes a token whenever one is left, while every
+    other request takes one only while more than the reserve remains. A burst of requotes
+    therefore cannot starve a cancel. The 429 slow-down of RateLimiter is unchanged.
+
+    There is no lock held across a wait: a non-cancel waiting for tokens does not hold up a
+    cancel that arrives later.
+    """
+
+    def __init__(self, rate: float, reserve: float = DEFAULT_CANCEL_RESERVE,
+                 burst: float | None = None, *, clock: Callable[[], float] = time.monotonic,
+                 **kw: Any) -> None:
+        if not 0.0 <= reserve < 1.0:
+            raise ValueError(f"cancel reserve must be in [0, 1), got {reserve}")
+        super().__init__(rate, burst, **kw)
+        self._clock = clock
+        self.updated = clock()
+        self.reserve = reserve
+        self.reserve_tokens = reserve * self.capacity
+        self.deferred = 0   # non-cancel requests that had to wait for the reserve
+        self.cancels = 0    # cancel requests admitted
+
+    def _refill(self) -> None:
+        now = self._clock()
+        self.tokens = min(self.capacity, self.tokens + (now - self.updated) * self.rate)
+        self.updated = now
+
+    def on_throttled(self) -> None:
+        self._refill()  # settle the bucket at the moment of the 429, then clear it as before
+        super().on_throttled()
+
+    async def acquire(self, *, cancel: bool = False) -> None:
+        floor = 0.0 if cancel else self.reserve_tokens
+        waited = False
+        while True:
+            self._refill()
+            if self.tokens + 1e-9 >= floor + 1.0:
+                self.tokens -= 1.0
+                if cancel:
+                    self.cancels += 1
+                elif waited:
+                    self.deferred += 1
+                return
+            waited = True
+            await asyncio.sleep((floor + 1.0 - self.tokens) / self.rate)
+
+    def headroom(self) -> float:
+        """Share of the non-reserved budget left, 0..1 (see UsClient.rate_headroom)."""
+        self._refill()
+        budget = self.capacity - self.reserve_tokens
+        if budget <= 0:
+            return 0.0
+        return min(1.0, max(0.0, (self.tokens - self.reserve_tokens) / budget))
 
 
 @dataclass
@@ -73,12 +149,20 @@ def amount(px: float | str) -> dict[str, str]:
 class UsClient:
     def __init__(self, settings: UsSettings, signer: Signer | None = None,
                  guard_check: Callable[[dict], None] | None = None,
-                 transport: httpx.AsyncBaseTransport | None = None) -> None:
+                 transport: httpx.AsyncBaseTransport | None = None, *,
+                 io_log: Callable[[dict], None] | None = None,
+                 scrubber: Scrubber | None = None) -> None:
         self.s = settings
         self.signer = signer
         self.guard_check = guard_check
-        self._limiter = RateLimiter(settings.requests_per_second)
+        # Raw I/O: one record per HTTP attempt (sanitized request, full response body). The
+        # callable receives plain dicts; headers are never part of a record.
+        self.io_log = io_log
+        self.scrubber = scrubber
+        self._limiter = CancelLaneLimiter(settings.requests_per_second, settings.cancel_reserve)
         self._sem = asyncio.Semaphore(settings.max_concurrency)
+        # Cancels have their own slots, so requests in flight cannot hold them up.
+        self._cancel_sem = asyncio.Semaphore(settings.max_concurrency)
         self._http = httpx.AsyncClient(
             timeout=settings.timeout_s, transport=transport, follow_redirects=False,
             headers={"User-Agent": settings.user_agent, "Accept": "application/json"})
@@ -90,21 +174,67 @@ class UsClient:
     async def __aexit__(self, *exc: object) -> None:
         await self._http.aclose()
 
+    def rate_headroom(self) -> float:
+        """Share of the non-reserved request budget available right now, 0..1.
+
+        The bucket holds capacity tokens; the top cancel_reserve share is kept for cancels.
+        Headroom is (tokens - reserve) / (capacity - reserve), clamped to 0..1: 1.0 when the
+        bucket is full, 0.0 once non-cancel traffic has drawn it down to the reserve (cancels
+        may still use the reserve). It refills at the current rate, so a 429 slow-down
+        (tokens cleared to 0) reads 0.0 until the bucket refills.
+        """
+        return self._limiter.headroom()
+
+    def rate_stats(self) -> dict[str, float | int]:
+        """Bucket state for the dashboard and reports."""
+        headroom = self.rate_headroom()
+        lim = self._limiter
+        return {"tokens": round(lim.tokens, 3), "capacity": lim.capacity,
+                "reserve": round(lim.reserve_tokens, 3), "rate": lim.rate,
+                "headroom": round(headroom, 4), "throttled": self.log.throttled,
+                "deferred": lim.deferred, "cancels": lim.cancels}
+
     # ---- transport ----------------------------------------------------------------------
 
+    def _emit(self, method: str, path: str, params, body, attempt: int, cancel: bool,
+              t_wall: float, t0: float, status: int | None, text: str | None,
+              error: str | None) -> None:
+        if self.io_log is None:
+            return
+        sc = self.scrubber
+        self.io_log({
+            "method": method, "path": path, "query": [list(p) for p in params or []],
+            "body": redact(body) if body is not None else None, "attempt": attempt,
+            "lane": "cancel" if cancel else "default", "status": status,
+            "resp": (sc.text(text) if sc is not None else text) if text is not None else None,
+            "outcome": "transport_error" if error else "http", "error": error,
+            "send_t": round(t_wall, 6), "ms": round((time.perf_counter() - t0) * 1000, 3),
+        })
+
     async def _once(self, method: str, base: str, path: str, *, keyed: bool,
-                    params: list[tuple[str, str]] | None, body: dict | None) -> httpx.Response:
+                    params: list[tuple[str, str]] | None, body: dict | None,
+                    cancel: bool = False, attempt: int = 0) -> httpx.Response:
         headers = {}
         if keyed:
             if self.signer is None:
                 raise RuntimeError("this call needs credentials (no signer)")
             headers = self.signer.headers(method, path)
-        async with self._sem:
-            await self._limiter.acquire()
-            t0 = time.perf_counter()
-            r = await self._http.request(method, base + path, params=params, json=body,
-                                         headers=headers)
+            if self.scrubber is not None:
+                self.scrubber.add_signature(headers.get("X-PM-Signature"))
+        sem = self._cancel_sem if cancel else self._sem
+        async with sem:
+            await self._limiter.acquire(cancel=cancel)
+            t_wall, t0 = time.time(), time.perf_counter()
+            try:
+                r = await self._http.request(method, base + path, params=params, json=body,
+                                             headers=headers)
+            except httpx.TransportError as e:
+                self._emit(method, path, params, body, attempt, cancel, t_wall, t0, None,
+                           None, f"{type(e).__name__}: {e}")
+                raise
             self.log.add(method, path, r.status_code, (time.perf_counter() - t0) * 1000)
+            self._emit(method, path, params, body, attempt, cancel, t_wall, t0, r.status_code,
+                       r.text, None)
         if r.status_code == 429:
             self.log.throttled += 1
             self._limiter.on_throttled()
@@ -114,30 +244,47 @@ class UsClient:
 
     async def _call(self, method: str, path: str, *, keyed: bool = True, public: bool = False,
                     params: list[tuple[str, str]] | None = None, body: dict | None = None,
-                    retry: bool = True) -> Any:
+                    retry: bool = True, cancel: bool = False) -> Any:
         base = self.s.gateway_base if public else self.s.api_base
         attempts = self.s.max_retries + 1 if retry else 1
         last: Exception | None = None
         for attempt in range(attempts):
             try:
-                r = await self._once(method, base, path, keyed=keyed, params=params, body=body)
+                r = await self._once(method, base, path, keyed=keyed, params=params, body=body,
+                                     cancel=cancel, attempt=attempt)
             except httpx.TransportError as e:
                 if not retry:
                     raise OrderStateUnknown(f"{method} {path}: {e!r}") from e
                 last = e
             else:
                 if r.status_code < 400:
-                    return r.json() if r.content else None
+                    return self._json(r, method, path, retry)
                 if r.status_code not in RETRY_STATUS or not retry:
-                    if not retry and r.status_code in (408, 502, 503, 504):
+                    if not retry and r.status_code in UNKNOWN_STATUS:
                         raise OrderStateUnknown(f"{method} {path}: HTTP {r.status_code}")
-                    raise ApiError(r.status_code, r.text, path)
-                last = ApiError(r.status_code, r.text, path)
+                    raise ApiError(r.status_code, self._text(r), path)
+                last = ApiError(r.status_code, self._text(r), path)
             if attempt + 1 < attempts:
                 await asyncio.sleep(max(1.0 if isinstance(last, ApiError) and last.status == 429
                                         else 0.0, random.uniform(0, 0.25 * 2**attempt)))
         assert last is not None
         raise last
+
+    def _text(self, r: httpx.Response) -> str:
+        """A response body as an error carries it: registered secrets removed (a reject may echo
+        what we sent, and the app logs error bodies)."""
+        return self.scrubber.text(r.text) if self.scrubber is not None else r.text
+
+    def _json(self, r: httpx.Response, method: str, path: str, retry: bool) -> Any:
+        if not r.content:
+            return None
+        try:
+            return r.json()
+        except ValueError as e:   # an HTML or truncated 2xx: the create's outcome is unknown
+            if not retry:
+                raise OrderStateUnknown(f"{method} {path}: HTTP {r.status_code}, body not JSON"
+                                        ) from e
+            raise ApiError(r.status_code, self._text(r), path) from e
 
     # ---- public market data (gateway, no key) -------------------------------------------
 
@@ -209,10 +356,12 @@ class UsClient:
         await self._call("POST", f"/v1/order/{order_id}/modify", body=req, retry=False)
 
     async def cancel(self, order_id: str, slug: str) -> None:
-        await self._call("POST", f"/v1/order/{order_id}/cancel", body={"marketSlug": slug})
+        await self._call("POST", f"/v1/order/{order_id}/cancel", body={"marketSlug": slug},
+                         cancel=True)
 
     async def cancel_all(self, slugs: list[str] | None = None) -> list[str]:
-        r = await self._call("POST", "/v1/orders/open/cancel", body={"slugs": slugs or []})
+        r = await self._call("POST", "/v1/orders/open/cancel", body={"slugs": slugs or []},
+                             cancel=True)
         return (r or {}).get("canceledOrderIds", [])
 
 

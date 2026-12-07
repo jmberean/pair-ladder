@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PAIR·LADDER // LIVE</title>
+<style>
+  :root {
+    --bg: #04060c; --panel: rgba(12, 20, 36, 0.78); --edge: rgba(34, 227, 255, 0.18);
+    --cyan: #22e3ff; --mag: #ff3df2; --lime: #7dff6b; --red: #ff4d6d; --amber: #ffc83d;
+    --text: #d8e6ff; --muted: #6b7a99; --grid: rgba(34, 227, 255, 0.06);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: radial-gradient(1200px 600px at 70% -10%, rgba(255, 61, 242, 0.10), transparent 60%),
+                radial-gradient(900px 500px at 0% 110%, rgba(34, 227, 255, 0.10), transparent 60%),
+                linear-gradient(var(--grid) 1px, transparent 1px) 0 0 / 32px 32px,
+                linear-gradient(90deg, var(--grid) 1px, transparent 1px) 0 0 / 32px 32px, var(--bg);
+    color: var(--text); font: 13px/1.4 "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+    letter-spacing: 0.02em;
+  }
+  body::after { content: ""; position: fixed; inset: 0; pointer-events: none;
+    background: repeating-linear-gradient(0deg, rgba(255,255,255,0.015) 0 1px, transparent 1px 3px); }
+  header { display: flex; align-items: center; gap: 18px; padding: 14px 22px;
+    border-bottom: 1px solid var(--edge); background: rgba(4, 8, 16, 0.85); position: sticky; top: 0; z-index: 2;
+    backdrop-filter: blur(6px); }
+  .logo { font-weight: 800; font-size: 16px; letter-spacing: 0.25em; color: var(--cyan);
+    text-shadow: 0 0 12px rgba(34, 227, 255, 0.7); }
+  .logo span { color: var(--mag); text-shadow: 0 0 12px rgba(255, 61, 242, 0.7); }
+  .pill { padding: 5px 12px; border-radius: 999px; font-weight: 700; letter-spacing: 0.12em;
+    border: 1px solid currentColor; box-shadow: 0 0 14px -4px currentColor; text-transform: uppercase; }
+  .pill.live { color: var(--lime); } .pill.idle { color: var(--amber); }
+  .pill.paused { color: var(--mag); } .pill.down { color: var(--red); }
+  .why { color: var(--muted); flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .clock { color: var(--muted); }
+  button { font: inherit; font-weight: 800; letter-spacing: 0.14em; padding: 9px 16px; border-radius: 6px;
+    background: transparent; cursor: pointer; text-transform: uppercase; transition: all .15s; }
+  button.ghost { color: var(--cyan); border: 1px solid var(--edge); }
+  button.ghost:hover { border-color: var(--cyan); box-shadow: 0 0 16px -4px var(--cyan); }
+  button.stop { color: #fff; border: 1px solid var(--red); background: rgba(255, 77, 109, 0.18);
+    box-shadow: 0 0 22px -6px var(--red), inset 0 0 12px -6px var(--red); padding: 9px 22px; }
+  button.stop:hover { background: rgba(255, 77, 109, 0.42); box-shadow: 0 0 30px -2px var(--red); }
+  button:disabled { opacity: .35; cursor: default; }
+  main { padding: 18px 22px 40px; display: grid; gap: 14px;
+    grid-template-columns: repeat(12, 1fr); }
+  .panel { background: var(--panel); border: 1px solid var(--edge); border-radius: 10px; padding: 14px 16px;
+    position: relative; overflow: hidden; }
+  .panel::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 1px;
+    background: linear-gradient(90deg, transparent, var(--cyan), transparent); opacity: .5; }
+  .label { color: var(--muted); font-size: 11px; letter-spacing: 0.18em; text-transform: uppercase; }
+  .big { font-size: 30px; font-weight: 800; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .mid { font-size: 20px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .sub { color: var(--muted); font-size: 11px; margin-top: 4px; }
+  .pos { color: var(--lime); text-shadow: 0 0 10px rgba(125, 255, 107, .45); }
+  .neg { color: var(--red); text-shadow: 0 0 10px rgba(255, 77, 109, .45); }
+  .c3 { grid-column: span 3; } .c2 { grid-column: span 2; } .c4 { grid-column: span 4; }
+  .c8 { grid-column: span 8; } .c6 { grid-column: span 6; } .c12 { grid-column: span 12; }
+  .bar { height: 8px; border-radius: 4px; background: rgba(255,255,255,0.06); margin-top: 10px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--lime), var(--amber), var(--red));
+    box-shadow: 0 0 12px var(--amber); transition: width .3s; }
+  canvas { width: 100%; height: 340px; display: block; }
+  .legend { display: flex; gap: 14px; margin-top: 8px; color: var(--muted); font-size: 11px; flex-wrap: wrap; }
+  .legend b { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 6px; }
+  .kv { display: grid; grid-template-columns: 1fr auto; gap: 6px 10px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  .kv div:nth-child(odd) { color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  th { text-align: left; color: var(--muted); font-weight: 500; font-size: 11px; letter-spacing: .12em;
+    border-bottom: 1px solid var(--edge); padding: 4px 6px; }
+  td { padding: 4px 6px; border-bottom: 1px solid rgba(255,255,255,0.04); white-space: nowrap; }
+  .feed { height: 230px; overflow: auto; margin-top: 8px; font-size: 12px; }
+  .feed div { padding: 2px 0; border-bottom: 1px dashed rgba(255,255,255,0.05); }
+  .feed .k { color: var(--cyan); }
+  .dots { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+  .dot { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+  .dot i { width: 9px; height: 9px; border-radius: 50%; background: var(--red); box-shadow: 0 0 10px var(--red); }
+  .dot i.ok { background: var(--lime); box-shadow: 0 0 10px var(--lime); }
+  .ring { display: flex; align-items: center; gap: 14px; margin-top: 6px; }
+  .ring svg { width: 64px; height: 64px; transform: rotate(-90deg); }
+  .stopped { position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    background: rgba(4, 6, 12, .86); z-index: 9; font-size: 28px; letter-spacing: .3em; color: var(--red);
+    text-shadow: 0 0 20px var(--red); }
+  [hidden] { display: none !important; }
+  .banner { grid-column: span 12; border: 1px solid var(--amber); border-radius: 10px; padding: 14px 16px;
+    background: rgba(255, 200, 61, 0.07); box-shadow: 0 0 24px -10px var(--amber); }
+  .banner.recon { border-color: var(--red); background: rgba(255, 77, 109, 0.09); box-shadow: 0 0 24px -10px var(--red); }
+  .banner h2 { margin: 0 0 6px; font-size: 13px; letter-spacing: .16em; text-transform: uppercase; color: var(--amber); }
+  .banner.recon h2 { color: var(--red); }
+  .banner table { margin-top: 8px; }
+  .banner td { white-space: normal; word-break: break-all; }
+  .banner .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+  .banner input { font: inherit; color: var(--text); background: rgba(0, 0, 0, .35); border: 1px solid var(--edge);
+    border-radius: 6px; padding: 8px 10px; min-width: 260px; }
+  button.approve { color: #04060c; background: var(--amber); border: 1px solid var(--amber);
+    box-shadow: 0 0 18px -6px var(--amber); }
+  button.approve:hover { filter: brightness(1.12); }
+  button.reset { color: #fff; border: 1px solid var(--red); background: rgba(255, 77, 109, .2); }
+  button:disabled { opacity: .35; }
+  .msg { color: var(--red); margin-top: 8px; min-height: 1em; }
+  .sw { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0;
+    border-bottom: 1px dashed rgba(255, 255, 255, .05); }
+  .sw .sub { margin-top: 0; }
+  .sw .bad { color: var(--red); font-weight: 700; } .sw .good { color: var(--lime); }
+  @media (max-width: 1100px) { .c3, .c2, .c4, .c6, .c8 { grid-column: span 12; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">PAIR<span>·</span>LADDER <span>//</span> LIVE</div>
+  <div id="pill" class="pill idle">connecting</div>
+  <div id="why" class="why"></div>
+  <div id="clock" class="clock"></div>
+  <button class="ghost" id="btnPause">Pause</button>
+  <button class="ghost" id="btnCancel">Cancel all</button>
+  <button class="stop" id="btnStop">■ Stop</button>
+</header>
+<main>
+  <section class="banner" id="rulebanner" hidden aria-live="assertive"></section>
+  <section class="banner recon" id="reconbanner" hidden aria-live="assertive"></section>
+  <section class="panel c3"><div class="label">Session P&amp;L</div><div id="pnl" class="big">—</div>
+    <div class="sub" id="pnlsub">cash change + position at mid</div></section>
+  <section class="panel c2"><div class="label">Position (Up)</div><div id="pos" class="big">—</div>
+    <div class="sub" id="cash">cash —</div></section>
+  <section class="panel c3"><div class="label">Worst-case loss budget</div><div id="budget" class="mid">—</div>
+    <div class="bar"><i id="budgetbar"></i></div><div class="sub">guard: every resting order filled, positions to 0</div></section>
+  <section class="panel c2"><div class="label">Window</div>
+    <div class="ring"><svg viewBox="0 0 36 36"><circle cx="18" cy="18" r="15.9" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="3"/>
+      <circle id="ringc" cx="18" cy="18" r="15.9" fill="none" stroke="#22e3ff" stroke-width="3" stroke-dasharray="0 100"
+        style="filter: drop-shadow(0 0 4px #22e3ff)"/></svg>
+      <div><div id="left" class="mid">—</div><div class="sub" id="wstate">—</div></div></div>
+    <div class="sub" id="slug">—</div></section>
+  <section class="panel c2"><div class="label">5 s markout (avg, last 20)</div><div id="mk" class="big">—</div>
+    <div class="sub" id="fillsn">0 fills</div></section>
+
+  <section class="panel c8"><div class="label">Up price · book · fair value · our quotes</div>
+    <canvas id="chart"></canvas>
+    <div class="legend"><span><b style="background:rgba(34,227,255,.25)"></b>book bid–ask</span>
+      <span><b style="background:var(--cyan)"></b>fair (blended)</span>
+      <span><b style="background:var(--mag)"></b>model</span>
+      <span><b style="background:var(--lime)"></b>our bid</span><span><b style="background:var(--red)"></b>our ask</span></div></section>
+  <section class="panel c4"><div class="label">Fair value</div>
+    <div style="display:flex; gap:18px; align-items:baseline"><div id="fair" class="big">—</div>
+      <div class="sub">model <span id="model">—</span> · mid <span id="mid">—</span></div></div>
+    <div class="kv">
+      <div>book</div><div id="book">—</div>
+      <div>half-spread h / reservation r</div><div id="hr">—</div>
+      <div>delta (c per bp)</div><div id="delta">—</div>
+      <div>index (BRTI proxy)</div><div id="index">—</div>
+      <div>K (stamped / ours)</div><div id="k">—</div>
+      <div>index − K</div><div id="dist">—</div>
+      <div>σ (bp/√s) · nowcast s_e (bp)</div><div id="vol">—</div>
+      <div>ack p50 · loop lag p95</div><div id="lat">—</div>
+      <div>short-price convention</div><div id="conv">—</div>
+    </div>
+    <div class="label" style="margin-top:12px">BRTI constituents</div><div class="dots" id="exch"></div>
+  </section>
+
+  <section class="panel c4"><div class="label">Fills</div>
+    <table><thead><tr><th>time</th><th>side</th><th>price</th><th>qty</th><th>5 s mk</th></tr></thead><tbody id="fills"></tbody></table></section>
+  <section class="panel c4"><div class="label">Windows settled</div>
+    <table><thead><tr><th>window</th><th>won</th><th>fills</th><th>P&amp;L</th></tr></thead><tbody id="results"></tbody></table>
+    <div class="label" style="margin-top:14px">Counters</div><div class="kv" id="stats"></div></section>
+  <section class="panel c4"><div class="label">Event feed</div><div class="feed" id="feed"></div></section>
+  <section class="panel c12" id="switches" hidden><div class="label">Kill switches and breakers</div>
+    <div id="swlist"></div></section>
+</main>
+<div class="stopped" id="stopped">■ STOPPED — ALL ORDERS CANCELLED</div>
+<script>
+const TOKEN = "__TOKEN__";
+const $ = id => document.getElementById(id);
+const fmt = (v, d = 2) => v === null || v === undefined || Number.isNaN(v) ? "—" : Number(v).toFixed(d);
+const usd = v => v === null || v === undefined ? "—" : (v < 0 ? "−$" : "$") + Math.abs(v).toFixed(2);
+const tm = t => new Date(t * 1000).toISOString().slice(11, 19);
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const show = v => v === null || v === undefined ? "—" : typeof v === "string" ? v : JSON.stringify(v);
+let last = null, stopped = false, ruleKey = null, reconKey = null;
+
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST",
+    headers: { "X-Token": TOKEN, "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  try { return await r.json(); } catch (e) { return { ok: false, error: "HTTP " + r.status }; }
+}
+$("btnStop").onclick = async () => {
+  if (!confirm("STOP the bot? Every order is cancelled and the run ends.")) return;
+  await post("/api/stop"); $("btnStop").disabled = true; $("btnStop").textContent = "stopping…";
+};
+$("btnCancel").onclick = () => post("/api/cancel");
+$("btnPause").onclick = () => post(last && last.manual_pause ? "/api/resume" : "/api/pause");
+
+function sign(el, v) { el.classList.toggle("pos", v > 0); el.classList.toggle("neg", v < 0); }
+
+function render(s) {
+  last = s;
+  const quoting = (s.quotes || []).some(q => !q.exit);
+  const pill = $("pill");
+  let cls = "idle", txt = "idle";
+  if (s.manual_pause) { cls = "paused"; txt = "paused"; }
+  else if (s.recon_frozen) { cls = "down"; txt = "recon frozen"; }
+  else if (s.rule_paused) { cls = "paused"; txt = "rule change"; }
+  else if (s.paused) { cls = "paused"; txt = "breaker"; }
+  else if (!s.window || (s.window.state && s.window.state !== "MARKET_STATE_OPEN")) { cls = "down"; txt = "market closed"; }
+  else if (quoting) { cls = "live"; txt = "quoting"; }
+  pill.className = "pill " + cls; pill.textContent = txt;
+  $("why").textContent = s.reason ? "▸ " + s.reason : (quoting ? "▸ all checks pass" : "");
+  $("clock").textContent = tm(s.now) + " UTC · up " + Math.floor(s.uptime_s / 60) + "m";
+  $("btnPause").textContent = s.manual_pause ? "Resume" : "Pause";
+
+  $("pnl").textContent = usd(s.pnl); sign($("pnl"), s.pnl || 0);
+  $("pos").textContent = fmt(s.position, 2);
+  $("cash").textContent = "cash " + usd(s.cash) + " · start " + usd(s.cash0);
+  const used = s.loss_used ?? 0;
+  $("budget").textContent = usd(used) + " / " + usd(s.loss_cap);
+  $("budgetbar").style.width = Math.min(100, 100 * used / (s.loss_cap || 10)) + "%";
+  if (s.window) {
+    const total = s.window.end - s.window.start, left = Math.max(0, s.window.left_s);
+    $("left").textContent = Math.floor(left / 60) + ":" + String(Math.floor(left % 60)).padStart(2, "0");
+    $("ringc").setAttribute("stroke-dasharray", (100 * left / total).toFixed(1) + " 100");
+    $("wstate").textContent = (s.window.state || "").replace("MARKET_STATE_", "").toLowerCase() || "—";
+    $("slug").textContent = s.window.slug;
+  } else { $("left").textContent = "—"; $("slug").textContent = "no live window"; }
+  $("mk").textContent = s.markout_avg_c === null ? "—" : fmt(s.markout_avg_c, 2) + "c";
+  sign($("mk"), s.markout_avg_c || 0);
+  $("fillsn").textContent = s.stats.fills + " fills · " + s.stats.exits + " exits";
+
+  $("fair").textContent = fmt(s.fair, 3); $("model").textContent = fmt(s.model, 3);
+  $("mid").textContent = s.bid !== null && s.ask !== null ? fmt((s.bid + s.ask) / 2, 3) : "—";
+  $("book").textContent = fmt(s.bid) + " / " + fmt(s.ask);
+  $("hr").textContent = (s.h === null ? "—" : fmt(100 * s.h, 2) + "c") + " / " + fmt(s.r, 3);
+  $("delta").textContent = fmt(s.delta_c_per_bp, 2);
+  $("index").textContent = s.index ? "$" + fmt(s.index, 2) : "—";
+  $("k").textContent = (s.k ? "$" + fmt(s.k, 2) : "—") + " / " + (s.k_ours ? "$" + fmt(s.k_ours, 2) : "—");
+  $("dist").textContent = s.dist_bp === null ? "—" : fmt(s.dist_bp, 2) + " bp";
+  $("vol").textContent = fmt(s.sigma_bp, 2) + " · " + fmt(s.s_e_bp, 2);
+  $("lat").textContent = fmt(s.ack_ms_p50, 0) + " ms · " + fmt(s.lag_ms_p95, 0) + " ms";
+  $("conv").textContent = s.convention;
+  $("exch").innerHTML = Object.entries(s.exchanges || {}).map(([n, e]) =>
+    `<span class="dot"><i class="${e.ok ? "ok" : ""}"></i>${n}</span>`).join("");
+
+  $("fills").innerHTML = (s.fills || []).slice().reverse().slice(0, 12).map(f =>
+    `<tr><td>${tm(f.t)}</td><td class="${f.side === "bid" ? "pos" : "neg"}">${f.exit ? "exit " : ""}${f.side === "bid" ? "BUY" : "SELL"}</td>
+     <td>${fmt(f.price)}</td><td>${fmt(f.qty, 2)}</td><td class="${(f.markout_c || 0) >= 0 ? "pos" : "neg"}">${f.markout_c === null ? "…" : fmt(f.markout_c, 2) + "c"}</td></tr>`).join("");
+  $("results").innerHTML = (s.results || []).slice().reverse().map(r =>
+    `<tr><td>${r.slug.slice(-6)}</td><td>${r.up_won ? "UP" : "DOWN"}</td><td>${r.fills}</td>
+     <td class="${r.pnl >= 0 ? "pos" : "neg"}">${usd(r.pnl)}</td></tr>`).join("");
+  $("stats").innerHTML = Object.entries(s.stats).map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join("");
+  $("feed").innerHTML = (s.events || []).slice().reverse().map(e => {
+    const rest = Object.entries(e).filter(([k]) => k !== "t" && k !== "kind")
+      .map(([k, v]) => `${k}=${typeof v === "number" ? +v.toFixed(4) : show(v)}`).join(" ");
+    return `<div>${tm(e.t)} <span class="k">${esc(e.kind)}</span> ${esc(rest)}</div>`; }).join("");
+  renderRuleBanner(s); renderReconBanner(s); renderSwitches(s);
+  draw(s);
+}
+
+function textEl(tag, cls, text) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  el.textContent = text;
+  return el;
+}
+
+// E10 kill switch 4: trading paused by a rule change. Shows the diff and approves exactly the
+// regime on screen (the server re-checks it). The banner is rebuilt only when the change differs,
+// so the note field and any error message survive the 500 ms polls.
+function renderRuleBanner(s) {
+  const box = $("rulebanner"), rc = s.rule_change || null;
+  const paused = !!s.rule_paused;
+  box.hidden = !paused;
+  if (!paused) { ruleKey = null; return; }
+  const live = rc ? rc.latest_regime_id : null;
+  const key = JSON.stringify([rc ? rc.new_regime_id : null, live, rc ? rc.slug : null]);
+  if (key === ruleKey) return;
+  ruleKey = key;
+  box.replaceChildren(textEl("h2", "", "Trading paused: rule change (kill switch 4)"));
+  if (!rc) {
+    box.append(textEl("div", "sub", "The rule monitor is paused. Check the venue's market metadata first."));
+    return;
+  }
+  const seen = rc.slug ? ` · change seen in ${rc.slug}` + (rc.detected_at ? ` at ${tm(rc.detected_at)} UTC` : "") : "";
+  box.append(textEl("div", "sub", `${rc.product}${seen} · approved baseline ${rc.baseline_regime_id || "?"} · live rules ${live || "?"}`));
+  if (rc.new_regime_id) {
+    const table = document.createElement("table");
+    table.innerHTML = "<thead><tr><th>field</th><th>old</th><th>new</th></tr></thead>";
+    const tbody = document.createElement("tbody");
+    for (const [field, pair] of Object.entries(rc.diff || {})) {
+      const [oldV, newV] = Array.isArray(pair) ? pair : [pair, null];
+      const tr = document.createElement("tr");
+      for (const v of [field, oldV, newV]) tr.append(textEl("td", "", show(v)));
+      tbody.append(tr);
+    }
+    table.append(tbody);
+    box.append(table);
+  } else {
+    box.append(textEl("div", "sub", "No diff was recorded for this pause."));
+  }
+  const reverted = live !== null && live === rc.baseline_regime_id;
+  box.append(textEl("div", "sub", reverted
+    ? "The live window is back on the approved baseline. Approving resumes quoting on those rules."
+    : `Approving adopts the live window's rules (regime ${live || "?"}). Check them against the venue first.`));
+  const note = document.createElement("input");
+  note.placeholder = "note (optional)"; note.maxLength = 200; note.id = "rulenote";
+  const msg = textEl("div", "msg", "");
+  const btn = textEl("button", "approve", "Approve live rules");
+  btn.disabled = !live;
+  btn.onclick = async () => {
+    if (!confirm("Approve the live rules shown? Quoting resumes on the next tick.")) return;
+    btn.disabled = true;
+    const out = await post("/api/approve-rule", { regime_id: live, note: note.value });
+    if (out.ok) { msg.textContent = "approved; quoting resumes on the next tick"; }
+    else { msg.textContent = "not approved: " + (out.error || "error"); btn.disabled = false; }
+  };
+  const row = document.createElement("div"); row.className = "row";
+  row.append(note, btn);
+  box.append(row, msg);
+}
+
+// Reconciliation freeze (kill switch 9). Cleared by hand only after the venue state is checked.
+function renderReconBanner(s) {
+  const box = $("reconbanner"), frozen = !!s.recon_frozen;
+  box.hidden = !frozen;
+  if (!frozen) { reconKey = null; return; }
+  const detail = s.recon_frozen === true ? "" : show(s.recon_frozen);
+  if (detail === reconKey) return;
+  reconKey = detail;
+  box.replaceChildren(textEl("h2", "", "Reconciliation mismatch: quoting frozen (kill switch 9)"));
+  if (detail) box.append(textEl("div", "sub", detail));
+  const msg = textEl("div", "msg", "");
+  const btn = textEl("button", "reset", "Clear freeze");
+  btn.onclick = async () => {
+    if (!confirm("Clear the reconciliation freeze? Check open orders and positions on the venue first.")) return;
+    btn.disabled = true;
+    const out = await post("/api/reset-recon");
+    if (out.ok) { msg.textContent = "freeze cleared"; }
+    else { msg.textContent = "not cleared: " + (out.error || "error"); btn.disabled = false; }
+  };
+  const row = document.createElement("div"); row.className = "row";
+  row.append(btn);
+  box.append(row, msg);
+}
+
+// Generic kill-switch / breaker list, if the snapshot carries one (`kill_switches` or `breakers`,
+// as a list or a name-to-state object). Unknown shapes are shown as text, never thrown on.
+function listItems(v) {
+  if (Array.isArray(v)) return v.map((x, i) => (x && typeof x === "object") ? x : { name: show(x ?? i) });
+  if (v && typeof v === "object") return Object.entries(v).map(([k, x]) =>
+    (x && typeof x === "object") ? { name: k, ...x } : { name: k, state: x });
+  return [];
+}
+function renderSwitches(s) {
+  const items = [...listItems(s.kill_switches), ...listItems(s.breakers)];
+  $("switches").hidden = items.length === 0;
+  if (!items.length) return;
+  const list = $("swlist");
+  list.replaceChildren();
+  for (const x of items) {
+    const name = show(x.name ?? x.id ?? x.key ?? "?");
+    const state = x.state ?? x.status ?? ((x.tripped || x.active) ? "tripped" : "ok");
+    const stateText = show(state);
+    const bad = x.tripped === true || x.active === true ||
+      ["tripped", "active", "open", "frozen", "halted", "on"].includes(stateText.toLowerCase());
+    const row = document.createElement("div"); row.className = "sw";
+    row.append(textEl("span", "", name), textEl("span", bad ? "bad" : "good", stateText));
+    const detail = x.detail ?? x.reason;
+    if (detail !== undefined && detail !== null && detail !== "") {
+      const d = textEl("div", "sub", show(detail));
+      list.append(row, d);
+    } else {
+      list.append(row);
+    }
+  }
+}
+
+function draw(s) {
+  const c = $("chart"), dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth, H = c.clientHeight;
+  if (c.width !== W * dpr) { c.width = W * dpr; c.height = H * dpr; }
+  const g = c.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  const h = (s.hist || []).filter(x => x.t > s.now - 300);
+  if (h.length < 2) { g.fillStyle = "#6b7a99"; g.fillText("waiting for data…", 12, 20); return; }
+  const vals = h.flatMap(x => [x.bid, x.ask, x.fair, x.model, x.our_bid, x.our_ask]).filter(v => v !== null && v !== undefined);
+  let lo = Math.min(...vals), hi = Math.max(...vals); const pad = Math.max(0.01, (hi - lo) * 0.12); lo -= pad; hi += pad;
+  const t0 = h[0].t, t1 = s.now, X = t => 44 + (W - 56) * (t - t0) / Math.max(1, t1 - t0), Y = v => 10 + (H - 30) * (hi - v) / (hi - lo);
+  g.strokeStyle = "rgba(34,227,255,0.07)"; g.fillStyle = "#6b7a99"; g.font = "10px ui-monospace, monospace"; g.lineWidth = 1;
+  for (let i = 0; i <= 5; i++) { const v = lo + (hi - lo) * i / 5, y = Y(v);
+    g.beginPath(); g.moveTo(44, y); g.lineTo(W - 12, y); g.stroke(); g.fillText(v.toFixed(2), 6, y + 3); }
+  g.fillStyle = "rgba(34,227,255,0.13)"; g.beginPath();
+  const band = h.filter(x => x.bid !== null && x.ask !== null);
+  band.forEach((x, i) => i ? g.lineTo(X(x.t), Y(x.ask)) : g.moveTo(X(x.t), Y(x.ask)));
+  band.slice().reverse().forEach(x => g.lineTo(X(x.t), Y(x.bid))); g.closePath(); g.fill();
+  const line = (key, color, dash, glow) => { g.save(); g.strokeStyle = color; g.lineWidth = 2; g.setLineDash(dash);
+    g.shadowColor = color; g.shadowBlur = glow; g.beginPath(); let on = false;
+    for (const x of h) { if (x[key] === null || x[key] === undefined) { on = false; continue; }
+      on ? g.lineTo(X(x.t), Y(x[key])) : g.moveTo(X(x.t), Y(x[key])); on = true; }
+    g.stroke(); g.restore(); };
+  line("model", "#ff3df2", [5, 4], 6); line("fair", "#22e3ff", [], 10);
+  for (const [key, color] of [["our_bid", "#7dff6b"], ["our_ask", "#ff4d6d"]]) {
+    g.fillStyle = color; g.shadowColor = color; g.shadowBlur = 8;
+    for (const x of h) if (x[key] !== null && x[key] !== undefined) g.fillRect(X(x.t) - 1.5, Y(x[key]) - 1.5, 3, 3);
+    g.shadowBlur = 0; }
+}
+
+async function poll() {
+  let s = null;
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    s = await r.json();
+  } catch (e) {
+    if (last) { stopped = true; $("stopped").style.display = "flex"; }
+    $("pill").className = "pill down"; $("pill").textContent = "offline";
+  }
+  if (s) {
+    // A rendering fault in one panel must not look like the server being offline.
+    try { render(s); } catch (e) { console.error(e); $("why").textContent = "page error: " + e.message; }
+  }
+  setTimeout(poll, 500);
+}
+poll();
+</script>
+</body>
+</html>

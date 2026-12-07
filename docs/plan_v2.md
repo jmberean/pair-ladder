@@ -2,7 +2,82 @@
 
 Automated maker for Polymarket crypto Up/Down markets, rebuilt after the Nov 30, 2026 adversarial review ("Pair Ladder v2 Adversarial Review.md"). Platform facts in this document were verified on Nov 30, 2026 unless marked VERIFY. Nothing here is validated yet, and every parameter is a starting guess to be set from Phase 1 data.
 
-Status: design draft, Nov 30, 2026.
+## Status at a glance
+
+<!-- Live table: update a row in the same change that alters its state (CLAUDE.md). -->
+**Updated Dec 6, 2026.** ✅ done · 🟡 in progress · ⬜ not started · ⛔ waits on an earlier gate · ➖ not applicable
+
+**Where we are:** Phases 0 and 1 are running in parallel. The US recorders, index proxy and signal recorder have run continuously since Dec 6. No gate has passed yet. **Next:** get book frames recorded all day (question 14), then rerun E2 with quote-rule sides and E3 each trading day: on Dec 6 the tick rule behind the provisional E2 was right on only 77% of US stream-sided fills (`docs/results/e3_first_run_20261206.md`). Phase 1 needs 30 days of recording (to about Jan 5).
+
+| Phase (section 12) | Status | Where it stands |
+|---|---|---|
+| 0. Venue and rules | 🟡 | 3 of 8 blockers settled (B1, B4, B6 below). The deadline is 30 days; counted from the plan date, that is about Dec 30 |
+| 1. Recorder | 🟡 | Recording since Dec 6: US prints and books (BTC, ETH, SOL, XRP 5m and 15m), BRTI proxy, Coinbase signals. Dec 6 book-frame stalls quantified (open question 14: 29.9% of prints, 46.3 m and 84.0 m venue-wide outages plus 30 s mid-window freezes). US+Intl metadata monitor built, E10 replay passed (`metadata/monitor.py`), and `ProductMonitor` wired into `LiveApp` (Kill Switch #4); daily `DocPageMonitor` cron pending |
+| 1b. Census | 🟡 | Dec 6 tick-vs-quote bias measured (`-1.13c` 5m, `-2.30c` 15m downward bias, so provisional E2 is a lower bound; ETH 15m ruled out). E3 `q_max=50` attribution shows `-0.93c` to `-1.39c` on naive venue-reactive touch joiner (`docs/results/e2_e3_bias_and_attribution.md`); needs full-day books |
+| 2. Fair value | 🟡 | Discrete-grid model, Kalman nowcast (`model/nowcast.py`), E6 volatility (`model/volatility.py`: `har5_lin_qlike` beats EWMA 1 s by +5.8% to +9.0% over 15 d) and E7 toxicity pipeline (`analytics/toxicity.py`) built; HAR-5s and Kalman nowcast wired into `IndexFeed` and `config/live_us.toml`. Blend fitted Dec 6 on 4,006 US windows: inside the quoting band the model adds nothing out of sample, so live quotes centre on mid (`docs/results/blend_fit_btc5m.md`). F_cal and the Phase 2 markout gate not done |
+| 3. Simulator | 🟡 | Event-driven backtester built (`backtest/sim.py`, `docs/results/phase3_backtest_first_run.md`) reusing `strategy/live/` with in-flight cancel races, queue fill model, US banker's-rounded fees and FIFO attribution. First Dec 6 16-window run flips RT/pair positive (+1.60c to +4.11c vs -1.71c to -0.48c naive), confirms `[0.20, 0.40]` beats `[0.00, 0.40]` by +4.36c and `model_weight=0.0` beats `0.5`, and flagged post-only reject breaker (25.8% pause) and taker-exit over-firing (`f_exit` 23.7%). Dec 6 rerun with live rules: reject breaker 0.0%, `f_exit` 2.3% at $10 (buffer 0.01, min 3), but fills rise and RT/pair turns -0.61c at Phase 5 size: adverse selection, markout breaker now binds (18.8%). Needs 30 days for weekly walk-forward + CPCV gate |
+| 4. Paper | ⛔ | Gateway built Dec 6 (`venues/pm_us/paper.py`, `pl us-paper`: same LiveApp, simulated queue fills on live books, no keyed requests); not yet run against the live stream |
+| 5. Small live | 🟡 | Second agreed exception (CLAUDE.md, Dec 6): the plan's live app (Dec 6 late: kill switches 3/7/8/9/11/12, calendar, ledger, durable pilot capture with KPIs, shadow quotes and `scripts/pilot_report.py`, fault drills in `tests/fault` with all 8 bugs fixed (race-safe reconcile, stage-isolated tick, clock age, 5 s feed reset) and kill switches 10 and 14 added; book sequence numbers absent on the wire (K2 VERIFY); see `docs/pilot_runbook.md`) (`pl us-live`, 7.3 to 7.7, dashboard) built for BTC 5m under the $10 guard, $35 deposited; upgraded with E10 Kill Switch #4 (`ProductMonitor`), B6 5 s/60 s recon cadence + `min_requote_ms`, E6 `har5` vol, E5 Kalman nowcast, and E4 worker-thread BRTI offload. Not running: launched Dec 6 22:57 UTC during an unscheduled halt of all crypto Up/Down markets (from 22:44:50 UTC), stopped at 23:43 UTC by decision before it placed any order; the kill file is left in place. Not yet a Phase 5 gate result |
+| 6. Scale | ⛔ | |
+
+| Phase 0 blocker (2.2) | Status | Where it stands |
+|---|---|---|
+| B1 BTC 5m live for API trading | ✅ | Listed in production (Nov 30, Dec 6); first real order still to come from the MVP |
+| B2 API market making allowed | ⬜ | No written answer on file |
+| B3 Order types and venue modes | 🟡 | From docs: post-only, good-till-date, modify is cancel/replace, 5 s stopgap, Thursday maintenance; no cancel-on-disconnect on retail; self-trade prevention not found. Tiny test orders (post-only, good-till-date expiry, short-side convention) built into `pl us-probe` and `pl us-live`; not yet run (BTC Up/Down halted Dec 6) |
+| B4 Real-time BRTI | ✅ | Proxy error sd 0.297 bp over one hour (`docs/results/brti_proxy_validation.md`) |
+| B5 Trade data with aggressor side | 🟡 | Stream sides 57 to 68% of volume; Time & Sales complete without side; support question drafted. Scored on US stream sides (Dec 6): quote rule 95% (5m) and 99% (15m) of fill groups, tick rule 77% |
+| B6 Is 25 req/s enough | ✅ | Simulated on Dec 6 recorded books and 44 Hz nowcast (`analytics/rate_budget.py`, `docs/results/e1_b6_and_e4_latency_audit.md`): 1 BTC 5m market passes unconditionally under Cancel+New (min headroom 24.7%, 0 KS#8 triggers) and Modify-in-place (min 82.6%); 2 concurrent markets pass with Modify-in-place or `>= 500 ms` requote cooldown. `app.py` recon poll fixed to 5 s/60 s and `min_requote_ms` added; verify under B3 whether venue modify bills 1 or 2 tokens |
+| B7 New York lawsuit | 🟡 | Monthly check, ongoing |
+| B8 Tax treatment | ⬜ | Needed by Phase 5 |
+
+| Experiment (section 11) | Status | Where it stands |
+|---|---|---|
+| E1 Legal, product, tools | 🟡 | Same as B1 to B8 (3 of 8 settled: B1, B4, B6) |
+| E2 Maker edge where we would quote | 🟡 | Nov 22 to Dec 6 (15 d, tick-rule sides): BTC 5m +0.26c [+0.10, +0.42], 15m +0.13c [-0.13, +0.38] with Nov 25 flip (-0.60c before, +0.35c after); ETH 15m negative (-0.14c settle, -0.09c 5 s markout) and ruled out. Dec 6 paired bias audit (`docs/results/e2_e3_bias_and_attribution.md`): tick rule is biased **downward** vs quote-rule sides by -1.13c [-2.12, -0.19] on BTC 5m and -2.30c [-3.82, -1.29] on BTC 15m (zero-tick errors carry +7.8c to +9.9c true maker edge), so provisional E2 is a lower bound. Rerun with quote-rule sides once books record all day; needs 30 days. International 30-day censuses ✅ as priors |
+| E3 Our own back-of-queue fills | 🟡 | Dec 6 (`docs/results/e3_first_run_20261206.md`, `docs/results/e2_e3_bias_and_attribution.md`): uncapped size-1 at 250 ms is +0.35c [-3.45, +3.44] (18 BTC 5m windows) and +0.73c [-1.62, +3.41] (5 15m windows). Adding Section 4.1 FIFO round-trip/leftover attribution and the plan's `q_max=50` cap strips out directional noise and exposes significant losses across 50 to 500 ms (`-0.93c` to `-1.39c` on BTC 5m, negative round-trip capture, 74 to 84% losing leftovers) for a naive venue-reactive touch joiner. Needs full-day books and spot/nowcast cancel-first evaluation |
+| E4 Latency | 🟡 | New York only (Dec 6, `docs/results/e1_b6_and_e4_latency_audit.md`): Python hot-path composite 0.068 ms p50 / 0.122 ms p99 (41x under 5 ms Rust trigger; Ed25519 sign 0.018 ms p99); full BRTI proxy 10.56 ms p50 / 11.78 ms p99 (offload off event loop). Full-day raw_ws: BTC 5m books 46 ms p50 / 164 ms p99; prints 1.34 s p99 (2.18 s on 15m); REST 17 ms p50; clock offset 1.55 ms p99; Q14 book stalls affected 29.9% of prints. Other regions not tested |
+| E5 Reproduce K and the close | 🟡 | Part 1 confirmed on all 5,402 BTC windows, Nov 22 to Dec 6 (`docs/results/e5_settlement_definition.md`). Part 2 (`model/nowcast.py`, `analytics/e5_proxy.py`, `docs/results/e5_proxy_nowcast.md`): whole-second `t.000` alignment optimal (60-print proxy vs official `asset_prices` sd 0.117 bp), **44/44 (100%)** overlapping WS window outcomes matched (10/10 REST Run 2); calibrated Kalman nowcast passes `<= 1 bp` everywhere (0.261 bp full KDE proxy, 5.9% KS#3; 0.53 to 0.67 bp unweighted median-of-mids, triggering KS#3's 0.5 bp limit 52 to 82%). Waits on 14 days / 2,000+ windows of continuous proxy data |
+| E6 Volatility model | 🟡 | 15-day study on reconstructed 1 s BRTI (1.3M s, Nov 22 to Dec 6; `model/volatility.py`, `docs/results/e6_volatility_model.md`): provisional winner `har5_lin_qlike` (5 s HAR-RV on 1m/5m/30m/6h trained by QLIKE) beats EWMA 1 s by +5.8% (60 s), +9.0% [+5.0, +12.1] (300 s, 15/15 days), and +8.9% [+4.7, +13.5] (900 s, 14/15 days) in LODO, and +5.8%/+7.9%/+9.0% in chronological walk-forward — clearing the 5% adoption rule at every horizon; confirmed on Dec 6 live streams (+5.4% proxy, +19.7% nowcast). GJR leverage ~0; keep seasonality off until 30+ days. Final sign-off waits for 30 days of live nowcast |
+| E7 Toxicity signals | 🟡 | Full 5-family causal pipeline built (`analytics/toxicity.py`, Coinbase spot/perp + venue flow + book state + hidden fills; zero Kalshi data) and run on Dec 6 overlap (20 BTC 5m, 7 BTC 15m windows; `docs/results/e7_toxicity_signals.md`). Keep `c2 = 0` for now: `cb_spot_vol_1s` is strongest lead (+0.503c 5 s lift at `lead_ms=0`, +0.400c [-0.057, +0.821] at `lead_ms=50 ms`), `hidden_fill_5s` and `perp_spot_basis_chg_5s` right-signed but not significant yet; ~1 to 3.3 full days needed for 80% power on 5 s markout (`>= +0.10c`) |
+| E8 Quote before the window opens | ➖ | No US fill before `windowStart` (section 3) |
+| E9 Tiny live maker | ⛔ | Phase 5 |
+| E10 Catch rule changes | ✅ | Offline replay passed (`metadata/monitor.py`, `docs/results/e10_rule_change_replay.md`): 19,115 recorded windows replayed (11,777 Intl + 7,338 US); caught Nov 20 Intl fee hike with 0 lag and 0 false positives across 216 tick transitions; 0 false positives across 7,338 US windows; 100% catch at 0 lag on all 7 historical/synthetic scenarios (Sep 4 delay, Nov 20 fee, US tick/fee/rules/duration/notices). `ProductMonitor` wired into `strategy/live/app.py` (Kill Switch #4); deploy daily `DocPageMonitor` and run a live kill-switch #4 drill before Phase 5 |
+
+## Contents
+
+- [0. What changed from v1](#0-what-changed-from-v1)
+- [1. Goals and non-goals](#1-goals-and-non-goals)
+- 🟡 [2. Venue and access](#2-venue-and-access-phase-0-decides): Phase 0 blockers, 3 of 8 settled
+- [3. Market mechanics the design relies on](#3-market-mechanics-the-design-relies-on)
+- [4. Economics](#4-economics)
+- [5. Strategy](#5-strategy)
+- [6. Architecture](#6-architecture)
+- [7. Module specs](#7-module-specs)
+  - 🟡 [7.1 Data layer](#71-data-layer): recorders built (US, index, signals, international); live app market data on two staggered WebSockets with merged frames (Dec 6, recorder stays single-socket); no live state store
+  - 🟡 [7.2 Metadata and rule-change monitor](#72-metadata-and-rule-change-monitor): US+Intl `ProductMonitor` and `DocPageMonitor` built, E10 replay passed (`metadata/monitor.py`), and `ProductMonitor` wired into `LiveApp` (Kill Switch #4); `pl check-docs` and the `us-live` doc pre-flight built, dashboard rule-change approval built (Dec 6); daily cron pending
+  - 🟡 [7.3 Fair value engine](#73-fair-value-engine): live (`strategy/live/fair.py`, `index_feed.py`): exact grid aligned by E5, online E6 HAR-5s vol + E5 Kalman nowcast wired in `config/live_us.toml`, worker-thread BRTI offload; blend fitted Dec 6 (weight 0 inside the quoting band, so quotes centre on mid); F_cal not calibrated
+  - 🟡 [7.4 Quoter](#74-quoter): built and live (`strategy/live/quoter.py`), section 9 parameters scaled to $10; untested against fills
+  - 🟡 [7.5 Exit manager](#75-exit-manager-replaces-the-residual-manager): built (`strategy/live/exits.py`); taker exits as a limit at the touch, rest cancelled after 1 s (Phase 3 sim flagged over-firing at 70% taker rebate)
+  - 🟡 [7.6 Risk manager](#76-risk-manager): $10 guard plus breakers and limits (`strategy/live/risk.py`); good-till-date dead-man orders built (10 s ahead, replaced 3 s before expiry), used once a per-run check sees the venue expire one; first check pending. Dec 6: post-only crossing rejects split from the 5% genuine-error breaker; limits on worst case with resting orders; exit buffer, minimum size and stale-book guard; kill switches 3, 7, 8 (40% cancel lane), 9 (latched freeze), 11 (cash model), 12 (NTP) and the maintenance, macro and next-window calendar built (`strategy/live/`); exit parameters untuned, post-only reject text and macro dates VERIFY
+  - 🟡 [7.7 Execution gateway](#77-execution-gateway-polymarket-us): client, WebSocket books with venue-state checks, fills from order lookups (`cumQuantity`) checked against positions, 5 s/60 s recon cadence + cancel-first-safe `min_requote_ms`, local dashboard; first live run Dec 6
+  - 🟡 [7.8 Positions, settlement and ledger](#78-positions-settlement-and-ledger): fee engine; append-only per-fill and settlement ledger with daily CSV export and balance reconciliation (`ledger/store.py`), wired into `us-live` and `us-paper` (separate paper ledger), ledger write failure halts quoting (Dec 6)
+  - 🟡 [7.9 Recorder and analytics](#79-recorder-and-analytics): census, E3 attribution, power, latency/rate-budget audit, E5 proxy, E7 toxicity, all wired into `cli.py`
+  - 🟡 [7.10 Backtester](#710-backtester): event-driven simulator built (`backtest/sim.py`) reusing `strategy/live/` with in-flight cancel races and US fees; first Dec 6 run and live-rules rerun done (`docs/results/phase3_backtest_first_run.md`, `backtest/rerun.py`); walk-forward/CPCV waits on 30 days
+- [8. Latency budget](#8-latency-budget)
+- [9. Initial parameters](#9-initial-parameters-starting-guesses-phase-1-data-sets-them)
+- [10. KPIs](#10-kpis)
+- 🟡 [11. Research program](#11-research-program-before-any-quoting-code): E1 to E7 and E10 run (E10 replay ✅; E8 ➖; E9 ⛔)
+- 🟡 [12. Rollout plan and gates](#12-rollout-plan-and-gates): Phases 0 and 1
+- [13. Kill criteria](#13-kill-criteria)
+- [14. Tech stack](#14-tech-stack)
+- [15. Security](#15-security)
+- [16. Compliance, tax and records](#16-compliance-tax-and-records)
+- [17. Open questions](#17-open-questions)
+- [18. Removed from v1](#18-removed-from-v1)
+- [Appendix A. Review traceability](#appendix-a-review-traceability)
+- [Appendix B. Formula reference](#appendix-b-formula-reference)
+- [Appendix C. Key sources](#appendix-c-key-sources-verified-nov-30-2026)
 
 ---
 
@@ -52,19 +127,20 @@ Status: design draft, Nov 30, 2026.
 | Item | Polymarket US (trading venue) | Polymarket International (research data only) |
 |---|---|---|
 | Legal for a NY resident | Yes today; New York sued Polymarket US on Sep 24, 2026 (pending) | No: US persons prohibited |
-| BTC Up/Down tenors | Docs list 15m and 1h; 5m announced Oct 27 in news, but docs show 5m only "in preprod". VERIFY | 5m, 15m, others |
+| BTC Up/Down tenors | 5m, 15m, 1h and 1d live in production (checked Nov 30 and Dec 6, 2026), plus ETH, SOL and XRP 5m and 15m | 5m, 15m, others |
 | Settlement index | CF Benchmarks BRTI: mean of the 60 one-second prints before the instant, rounded to 2 decimals, at open and at close | Chainlink BTC/USD 60 s TWAP data stream |
-| Opening value (K) | Stamped a few seconds after the window opens | TWAP stream value at the window start (rules wording ambiguous; VERIFY) |
+| Opening value (K) | Stamped a few seconds after the window opens. It is the average of the 60 one-second BRTI prints ending at the window start: it equals the 1-second value at T-1 of the venue's public `GET /v1/asset-prices/history` series (10 of 10 windows, Dec 6), which is itself the rolling 60-print average. While `priceToBeat` is null, the docs allow a re-fetch at most every 2 s, stopping after 60 s, then back-off. The institutional reference-data list can lag up to an hour, so K is read from the retail market endpoints | TWAP stream value at the window start (rules wording ambiguous; VERIFY) |
 | Tie | Up | Up |
 | Positions | One side per market; buying the other side closes your position | Up and Down tokens on one mirrored book; merge and redeem |
-| Taker fee | Theta x C x p(1 - p); API Theta 0.0695; rounded to $0.01 per order (banker's rounding); 70% API taker rebate promo Nov 21 to Dec 31, 2026 | BTC 5m/15m 0.05 x C x p(1 - p); ETH and SOL 5m 0.01 |
-| Maker fee and rebate | 0; rebates only from $10M qualifying maker volume | 0; 0% under $200k 30-day maker weighted volume |
-| Rate limits | 25 requests/s shared (retail API); more on request or via the market maker program | 200/s sustained per order endpoint |
+| Taker fee | Theta x C x p(1 - p); API Theta 0.0695; rounded to $0.01 per order (banker's rounding); 70% API taker rebate from 12:01 AM ET Nov 21 to Dec 31, 2026 (the fee page says only "We intend to extend the program based on how it performs") | BTC 5m/15m 0.05 x C x p(1 - p); ETH and SOL 5m 0.01 |
+| Maker fee and rebate | 0; tiered maker rebates on straights: none below $10M 30-day maker volume, Theta -0.0035 from $10M, -0.0070 from $50M, -0.0104 from $200M (about 0.26c a contract at 50c); combos earn none | 0; 0% under $200k 30-day maker weighted volume |
+| Rate limits | 25 requests/s shared (retail API), counted per source IP and Cloudflare location: every key and process on one IP shares the bucket; more on request or via the market maker program | 200/s sustained per order endpoint |
 | Authentication | API keys after account verification; signed requests (Ed25519 per docs; VERIFY) | EIP-712 orders, L2 API credentials |
 | Tick and minimum | 0.01; 0.01 contract | 0.01 (books); 5 shares |
-| Post-only, self-trade prevention, cancel-on-disconnect | NOT FOUND in docs. VERIFY | Post-only yes; heartbeat cancel after 10 s (best effort) |
-| Taker delay | NOT FOUND; orders not processed within 5 s are rejected, cancels unaffected | 150 ms (changelog) or 250 ms (lifecycle page); per-market flag |
-| Matching engine location | NOT FOUND; measure | AWS eu-west-2 |
+| Post-only, self-trade prevention, cancel-on-disconnect | Post-only yes; good-till-date orders (`TIME_IN_FORCE_GOOD_TILL_DATE`); no cancel-on-disconnect on the retail API (FIX only); retail self-trade prevention NOT FOUND | Post-only yes; heartbeat cancel after 10 s (best effort) |
+| Taker delay | NOT FOUND. Latency stopgap: a new order or a modify (cancel/replace) not processed within 5 s is rejected ("Order Processing Max Delay Exceeded"); standalone cancels never are | 150 ms (changelog) or 250 ms (lifecycle page); per-market flag |
+| Matching engine location | NOT FOUND; API and gateway sit behind Cloudflare (Newark edge from New York) | AWS eu-west-2 |
+| Trade data | No public trade tape (docs). The retail trade stream (keyed WebSocket) gives each print's taker side but misses 32 to 43% of volume, likely fills between two direct-access parties. The daily Time & Sales file has every fill (checked: per-window sums equal sharesTraded) but no side | Data API v2 with taker_only flag |
 | Settlement speed | Typically within a minute | About 20 s after close (one observation) |
 | Position limit | 25,000-contract accountability level | None relevant |
 
@@ -89,7 +165,7 @@ Phase 0 deadline: 30 days. Any blocker still unanswered at the deadline is a sto
 
 1. **One contract, two prices.** On both venues, buying Down at d is economically selling Up at 1 - d. Quote everything in Up terms: a bid and an ask on Up. On the international book, best Up ask + best Down ask = 1 + spread, always (measured level by level on Nov 30, 2026).
 2. **Settlement is an average of discrete index prints.** Close and open are means of 60 prints (US: one-second BRTI prints before each instant). The exact grid and timestamp alignment must be confirmed in Phase 1 by recomputing K and the close for every window.
-3. **Trading starts before the window.** International BTC 5m trades began a median 594 s before the window opened (Nov 29 to 30 sample); US docs say about 90 s (VERIFY). Before the opening average starts forming, fair value is 0.5.
+3. **Trading starts before the window.** International BTC 5m trades began a median 594 s before the window opened (Nov 29 to 30 sample). On US, no BTC 5m or 15m fill came before `windowStart` in 40.6M Time & Sales fills (Nov 22 to Dec 5), although the crypto FAQ still says windows open about 90 s early (re-read Dec 6). Before the opening average starts forming, fair value is 0.5.
 4. **Fair value moves very fast late.** Near 50c with BTC at 50% annual vol, the Up price moves 2.8c per bp of BTC at the open, 10c at 60 s left, 25c at 10 s left.
 5. **Fees and rules change often.** International: at least 12 relevant changes in 2026. Treat every fee, delay, tick and rule as runtime data.
 
@@ -129,7 +205,7 @@ One day, one venue that is not ours. Use it for priors and for the decision rule
 
 | Venue | Taker fee per contract at 50c | Maker rebate assumed |
 |---|---|---|
-| Polymarket US, API | 1.74c (0.52c net during the promo to Dec 31, 2026) | 0 |
+| Polymarket US, API | 1.74c (0.52c net during the promo to Dec 31, 2026; the app/web rate is Theta 0.11) | 0: we are Tier 1 (under $10M a month); the largest makers earn up to about 0.26c, roughly our whole break-even, which is one more reason to measure our own fills at the back of the queue (E3) |
 | International BTC 5m/15m (research only) | 1.25c | 0 |
 
 ### 4.4 Break-even and the go threshold
@@ -154,7 +230,11 @@ Capital is not the constraint: inventory plus resting orders at 100 to 1,000 con
 | $50k | 50%/yr | $68 | 13.7k contracts | 34k contracts |
 | $250k | 50%/yr | $342 | 68.5k contracts | 171k contracts |
 
-Volumes are in contracts (near 50c, one contract is about $0.50 of notional). For scale: international BTC 5m taker flow is about 13M shares per day, and the reference account currently trades about 60k to 80k. US flow per window is unknown and is measured in Phase 1. Size the project to the measured flow, not to capital.
+Volumes are in contracts (near 50c, one contract is about $0.50 of notional). For scale: international BTC 5m taker flow is about 13M shares per day, and the reference account currently trades about 60k to 80k. Size the project to the measured flow, not to capital.
+
+First US census (provisional, sides inferred by the tick rule, Nov 22 to Dec 5, 2026; `docs/results/us_census_btc_provisional.md`): all-maker E2 target edge BTC 5m +0.25c [+0.08, +0.41], 15m +0.14c [-0.13, +0.41]; the edge sits at |p - 0.5| between 0.2 and 0.4, near zero at 50c. Back-of-queue fills (E3): first run on Dec 6 (18 BTC 5m windows) is too short to say anything about edge. Scored on US stream-sided prints (Dec 6), the tick rule is right on only 77% of fill groups (93.5% on Kalshi), so these figures carry an unknown bias (`docs/results/e3_first_run_20261206.md`).
+
+Measured US flow (Time & Sales, trading day Dec 5, 2026): BTC 5m 58.6M contracts, $28.5M ($99k per window); BTC 15m 13.5M contracts, $6.5M ($68k per window). ETH 5m is about $2.7k per window and SOL and XRP 5m about $1k, at or below kill criterion 7 (about $2.3k): they are recorded for their own census but are unlikely products. The $250k row's 171k contracts a day is optimistic for one back-of-queue maker; plan on 10k to 30k until E3 says otherwise.
 
 ---
 
@@ -226,17 +306,18 @@ Quote only when all of these hold: K is known (stamped or recomputed and matchin
 
 ### 7.1 Data layer
 
-- **Feeds.** PM-US WebSocket (book snapshots and deltas, trades with aggressor side if available, our order and fill events); PM-US REST (instruments, K, book snapshots for resync); settlement index (BRTI real-time if licensed, else the proxy from B4); BRTI constituent exchanges (books and trades) for the nowcast; Binance and OKX perps as leading signals only; PM-Intl public books, trades and metadata for research.
+- **Feeds.** PM-US WebSocket (book snapshots and deltas, trades with aggressor side if available, our order and fill events); PM-US REST (instruments, K, book snapshots for resync); settlement index (BRTI real-time if licensed, else the proxy from B4); BRTI constituent exchanges (books and trades) for the nowcast; Coinbase Derivatives' US perpetual-style BTC future (`BIP-20DEC30-CDE`, public data on the Coinbase Advanced Trade feed) as a leading signal only, kept only if it passes E7; PM-Intl public books, trades and metadata for research. Binance is not used: its API answers HTTP 451 "restricted location" from the US (checked 2026-12-06), and routing around that would break its terms. OKX answers from the US but is a signal only if its terms allow US use (VERIFY).
 - **Clock.** chrony against a stratum-1 source (PTP if the host offers it); alarm at 5 ms offset. Every event stores the source timestamp and the local receive timestamp.
 - **Integrity.** Sequence numbers or snapshot hashes on every book; REST resync every 30 s and on any gap; no quoting on a market with an unresolved gap.
-- **Staleness (state-dependent).** Spot: 200 ms when fewer than 120 s remain and p is between 0.2 and 0.8, else 500 ms. Index: 2 s. Venue book: 1 s. Any breach cancels that market's quotes.
-- **Connections.** Planned reconnects well before any server-side connection lifetime (the international CLOB closes WebSockets after 24 hours; assume similar limits elsewhere), ping/pong, backoff with jitter, two independent market-data connections per venue.
+- **Staleness (state-dependent).** Spot: 200 ms when fewer than 120 s remain and p is between 0.2 and 0.8, else 500 ms. Index: 2 s. Venue book: 1 s. A trade print with no book frame for that market within 1 s after it also marks the book stale. On Dec 6 from about 21:16 UTC, book frames stopped for all 8 recorded products for over 30 minutes while prints continued. The REST book for BTC 5m stayed frozen as trades printed through it, so a REST resync does not cure this. Any breach cancels that market's quotes.
+- **Connections.** Planned reconnects well before any server-side connection lifetime. The US markets WebSocket closes with code 1001 "max connection age" 48 to 61 minutes after connecting, and sometimes with "server shutting down" (recorder log, Dec 6); the international CLOB closes after 24 hours. Ping/pong, backoff with jitter, two independent market-data connections per venue, opened at staggered times so they never reach their age limit together.
 
 ### 7.2 Metadata and rule-change monitor
 
 - For every new market: store the full instrument record (index, averaging rule, open and close times, tick, minimum size, fee parameters, K once stamped) and a hash of the rules text. Diff against the previous market of the same product. Any difference pauses the product until approved by hand.
-- Daily: hash the venue's fee page, product FAQ/schema, rate-limit page and changelog; alert on change.
+- Daily: hash the venue's fee page, product FAQ/schema, rate-limit page, trading-hours page and changelog, and read the exchange notices list (polymarketexchange.com/notices.html, which announces off-schedule maintenance); alert on change.
 - The fee engine takes fee parameters from metadata (or the fee page) per fill. Daily check: fees charged equal fees computed, to the cent.
+- Fee programs that market metadata does not show (the 70% API taker rebate to Dec 31, 2026; future rebate or tier changes) are regime boundaries set by hand (`config/live_us.toml [census_us] fee_programs`), so research never pools across them.
 
 ### 7.3 Fair value engine
 
@@ -361,10 +442,10 @@ The delta-dollar cap replaces v1's linear time decay: near expiry delta rises (1
 ### 7.7 Execution gateway (Polymarket US)
 
 - **Auth and keys.** Per the US API docs (VERIFY signing scheme); separate keys per environment; trading keys without withdrawal rights if the venue offers scopes.
-- **Rate budgeter.** Token bucket at the granted limit (25 req/s by default). Reserve 40% for cancels. Priority: cancels, risk exits, requotes, reconciliation. Example: one market, two sides, cancel plus new = 4 requests per requote; 3 requotes/s = 12 req/s; reconciliation 1 req/s; 12 req/s of headroom. Overlapping markets (current and next window) halve the requote rate. Modify-in-place halves the cost if supported.
-- **Orders.** Cancel-first; idempotent client order IDs; retry only idempotent calls; after a timeout, query state before resending. Post-only if available, else client-side crossing checks against a book no older than 200 ms. Self-trade prevention as in 7.4.
-- **Watchdog.** Local cancel-all on loop stall, lost market data or lost venue session; venue cancel-on-disconnect if offered (B3).
-- **Venue modes.** Detect maintenance, halts and cancel-only states; never assume orders survive them.
+- **Rate budgeter.** Token bucket at the granted limit (25 req/s by default). Reserve 40% for cancels. Priority: cancels, risk exits, requotes, reconciliation. Example: one market, two sides, cancel plus new = 4 requests per requote; 3 requotes/s = 12 req/s; reconciliation 1 req/s; 12 req/s of headroom. Overlapping markets (current and next window) halve the requote rate. Modify-in-place halves the cost if supported. The bucket is per source IP and Cloudflare location, so research jobs (recorder, settlement fetches) run from another IP or are counted in it.
+- **Orders.** Cancel-first; idempotent client order IDs; retry only idempotent calls; after a timeout, query state before resending. Post-only if available, else client-side crossing checks against a book no older than 200 ms. Self-trade prevention as in 7.4. Pulls and risk reductions use standalone cancels, which the 5 s latency stopgap never rejects. A modify can be rejected by it, and the state of the original order after such a reject is VERIFY, so the gateway treats it as unknown and reconciles.
+- **Watchdog.** Local cancel-all on loop stall, lost market data or lost venue session. The retail API has no cancel-on-disconnect, so every quote is a good-till-date order (`TIME_IN_FORCE_GOOD_TILL_DATE`, `goodTillTime` a few seconds ahead) refreshed while healthy: if we die, the exchange expires our quotes. VERIFY the minimum expiry and that expiry costs no queue position when refreshed by modify.
+- **Venue modes.** Detect maintenance, halts and cancel-only states; never assume orders survive them. Weekly maintenance (Thursday 6 to 8 am ET) cancels all orders: stop quoting 10 minutes before (one report of a 5m window freezing during maintenance on Dec 3), reconcile after. Maintenance is not only on Thursdays. A notice reportedly set one for Tuesday Nov 24, 6 to 8 am ET (VERIFY; the notices list did not load on Dec 6), and the docs say trading may be paused without notice. Windows that would overlap scheduled maintenance are not listed, so a missing next window pauses the product, and the notices list is read daily (7.2).
 - **Reconciliation.** Open orders every 5 s; positions and balance every 60 s and on every fill; mismatch triggers kill switch 9.
 - **International adapter.** Read-only. No order or wallet code ships in v1.
 
@@ -401,6 +482,8 @@ The delta-dollar cap replaces v1's linear time decay: near expiry delta rises (1
 | Request signing | 1 ms or less | Internal spans |
 | Our server to venue and back (cancel ack) | Measure from 3+ regions | Cancels of resting test orders |
 | Total reaction: spot event to cancel acknowledged | Below competitor reaction plus any venue taker delay | End-to-end probe |
+
+Measured from a home connection in New York, Dec 6, 2026 (`pl us-latency`, `pl stream-brti --nowcast-ms 20`): network round trip about 11 ms to Cloudflare's edge; public REST 17 ms p50, 85 ms p99; book frames every ~100 ms, 46 ms p50 and 152 ms p99 after their transactTime; prints 54 ms p50 but 1.76 s p99 after their tradeTime (the trade stream falls behind in bursts, so reaction must key off books and spot, not prints); clock offset under 1.1 ms. The full BRTI proxy takes 13 ms per computation after an exact speed-up of its KDE step (it was 30 to 40 ms): above the 5 ms rule, so the fast path is a median-of-mids nowcast every 20 ms (0.55 bp sd from the proxy, +0.47 bp bias to calibrate), and the full proxy stays on the 200 ms grid for settlement.
 
 Rules: host in the region with the lowest p95 total reaction. If p95 exceeds 300 ms from every region, no quoting near 50c in the last 120 s, and stop if the census shows no edge in the remaining buckets. Move the hot path to Rust when internal p99 exceeds 5 ms or when queue position at the touch decides fills.
 
@@ -456,13 +539,13 @@ Rules: host in the region with the lowest p95 total reaction. If p95 exceeds 300
 | # | Question | Data | Method | Decision rule |
 |---|---|---|---|---|
 | E1 | Can I trade this legally, on which product, with which tools? | Polymarket US account, instruments API, written answers | Blockers B1 to B8 (section 2.2) | Any blocker unresolved after 30 days: stop |
-| E2 | Is there maker edge where I would quote? | 30 days of every fill plus outcomes: PM-US product from our recordings; PM-Intl BTC 5m and 15m public data for context (`/v2/trades`, with `taker_only=false` for maker wallets) | Maker P&L per contract by time x moneyness x hour; window-clustered bootstrap; split by maker wallet rank (Intl) | Target buckets (p between 0.2 and 0.8, more than 15 s left). Stop: point estimate below 0.3c or 95% lower bound at or below 0. Go: point at least 0.5c and lower bound at least 0.2c. In between: extend 30 days, then stop unless Go. Also stop if the top 10 maker wallets take all positive edge and the rest lose, unless E4 puts us among the fastest |
-| E3 | How often does a touch fill round-trip, and what do leftovers cost? | E2 data plus books | Phantom maker at the touch with a queue model | Expected round-trip capture minus leftover loss below 0.3c per contract: stop |
+| E2 | Is there maker edge where I would quote? | 30 days of every fill plus outcomes. PM-US: the daily Time & Sales file (every fill, no side) with taker sides from the retail stream where it printed the fill and inferred elsewhere (quote rule on recorded books, then sweep, then tick), scored on the stream-sided fills (`pl us-tns`, `us-settle`, `us-census`); the stream alone misses 32 to 43% of volume. PM-Intl BTC 5m and 15m public data for context (`/v2/trades`, with `taker_only=false` for maker wallets) | Maker P&L per contract by time x moneyness x hour; window-clustered bootstrap, with a day-cluster bootstrap as a robustness check; markouts at 5, 30 and 60 s; E2 target split by stream-sided vs inferred fills; split by maker wallet rank (Intl) | Target buckets (p between 0.2 and 0.8, more than 15 s left). Stop: point estimate below 0.3c or 95% lower bound at or below 0. Go: point at least 0.5c and lower bound at least 0.2c. In between: extend 30 days, then stop unless Go. Also stop if the top 10 maker wallets take all positive edge and the rest lose, unless E4 puts us among the fastest |
+| E3 | What would our own fills earn, joining at the back of the queue? Run alongside E2 from the start: E2 measures the average maker, and the gate is the two together | E2 data plus recorded books | Phantom maker at the touch with a queue model (`census/queue_sim.py`, `pl us-e3`): joins behind displayed size after our latency, fills only when traded volume exceeds the queue ahead or the price trades through, rejoins when the touch moves | Back-of-queue edge below 0.3c per contract, or expected round-trip capture minus leftover loss below 0.3c: stop |
 | E4 | How fast are we? | Test servers in 3+ regions | Spot print to server, model, signing, order and cancel acks, book lag; 10k samples each | Pick the best region. p95 total reaction above 300 ms everywhere: no late quoting near 50c; stop if E2 shows no edge outside that zone |
 | E5 | Can we reproduce K and the close exactly, and nowcast the index? | 14 days of index prints plus constituent data | Recompute K and close for 2,000+ windows; fit the nowcast; measure residuals | Below 100% match after clarifying with the venue: stop. Residual sd above 1 bp at 1 s: no late quoting near 50c |
 | E6 | Which volatility model? | 30 days of nowcast series | EWMA 1 s vs realized 5 to 10 s vs HAR or GJR with seasonality vs implied-vol prior; QLIKE on realized averaged-window variance | Adopt the winner if it beats EWMA by 5% or more |
-| E7 | Do toxicity signals help? | E2 fills plus spot trade flow | Predict 5 s and to-settlement markouts from signed spot flow (1 to 5 s), venue trade imbalance, spread state | Keep a signal only if out-of-sample markout improves by 0.1c per contract or more |
-| E8 | Quote before the window opens? | E2 "pre" bucket | As E2 | Only if the 30-day lower bound is above 0 |
+| E7 | Do toxicity signals help? | E2 fills plus spot trade flow (`pl record-signals`: Coinbase BTC-USD and BIP-20DEC30-CDE trades and ticker; no Kalshi data, whose API terms limit use to trading on Kalshi) | Predict 5 s and to-settlement markouts from signed spot flow (1 to 5 s), venue trade imbalance, spread state, and fills the stream does not print: increments of the live `stats.sharesTraded` in book frames with no matching print, signed by which side of the book shrank (window-end `sharesTraded` already equals the Time & Sales sum). First check that those increments arrive live and ahead of the print stream | Keep a signal only if out-of-sample markout improves by 0.1c per contract or more |
+| E8 | Quote before the window opens? (US: no fill before `windowStart` so far, section 3, so moot there unless that changes) | E2 "pre" bucket | As E2 | Only if the 30-day lower bound is above 0 |
 | E9 | Does a tiny live maker match the census? | Live account, 5 to 10 contracts, one level, 2 weeks | Log every quote, fill, markout and queue position | Live 5 s markout worse than the census bucket by more than 0.3c: stop |
 | E10 | Do we catch rule changes? | Recorded metadata across past changes (Intl Sep 4 delay change, Nov 20 fee change) and any US change | Replay through the metadata monitor | Must pause within one window, or no Phase 5 |
 
@@ -561,13 +644,16 @@ pair-ladder-v2/
 | 3 | Post-only, self-trade prevention, cancel-on-disconnect, modify-in-place, taker delay, maintenance schedule on US | Docs, support, tiny tests | Phase 0 |
 | 4 | What happens if the index is late, wrong or missing at the close? | Written answer from the venue | Phase 0 |
 | 5 | Real-time BRTI: license, cost, latency, redistribution terms | CF Benchmarks | Phase 0 |
-| 6 | Is US trade data with aggressor side available for the census? | API docs, recordings | Phase 1 |
+| 6 | Is US trade data with aggressor side available for the census? Partly: Time & Sales is complete without side; the stream gives side for 57 to 68% of volume. Does the stream omit fills between two direct-access parties, and is there any full feed with side? | Support (question drafted Dec 6), `pl us-match` party test | Phase 1 |
 | 7 | How are resting orders collateralized on US? | Docs, support | Phase 0 |
 | 8 | Ack and cancel latency by region; does the engine prioritize cancels? | E4 | Phase 1 |
 | 9 | Can we get a higher rate limit, or join the market maker program, at our size? | Support | Phase 3 |
 | 10 | Tax treatment and forms issued | Adviser | Phase 5 |
 | 11 | How the census edge splits across maker wallets | E2 wallet split | Phase 1b |
 | 12 | Status of New York's lawsuit | Monthly check | Ongoing |
+| 13 | What did the fee page's unlabeled note "Effective exchange-wide from 09:45 PM ET, Wednesday, November 25, 2026" change? It is not the 70% API rebate (Nov 21). If it raised app/web taker fees, census days on either side of it are different regimes | Support; split the census at Nov 26 02:45 UTC and compare | Phase 1b |
+| 14 | Why did book frames stop on every market on Dec 6 (from about 21:16 UTC) while prints continued, and how often does it happen? | Support; scan the raw WebSocket log for prints with no following book frame | Before any live quoting |
+| 15 | Can a retail key quote RFQs, and is there crypto RFQ flow? RFQs work on any open instrument, and the maker gets a 3 s last look after acceptance, which would remove our latency gap. But RFQ events are gRPC-only, the docs never say retail keys may quote, and retail RFQ reads are 1 req/s. Not in scope unless a read-only probe shows flow | Docs, support, read-only `GET /v1/rfqs` probe | None (probe only) |
 
 ---
 
@@ -669,7 +755,7 @@ before T0 - L:  p = 0.5,  Var = sigma^2 S^2 x ( L/3 + (W - L) + L/3 )
 
 ## Appendix C. Key sources (verified Nov 30, 2026)
 
-- Polymarket US: fees docs.polymarket.us/fees; crypto FAQ and schema docs.polymarket.us/faqs/crypto-faqs, /trader-guide/crypto-schema; opposing sides /learn/trading/basics/opposing-sides; rate limits /api-reference/rate-limits; market maker program /incentives/market-maker.
+- Polymarket US: fees docs.polymarket.us/fees; crypto FAQ and schema docs.polymarket.us/faqs/crypto-faqs, /trader-guide/crypto-schema; opposing sides /learn/trading/basics/opposing-sides; rate limits /api-reference/rate-limits; market maker program /incentives/market-maker. Rechecked Dec 6, 2026: fees, rate limits (latency stopgap, per-IP buckets), crypto FAQ, markets API overview /api-reference/market/overview (`priceToBeat` polling), trading hours /learn/trading/access-and-limits/trading-hours, combos and RFQ /trader-guide/combos.
 - Polymarket International: fees docs.polymarket.com/trading/fees; November 2026 fee changes /programs/fee-and-rebate-changes-november-2026; maker rebates /programs/maker-rebates; changelog /changelog/predictions; order lifecycle /concepts/order-lifecycle; geoblock /developers/CLOB/geoblock; Gamma, CLOB and Data API v2 live data.
 - New York Attorney General press release on Polymarket US, Sep 24, 2026 (ag.ny.gov).
 - Review: "Pair Ladder v2 Adversarial Review.md" (full research log S1 to S40, census method and code).
