@@ -299,6 +299,35 @@ class FakeVenue:
             self.cash += flow
         self.docs[oid].update(state="ORDER_STATE_FILLED", cumQuantity=str(qty))
 
+    def partial(self, oid: str, qty: float) -> None:
+        """The venue fills part of one of our resting orders; the rest stays open."""
+        o = next(o for o in self.orders if o["id"] == oid)
+        o["leavesQuantity"] = float(o["leavesQuantity"]) - qty
+        self.cash += self._book(o, qty, +1)
+        cum = float(o["quantity"]) - o["leavesQuantity"]
+        self.docs[oid].update(state="ORDER_STATE_PARTIALLY_FILLED", cumQuantity=f"{cum:g}")
+
+    def bust(self, oid: str, qty: float) -> None:
+        """The venue takes `qty` of one of our fills back: the order's cumulative quantity falls,
+        its leaves rise, and the position and cash reverse (kill switch 10)."""
+        o = next(o for o in self.orders if o["id"] == oid)
+        o["leavesQuantity"] = float(o["leavesQuantity"]) + qty
+        self.cash += self._book(o, qty, -1)
+        cum = float(o["quantity"]) - o["leavesQuantity"]
+        self.docs[oid].update(cumQuantity=f"{cum:g}")
+
+    def _book(self, o: dict, qty: float, sign: int) -> float:
+        """Position change of `qty` filled (sign +1) or taken back (-1) on order `o`, applied
+        here; returns the cash change for the caller to apply."""
+        intent, slug = o["intent"], o["marketSlug"]
+        self.pos[slug] = self.pos.get(slug, 0.0) + sign * (
+            qty if intent in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_SHORT") else -qty)
+        up = self._up(intent, float(o["price"]["value"]))
+        flow = {"ORDER_INTENT_BUY_LONG": -qty * up, "ORDER_INTENT_SELL_LONG": qty * up,
+                "ORDER_INTENT_BUY_SHORT": -qty * (1 - up),
+                "ORDER_INTENT_SELL_SHORT": qty * (1 - up)}[intent]
+        return sign * flow
+
 
 @dataclass
 class Rig:
@@ -330,6 +359,10 @@ class Rig:
 
     def tick(self, n: int = 1) -> None:
         for _ in range(n):
+            # the live loop runs the NTP check every clock_check_s, off the loop; a drill that
+            # jumps the clock runs it here too, or the reading goes stale (kill switch 12, B8)
+            if self.clock[0] - self.app._clock_at >= self.app.p.clock_check_s:
+                self.probe()
             asyncio.run(self.app.tick(self.clock[0]))
 
     def advance(self, dt: float) -> None:

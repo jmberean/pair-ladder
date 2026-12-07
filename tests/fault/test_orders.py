@@ -63,11 +63,6 @@ def test_k6_a_5xx_burst_on_create_trips_the_reject_breaker_and_stops_sending(rig
     rig.assert_held(ticks=3)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "BUG: a create the venue refused keeps its worst-case cost in Guard.pending until the next "
-    "reconcile (up to 5 s). Four refusals within a second hit the open-order cap, so the "
-    "fifth is refused as 'open order cap reached' with no order open. The reject breaker then "
-    "counts guard refusals, not venue rejects, until the reconcile clears pending."))
 def test_a_refused_create_does_not_hold_the_open_order_cap(rig):
     """Plan 7.6 pre-trade check: an order the venue refused is not resting, so it must not
     count against the open-order cap while waiting for the next reconcile."""
@@ -94,11 +89,6 @@ def test_order_state_unknown_on_create_is_sent_once_and_ends_the_run(rig):
     assert "unknown_state" in kinds and "stop" in kinds
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "BUG: after OrderStateUnknown on create, LiveApp.tick does not reconcile before acting "
-    "again. The client contract says the caller must reconcile first, but tick sends the "
-    "quote again while the 5 s reconcile cadence has not come round. run() stops on the "
-    "error, so the live loop is safe; tick() on its own is not."))
 def test_order_state_unknown_is_reconciled_before_the_next_order(rig):
     """Plan 7.7: after an unknown create the next loop reconciles open orders before it
     sends anything else."""

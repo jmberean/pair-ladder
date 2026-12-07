@@ -10,17 +10,6 @@ from metadata.monitor import extract_rule_snapshot, snapshot_regime_id
 from tests.fault.conftest import BASE, STEP, start_for
 from venues.pm_us.client import ApiError
 
-RECON_RACE = (
-    "BUG: the reconcile reads open orders, then positions, then balances as separate calls. "
-    "A fill that lands between those reads is seen as a position mismatch and freezes "
-    "quoting (kill switch 9) until a manual reset, though the next reconcile would have "
-    "booked it cleanly.")
-CASH_RACE = (
-    "BUG: a fill that lands between the open-order read and the balance read of one "
-    "reconcile moves the venue balance before the cash model has booked the fill, so the "
-    "balance reads as unexplained and kill switch 11 latches, though the fill is real and "
-    "the next reconcile would have booked it.")
-
 
 def stray(rig, px: float = 0.30) -> None:
     """An order a crashed earlier run left on the venue: this run does not track it."""
@@ -89,7 +78,6 @@ def test_k9_an_untracked_venue_order_is_swept_and_freezes_until_reset(rig):
     assert rig.venue.orders, rig.app.decision.reason
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=RECON_RACE)
 def test_k9_a_fill_landing_between_reads_of_one_reconcile_is_not_a_mismatch(rig):
     """Kill switch #9 (reconciliation): a fill that the venue books between our open-order
     read and our positions read is picked up by the next reconcile, not frozen on."""
@@ -97,19 +85,15 @@ def test_k9_a_fill_landing_between_reads_of_one_reconcile_is_not_a_mismatch(rig)
     oid = rig.venue.orders[0]["id"]
     rig.advance(60.5)                     # this reconcile reads open orders, then positions
     rig.venue.hooks["positions"] = lambda: rig.venue.fill(oid)
-    rig.frame()
+    rig.frame(bid=0.60, ask=0.62)         # below our fair value, so no exit takes the spread
     rig.tick()
     assert not rig.switch("k9_reconciliation")["tripped"], rig.app.recent[-1]
     rig.advance(5.1)
-    rig.frame()
+    rig.frame(bid=0.60, ask=0.62)
     rig.tick()
     assert rig.app.q[rig.slug()] == 1.0 and rig.app.stats["fills"] == 1
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "BUG: _settlements runs before the kill switches and does not catch ApiError. A failed "
-    "settlement lookup (a 5xx, or a 404 on a finished window) raises out of tick, so that "
-    "loop runs no kill switch, halt or cancel, and the quotes stay up through it."))
 def test_a_failed_settlement_lookup_does_not_skip_the_halts_on_its_loop(rig):
     """Kill switch #1 (stale book) must still cancel when a settlement lookup fails on the
     same loop: a finished window that cannot be read must not stop the loop's own checks."""
@@ -130,27 +114,22 @@ def test_a_failed_settlement_lookup_does_not_skip_the_halts_on_its_loop(rig):
     assert rig.venue.orders == [], "a stale book left its quotes up"
 
 
-RECON_DOUBLE = (
-    "BUG: a false position-mismatch freeze books the fill as a ghost at our last price, but "
-    "the order that filled stays on the tracked list. After the manual reset the next "
-    "reconcile books the same fill again and re-latches kill switch 9 (fills 2, mismatches 2, "
-    "venue position +1 with the cash model off by 0.66).")
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=RECON_DOUBLE)
-def test_k9_after_a_freeze_and_reset_a_fill_is_not_booked_twice(rig):
+def test_k9_a_fill_landing_between_reads_is_booked_once_across_reconciles(rig):
     """Kill switch #9 (reconciliation), the consequence of a fill that lands between reads:
-    once the operator resets the freeze, the books should agree and stay agreed."""
+    the race no longer freezes (the drill above), and later reconciles must not book the
+    same fill again. The book-once rule after a real freeze and reset is drilled in
+    test_fills.py (ghost fill)."""
     rig.quote()
     oid = rig.venue.orders[0]["id"]
     rig.advance(60.5)
     rig.venue.hooks["positions"] = lambda: rig.venue.fill(oid)   # the race
-    rig.frame()
+    rig.frame(bid=0.60, ask=0.62)
     rig.tick()
-    rig.app.reset_recon_freeze(approved_by="drill", note="venue checked")
-    rig.advance(5.1)
-    rig.frame()
-    rig.tick()
+    rig.venue.hooks.pop("positions", None)
+    for _ in range(3):                    # several reconciles, including a positions read
+        rig.advance(30.5)
+        rig.frame(bid=0.60, ask=0.62)
+        rig.tick()
     assert rig.app.stats["fills"] == 1, rig.app.stats
     assert not rig.switch("k9_reconciliation")["tripped"], rig.app.recon_mismatch
 
@@ -213,7 +192,6 @@ def test_k11_a_settlement_payout_the_venue_posts_late_is_pending_not_unexplained
     assert not rig.switch("k11_balance")["tripped"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=CASH_RACE)
 def test_k11_a_fill_landing_between_the_order_and_balance_reads_is_not_unexplained(rig):
     """Kill switch #11 (unexplained balance): a fill that lands between the open-order read
     and the balance read of one reconcile is booked by the next reconcile; it does not halt
@@ -290,7 +268,7 @@ def _dead_probe():
 def test_k12_a_failed_probe_keeps_the_last_reading_and_is_logged(rig):
     """Kill switch #12 (clock offset), failed NTP probe: the probe raises. The failure is
     counted and logged, the last good reading (0.0 ms) stays in force and quoting carries on.
-    The reading's age is not checked (see the xfail below)."""
+    The reading's age is checked too (see the age drill below)."""
     rig.quote()
     rig.app.clock_probe = _dead_probe
     rig.probe()
@@ -320,10 +298,6 @@ def test_k12_a_clock_never_read_halts_quoting(rigs):
     assert not rig.switch("k12_clock")["tripped"] and rig.venue.orders
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "BUG: kill switch 12 has no age limit on its reading. A failed probe keeps the last "
-    "offset in force indefinitely, so a clock unverified for four minutes still passes the "
-    "5 ms check, while a clock never read at all halts quoting."))
 def test_k12_a_reading_not_refreshed_for_minutes_stops_counting_as_within_limit(rig):
     """Kill switch #12 (clock offset), probes failing for minutes: an offset that has not
     been measured for several probe intervals should not pass the check on its own."""

@@ -5,8 +5,6 @@ import asyncio
 import time
 import types
 
-import pytest
-
 from strategy.live import app as app_module
 from strategy.live.params import LiveParams
 
@@ -24,9 +22,6 @@ def test_k1_stale_venue_book_cancels_everything_and_sends_nothing_while_stale(ri
     rig.assert_held(ticks=5, keep_book=False)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "BUG: kill switch 1 resets at once. Plan 7.6 says 'Auto after 5 s healthy', but the "
-    "first fresh book frame lets LiveApp quote again on the next loop."))
 def test_k1_stale_book_recovery_waits_five_seconds_of_health(rig):
     """Kill switch #1 reset (plan 7.6: auto after 5 s healthy): once the venue book is fresh
     again, the first new quote waits until it has been healthy for 5 s."""
