@@ -28,6 +28,42 @@ slug_prefix = "btc-updown-15m"
 tenor_s = 900
 time_edges = [0, 180, 360, 540, 720, 810, 900]
 
+[products.eth-5m]
+asset = "eth"
+slug_prefix = "eth-updown-5m"
+tenor_s = 300
+time_edges = [0, 60, 120, 180, 240, 270, 300]
+
+[products.eth-15m]
+asset = "eth"
+slug_prefix = "eth-updown-15m"
+tenor_s = 900
+time_edges = [0, 180, 360, 540, 720, 810, 900]
+
+[products.sol-5m]
+asset = "sol"
+slug_prefix = "sol-updown-5m"
+tenor_s = 300
+time_edges = [0, 60, 120, 180, 240, 270, 300]
+
+[products.sol-15m]
+asset = "sol"
+slug_prefix = "sol-updown-15m"
+tenor_s = 900
+time_edges = [0, 180, 360, 540, 720, 810, 900]
+
+[products.xrp-5m]
+asset = "xrp"
+slug_prefix = "xrp-updown-5m"
+tenor_s = 300
+time_edges = [0, 60, 120, 180, 240, 270, 300]
+
+[products.xrp-15m]
+asset = "xrp"
+slug_prefix = "xrp-updown-15m"
+tenor_s = 900
+time_edges = [0, 180, 360, 540, 720, 810, 900]
+
 [census]
 # |p - 0.5| bucket edges (Up terms).
 moneyness_edges = [0.0, 0.10, 0.20, 0.30, 0.40]
@@ -86,3 +122,20 @@ gemini = ["https://api.gemini.com/v1/book/btcusd?limit_bids=500&limit_asks=500",
 cryptocom = ["https://api.crypto.com/exchange/v1/public/get-book?instrument_name=BTC_USD&depth=150", "cryptocom"]
 bullish = ["https://api.exchange.bullish.com/trading-api/v1/markets/BTCUSD/orderbook/hybrid?depth=100", "bullish"]
 lmax = ["https://public-data-api.london-digital.lmax.com/v1/orderbook/btc-usd", "lmax"]
+
+# Leading-signal recorder (`pl record-signals`, plan 7.1 and E7). Public data, no key.
+# Binance is not used: its API answers HTTP 451 from the US (checked 2026-12-06).
+[signals]
+coinbase_ws = "wss://advanced-trade-ws.coinbase.com"
+coinbase_products = ["BTC-USD", "BIP-20DEC30-CDE"]
+kalshi_api = "https://api.elections.kalshi.com/trade-api/v2"
+kalshi_series = "KXBTC15M"
+# OFF: Kalshi's Developer Agreement (sections 3, 3.1, 3.5) limits API data to a member's
+# own trading on Kalshi. Do not enable for Polymarket US research or trading.
+kalshi_enabled = false
+kalshi_poll_s = 0.5        # about 2 requests a second, well under Kalshi's public budget
+kalshi_discover_s = 20
+raw_flush_s = 15
+flush_s = 60
+stall_s = 30
+user_agent = "pair-ladder-research/0.1"

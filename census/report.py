@@ -24,7 +24,10 @@ def _table(title: str, rows: list[tuple[str, RatioStat]]) -> list[str]:
     return [title, head, *(_row(lab, s) for lab, s in rows), ""]
 
 
-def format_regime(r: RegimeCensus, product: str) -> str:
+CONTEXT_NOTE = " - CONTEXT ONLY, the gate is Polymarket US data"
+
+
+def format_regime(r: RegimeCensus, product: str, e2_note: str = CONTEXT_NOTE) -> str:
     o, w = r.overall, r.window_pnl
     L = [
         f"=== {product} regime {r.regime}: windows {_t(r.first_window)} to "
@@ -51,8 +54,7 @@ def format_regime(r: RegimeCensus, product: str) -> str:
 
     e = r.e2
     L += [
-        "E2 target buckets (p 0.2-0.8, inside window, >15 s left) - CONTEXT ONLY, the gate is "
-        "Polymarket US data:",
+        f"E2 target buckets (p 0.2-0.8, inside window, >15 s left){e2_note}:",
         _row("target", e.stat),
         f"  rule says: {e.decision} ({'; '.join(e.reasons)})",
         "",
@@ -79,7 +81,7 @@ def format_regime(r: RegimeCensus, product: str) -> str:
     return "\n".join(L)
 
 
-def format_result(res: CensusResult) -> str:
+def format_result(res: CensusResult, e2_note: str = CONTEXT_NOTE) -> str:
     parts = []
     if len(res.regimes) > 1:
         parts.append(f"NOTE: {len(res.regimes)} rule regimes in range; reported separately, "
@@ -87,7 +89,7 @@ def format_result(res: CensusResult) -> str:
     for c in res.rule_changes:
         parts.append(f"Rule change at {_t(c['window_start'])} ({c['slug']}): "
                      + ", ".join(c["diff"]))
-    parts += [format_regime(r, res.product) for r in res.regimes]
+    parts += [format_regime(r, res.product, e2_note) for r in res.regimes]
     return "\n".join(parts)
 
 
