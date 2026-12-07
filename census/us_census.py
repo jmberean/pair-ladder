@@ -228,8 +228,13 @@ def day_inputs(tns_day: pl.DataFrame, markets: pl.DataFrame, prints: pl.DataFram
 
 def run(load_day, markets_raw: pl.DataFrame, product: Product, p: CensusParams,
         programs: list[FeeProgram], start: int, end: int,
-        horizons: tuple[int, ...] = (5, 30, 60)) -> UsCensusOut:
-    """load_day(day) -> (tns, prints, books) for one trading day."""
+        horizons: tuple[int, ...] = (5, 30, 60),
+        drop_sources: tuple[str, ...] = ()) -> UsCensusOut:
+    """load_day(day) -> (tns, prints, books) for one trading day.
+
+    `drop_sources` unsides fills whose side came from those inference sources (e.g. ("tick",):
+    on thin, wide alt books the tick rule scored 56 to 70% on Dec 6, so only stream and quote
+    sides should pass a gate). Dropped contracts are counted with the unsided ones."""
     mk_all = us_markets_frame(markets_raw.filter(pl.col("window_start").is_between(
         start, end - 1)), programs)
     if mk_all.is_empty():
@@ -247,6 +252,9 @@ def run(load_day, markets_raw: pl.DataFrame, product: Product, p: CensusParams,
         f, _ = day_inputs(tns, mk_all, prints, books, horizons)
         if f.is_empty():
             continue
+        if drop_sources:
+            f = f.with_columns(taker_buys_up=pl.when(pl.col("side_source").is_in(
+                list(drop_sources))).then(None).otherwise(pl.col("taker_buys_up")))
         fills += f.height
         unsided += float(f.filter(pl.col("taker_buys_up").is_null())["qty"].sum())
         for k, v in f.group_by("side_source").agg(q=pl.col("qty").sum()).iter_rows():
