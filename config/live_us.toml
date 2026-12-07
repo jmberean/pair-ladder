@@ -20,7 +20,11 @@ timeout_s = 10.0
 max_retries = 3            # GETs and cancels only; creates and modifies are never retried
 user_agent = "pair-ladder/0.1 (research)"
 # Price sent with BUY_SHORT/SELL_SHORT: "yes" (Up price) or "no" (1 - Up price).
-# Docs contradict each other; `pl us-probe` checks it with /v1/order/preview.
+# The docs contradict each other (overviews: always the YES price; v1 "Buy NO" example: the
+# NO price). While "unverified", `pl us-live` checks it on the wire at its first open
+# window (post-only BUY_SHORT at 0.97 and 0.03; venues/pm_us/venue_checks.py) and uses
+# the answer for that run; `pl us-probe` runs the same check. Set it here once a check has
+# settled it, so later runs skip the check.
 short_price_convention = "unverified"
 
 [us.keychain]
@@ -52,4 +56,141 @@ min_seconds_after_open = 20
 requote_interval_s = 1.0
 edge_ticks = 0           # 0 = join the touch; never cross (post-only)
 max_spread_ticks = 10    # skip a book wider than this
-max_abs_moneyness = 0.30 # quote only while 0.2 < mid < 0.8
+# Quote only while min <= |mid - 0.5| <= max: 0.1 to 0.3 or 0.7 to 0.9. The US census
+# (Nov 22 to Dec 5, all makers) found edge there (+0.5 to +0.95c) and about +0.1c nearer
+# 50c. Found by looking: this run is an out-of-sample test, not proof.
+min_abs_moneyness = 0.20
+max_abs_moneyness = 0.40
+max_book_age_s = 3.0     # no quotes from a book snapshot older than this (Dec 6 freeze)
+
+# Phase 1 recorder (`pl us-record`): every BTC Up/Down trade print with its taker side,
+# plus the books of live windows. Read-only: it places no orders. The markets WebSocket
+# is keyed, so it uses the same Keychain key as above.
+[record]
+data_root = "data"         # writes data/us/<product>/{trades,books,markets}/ and data/us/raw_ws/
+assets = ["btc", "eth", "sol", "xrp"]   # ETH, SOL, XRP recorded for their own census
+horizons = ["5m", "15m"]
+book_lead_s = 120          # subscribe to a window's book this long before it opens
+lookahead_s = 600          # subscribe to prints of windows starting within this
+# Lookup key for windows that have not opened yet (they are not in the open listing).
+# A hit is accepted only if the market's own assetPriceTerms match; misses are counted.
+slug_template = "cpc-{asset}-updown-{horizon}-{t:%Y-%m-%d-%H%M}z"
+levels = 10                # book levels kept per side in the parsed table (raw keeps all)
+refresh_s = 30             # market list refresh: new windows, retire old ones, settle
+raw_flush_s = 15
+flush_s = 300
+settle_delay_s = 60        # first settlement check this long after a window ends
+settle_retry_s = 120
+settle_per_refresh = 20
+retire_grace_s = 120       # unsubscribe this long after a subscription's last window ends
+stall_s = 60               # reconnect when no frame (heartbeats included) arrives this long
+max_backoff_s = 30
+rescan_days = 2            # on start, queue settlement for recorded windows that lack one
+clock_check_s = 600        # NTP offset check, logged as a "clock" event
+clock_server = "time.apple.com"
+
+# Daily Time & Sales (`pl us-tns`): every fill, no side. Public; see recorder/tns.py.
+[tns]
+user_agent = "pair-ladder/0.1 (research)"
+
+# Polymarket US census (`pl us-census`). Buckets, bootstrap and the E2 rule come from
+# config/research.toml [census]. Fee programs that market metadata does not show are
+# regime boundaries set by hand, so a census never pools across them.
+[census_us]
+markout_s = [5, 30, 60]
+fee_programs = [
+  { start = "2026-11-21T05:00:00Z", label = "api-taker-rebate-70pct" },
+  { start = "2027-01-01T05:00:00Z", label = "after-2026-taker-rebate" },
+]
+
+# The plan's live maker (`pl us-live`, strategy/live/): section 9 starting guesses, scaled
+# to the $10 guard. Every key is optional; strategy/live/params.py holds the defaults and
+# rejects unknown keys. Second agreed exception to the gates (CLAUDE.md, 2026-12-06).
+[live]
+asset = "btc"
+horizon = "5m"
+h_min = 0.01                  # 1 tick
+c0 = 0.005                    # base half-spread (0.5c)
+c1 = 1.5                      # latency-term multiplier
+c2 = 0.0                      # toxicity weight: 0 until a signal passes E7
+our_reaction_p95_s = 0.15     # spot event to cancel ack, New York (E4)
+theta = 0.5                   # requote when fair moves more than theta x h
+size = 1.0                    # contracts per quote
+q_max = 10.0                  # contracts per market (guard: 10)
+late_zone_s = 15.0            # no quotes in the last 15 s with p in 0.2..0.8
+min_abs_moneyness = 0.20      # census band 0.20..0.40 from 50c (hypothesis under test)
+max_abs_moneyness = 0.40
+# Logit blend, model vs mid. Fitted Dec 6 (`pl fit-blend`, 4,006 windows, Nov 21 to Dec 5;
+# docs/results/blend_fit_btc5m.md): inside the quoting band the model adds nothing out of
+# sample (b1 not reliably above 0), so by plan 7.3 quotes centre on mid and the model
+# drives only delta, the no-quote rules and risk. Refit weekly and when the band changes.
+model_weight = 0.0
+# Volatility & nowcast upgrades (E6 5s HAR-RV + raised cap; E5 Kalman nowcast; B6 cooldown).
+vol_model = "har5"
+sigma_cap_bp = 20.0
+use_kalman_nowcast = true
+min_requote_ms = 200.0
+d_max_usd_per_bp = 1.0
+v_max_usd = 5.0
+l_w_usd = 5.0                 # worst-case loss per window
+markout_breaker_c = -1.0      # average 5 s markout over 20 fills: pause 15 min
+losing_windows = 6            # in a row: pause 1 h
+spot_shock_sigma = 4.0        # 5 s move above 4 sigma: cancel all
+api_taker_theta = 0.0695
+taker_rebate = 0.70           # API taker rebate, to Dec 31, 2026
+# Dead-man quotes (plan 7.7): every quote is good-till-date this far ahead and replaced
+# gtd_refresh_s before it lapses, so a crash leaves nothing resting for long. Checked on
+# the wire at the first open window of each run; if the check fails, quotes are GTC.
+gtd_s = 10.0
+gtd_refresh_s = 3.0
+
+# Exits (plan 7.5). A taker exit must beat the hold value by the fee plus exit_buffer, on a
+# position of at least exit_min_qty, from a venue book no older than exit_book_max_age_s
+# behind the fair value's input. Starting values, untuned: re-measure f_exit (target 10% or
+# less) on the backtester before trusting them.
+exit_buffer = 0.01             # price units beyond the fee (1c)
+exit_min_qty = 3.0             # no aggressive exit below this many contracts (forced still fires)
+exit_fee_unrebated = false     # true: threshold on the full taker fee, not the rebated one
+exit_book_max_age_s = 0.5
+
+# Kill switches (plan 7.6). Each logs its trips and state in the snapshot.
+kill_nowcast_bp = 2.0          # #3: |nowcast residual| above this on any of the last 3 prints
+ack_window_s = 60.0            # #7: current ack median over this window ...
+ack_baseline_s = 600.0         # ... against the rolling median of the window before it
+ack_min_n = 3                  # acks needed in each window before judging
+ack_widen_x = 3.0              # widen quotes (half-spread x ack_widen_factor) at this multiple
+ack_cancel_x = 5.0             # cancel all at this multiple
+ack_widen_factor = 1.5
+# #8: rate_headroom is the NON-reserved share of the request budget (0..1), 0.0 right after a
+# 429. A level trips only after headroom stays below it for its dwell (one 429 must not cancel
+# everything) and clears above level + clear margin (hysteresis).
+headroom_throttle = 0.20       # below for 30 s: skip non-essential requotes (plan 7.6)
+headroom_throttle_dwell_s = 30.0
+headroom_cancel = 0.05         # below for the dwell: cancel all
+headroom_cancel_dwell_s = 5.0
+headroom_clear_margin = 0.05
+clock_check_s = 60.0           # #12: NTP offset check cadence, run off the event loop
+clock_max_ms = 5.0             # halt while |offset| is above this (and before a first reading)
+clock_server = "time.apple.com"
+balance_tol_usd = 0.02         # #11: unexplained cash tolerance (plus the rebate uncertainty)
+balance_lag_s = 180.0          # a flow not yet on the venue's balance may lag this long
+balance_reserves_resting = false   # VERIFY: does currentBalance hold back resting bids?
+# Post-only crossing rejects are counted apart from genuine errors (their own breaker).
+# The regex matches the venue's reject text; VERIFY it on the wire (none recorded yet).
+postonly_reject_re = "cross|participat|post.?only"
+postonly_reject_rate_max = 0.5
+postonly_reject_pause_s = 60.0
+
+# Calendar blackouts (plan 7.6, 7.7). Maintenance is Thursday 06:00 to 08:00 New York time;
+# quoting stops and everything is cancelled maintenance_lead_s before it. macro_events are
+# ISO datetimes of the 8:30 ET releases (CPI, NFP) and 2:00 PM ET FOMC decisions: quoting
+# stops macro_blackout_s either side of each. Naive values are New York time. Empty until the
+# dates are entered. A missing next window pauses the product next_window_lead_s before the end.
+calendar_tz = "America/New_York"
+maintenance_weekday = 3
+maintenance_start = "06:00"
+maintenance_end = "08:00"
+maintenance_lead_s = 600.0
+macro_events = []
+macro_blackout_s = 120.0
+next_window_lead_s = 60.0

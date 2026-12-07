@@ -10,13 +10,19 @@ long Down):
 
 The price sent for the two SHORT intents is a venue convention the docs contradict
 (v2 page: always the YES price; v1 example: the NO price). It is a config value,
-`[us] short_price_convention`, set to "yes" or "no" only after `pl us-probe` has
-checked it with /v1/order/preview. While "unverified", short intents are refused.
+`[us] short_price_convention`, set to "yes" or "no" once a check on the wire has
+settled it (`pl us-probe`, or the live app's own check at its first open window; see
+venues/pm_us/venue_checks.py). While "unverified", short intents are refused.
+
+`good_till` makes an order good-till-date (`goodTillTime`, RFC 3339 UTC): a dead-man
+quote that the venue expires by itself if we stop refreshing it (plan 7.7).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+from venues.pm_us.venue_checks import GTD, good_till_iso
 
 LONG_INTENTS = {"ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_LONG"}
 SHORT_INTENTS = {"ORDER_INTENT_BUY_SHORT", "ORDER_INTENT_SELL_SHORT"}
@@ -58,7 +64,8 @@ def up_price(intent: str, venue_px: float, convention: str) -> float:
 
 
 def order_request(q: Quote, net_up: float, convention: str, *, post_only: bool = True,
-                  tif: str = "TIME_IN_FORCE_GOOD_TILL_CANCEL") -> dict:
+                  tif: str = "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+                  good_till: float | None = None) -> dict:
     if not 0.01 <= q.price_up <= 0.99:
         raise ValueError(f"price {q.price_up} outside 0.01..0.99")
     intent = intent_for(q.side, net_up)
@@ -68,16 +75,19 @@ def order_request(q: Quote, net_up: float, convention: str, *, post_only: bool =
     if qty <= 0:
         raise ValueError("nothing to reduce")
     px = venue_price(intent, q.price_up, convention)
-    return {
+    req = {
         "marketSlug": q.slug,
         "intent": intent,
         "type": "ORDER_TYPE_LIMIT",
         "price": {"value": f"{px:.2f}", "currency": "USD"},
         "quantity": qty,
-        "tif": tif,
+        "tif": GTD if good_till is not None else tif,
         "participateDontInitiate": post_only,
         "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
     }
+    if good_till is not None:
+        req["goodTillTime"] = good_till_iso(good_till)
+    return req
 
 
 def worst_case_cost(intent: str, venue_px: float, qty: float, convention: str) -> float:

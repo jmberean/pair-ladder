@@ -1,0 +1,121 @@
+"""Expected USD cash for kill switch 11 (plan 7.6, 7.8).
+
+Each cash movement we cause is a flow, in Up terms (venues/pm_us/orders.py intents):
+  BUY_LONG   buys Up at p:            -qty x p
+  SELL_LONG  sells Up at p:           +qty x p
+  BUY_SHORT  opens or adds a short:   -qty x (1 - p)     (buys Down at 1 - p)
+  SELL_SHORT closes a short:          +qty x (1 - p)
+  taker exit fee, net of the API rebate (makers pay none, per the docs)
+  settlement payout: a long pays 1 per contract if Up won, a short 1 per contract if it lost
+
+The venue balance should equal the last balance this model agreed with plus the flows since.
+A difference inside tolerance is explained and re-anchors the model. A difference that is
+exactly the flows of the last `lag_s` seconds is a posting lag: the venue has not shown them
+yet, so the status is "pending" and nothing is halted. Any other difference is "unexplained".
+
+Tolerance is `tol_usd` plus the rebate uncertainty: the taker fee is modelled net of the
+rebate, and the venue may charge the gross until it is verified (docs/mvp_live_us.md).
+With `reserve_resting`, the venue's balance is assumed to hold back the cost of resting
+opening orders; the model then moves its expectation with the reserved amount.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+
+from ledger.fees import us_taker_fee
+
+
+@dataclass(frozen=True)
+class CashCheck:
+    status: str       # "explained" | "pending" | "unexplained"
+    diff: float       # venue balance minus expected, USD
+    expected: float
+    tol: float
+
+
+def fill_flow(intent: str, price: float, qty: float) -> float:
+    """Cash change of a fill, in USD (Up price `price`)."""
+    if intent == "ORDER_INTENT_BUY_LONG":
+        return -qty * price
+    if intent == "ORDER_INTENT_SELL_LONG":
+        return qty * price
+    if intent == "ORDER_INTENT_BUY_SHORT":
+        return -qty * (1.0 - price)
+    if intent == "ORDER_INTENT_SELL_SHORT":
+        return qty * (1.0 - price)
+    raise ValueError(f"no cash flow for intent {intent!r}")
+
+
+def payout(net_q: float, up: float) -> float:
+    """Settlement credit for a net Up position `net_q` (negative = short) when up is 1 or 0."""
+    if net_q > 0:
+        return net_q * up
+    if net_q < 0:
+        return -net_q * (1.0 - up)
+    return 0.0
+
+
+def taker_fee_gross(theta: float, qty: float, price: float) -> float:
+    """US taker fee before the API rebate: theta x C x p (1 - p), rounded to the cent."""
+    return float(us_taker_fee(f"{theta}", f"{qty}", f"{price:.2f}"))
+
+
+class CashModel:
+    def __init__(self, tol_usd: float, lag_s: float, reserve_resting: bool) -> None:
+        self.tol_usd, self.lag_s, self.reserve_resting = tol_usd, lag_s, reserve_resting
+        self.base: float | None = None
+        self.reserved0 = 0.0
+        self.flows: deque[tuple[float, float]] = deque()
+        self.fee_slack = 0.0
+        self._resync = False
+        self.last: CashCheck | None = None
+
+    @property
+    def pending(self) -> bool:
+        return self.last is not None and self.last.status == "pending"
+
+    def flow(self, t: float, amount: float) -> None:
+        if abs(amount) > 1e-12:
+            self.flows.append((t, amount))
+
+    def taker_fee(self, t: float, gross: float, rebate: float) -> None:
+        net = gross * (1.0 - rebate)
+        self.flow(t, -net)
+        self.fee_slack += gross - net
+
+    def request_resync(self) -> None:
+        """Re-anchor on the next balance read (manual reset after an unexplained change)."""
+        self._resync = True
+
+    def expected(self, reserved: float) -> float:
+        if self.base is None:
+            raise RuntimeError("cash model has no anchor yet")
+        out = self.base + sum(a for _, a in self.flows)
+        if self.reserve_resting:
+            out -= reserved - self.reserved0
+        return out
+
+    def check(self, now: float, balance: float, reserved: float) -> CashCheck:
+        if self.base is None or self._resync:
+            self._anchor(balance, reserved)
+            self.last = CashCheck("explained", 0.0, balance, 0.0)
+            return self.last
+        exp = self.expected(reserved)
+        diff = balance - exp
+        tol = self.tol_usd + self.fee_slack
+        if abs(diff) <= tol:
+            self._anchor(balance, reserved)
+            status = "explained"
+        else:
+            recent = sum(a for t, a in self.flows if now - t <= self.lag_s)
+            status = "pending" if recent and abs(diff + recent) <= tol else "unexplained"
+        self.last = CashCheck(status, diff, exp, tol)
+        return self.last
+
+    def _anchor(self, balance: float, reserved: float) -> None:
+        self.base, self.reserved0 = balance, reserved
+        self.flows.clear()
+        self.fee_slack = 0.0
+        self._resync = False

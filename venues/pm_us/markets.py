@@ -8,7 +8,7 @@ ASSET_PRICE_MARKET_TYPE_UP_DOWN; asset.symbol and horizon say which one (e.g. "b
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 UP_DOWN = "ASSET_PRICE_MARKET_TYPE_UP_DOWN"
 
@@ -59,9 +59,58 @@ def current_window(windows: list[Window], now: float) -> Window | None:
     return live[0] if live else None
 
 
+def book_age_s(book: dict, now: float) -> float | None:
+    """Seconds since the book's `transactTime` (ISO, ns precision), or None if absent.
+
+    On Dec 6, 2026 the venue's book data froze for hours (WebSocket and REST alike) while
+    trades kept printing, so an old snapshot means the book cannot be trusted (plan 7.1).
+    """
+    t = book.get("transactTime")
+    if not t:
+        return None
+    head, _, frac = t.rstrip("Z").partition(".")
+    ts = datetime.fromisoformat(head + "+00:00").timestamp()
+    return now - (ts + (float("0." + frac) if frac else 0.0))
+
+
 def top_of_book(book: dict) -> tuple[float | None, float | None]:
     """Best Up bid and ask from GET /v1/markets/{slug}/book (bids/offers, px.value)."""
     def best(levels: list[dict], pick) -> float | None:
         px = [float(lv["px"]["value"]) for lv in levels or [] if float(lv.get("qty", 0)) > 0]
         return pick(px) if px else None
     return best(book.get("bids"), max), best(book.get("offers"), min)
+
+
+SLUG_PREFIX = {"btc": "cpc-btc-updown-", "eth": "cpceth-eth-updown-",
+               "sol": "cpcsol-sol-updown-", "xrp": "cpcxrp-xrp-updown-"}
+HORIZON_S = {"5m": 300, "15m": 900}
+
+
+def slug_for(asset: str, horizon: str, start: float) -> str:
+    """Slug of the window starting at `start`, e.g. cpc-btc-updown-5m-2026-12-06-2245z."""
+    t = datetime.fromtimestamp(start, UTC)
+    return f"{SLUG_PREFIX[asset]}{horizon}-{t:%Y-%m-%d-%H%M}z"
+
+
+def accept_window(m: dict, asset: str, horizon: str) -> Window | None:
+    """A market fetched by slug counts only if its own fields say it is that window."""
+    a = m.get("assetPriceTerms") or {}
+    if (a.get("asset") or {}).get("symbol") != asset or a.get("horizon") != horizon:
+        return None
+    return parse_window(m)
+
+
+async def window_at(client, asset: str, horizon: str, now: float, ahead: int = 0
+                    ) -> Window | None:
+    """The window live at `now` (ahead=1: the next one), by slug lookup.
+
+    The open-markets listing is served from a cache and can miss a window that has
+    opened (Dec 6, 2026: 1,653 crypto markets listed, no BTC 5m), so look it up directly.
+    """
+    step = HORIZON_S[horizon]
+    start = (int(now) // step + ahead) * step
+    try:
+        m = await client.market(slug_for(asset, horizon, start))
+    except Exception:
+        return None
+    return accept_window(m, asset, horizon) if m else None

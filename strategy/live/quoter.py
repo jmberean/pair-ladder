@@ -1,0 +1,106 @@
+"""Quoter (plan 7.4): reservation price, half-spread, one level per side, no-quote rules.
+
+    r   = p_fair - gamma q p(1 - p),  gamma such that the skew is h at |q| = q_max
+    h   = max(h_min, c0 + c1 x delta x sigma x sqrt(tau_gap) + c2 x toxicity)
+    bid = min(floor(r - h), others' best bid + tick, others' best ask - tick)
+    ask = max(ceil(r + h),  others' best ask - tick, others' best bid + tick)
+
+"Others' best" leaves out our own resting size, so we never improve on ourselves, and
+the clamps keep every quote post-only safe (never at or through the opposite touch).
+A resting quote is kept (queue position) unless fair moved more than theta x h since it
+was placed, it sits on the wrong side of r (within h/2), or it fell behind the touch.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from strategy.live.params import LiveParams
+from venues.pm_us.books import Book
+
+
+@dataclass(frozen=True)
+class Want:
+    side: str      # "bid" | "ask", on Up
+    price: float
+    qty: float
+
+
+def floor_tick(x: float, tick: float) -> float:
+    return round(math.floor(x / tick + 1e-9) * tick, 2)
+
+
+def ceil_tick(x: float, tick: float) -> float:
+    return round(math.ceil(x / tick - 1e-9) * tick, 2)
+
+
+def half_spread(p: LiveParams, delta_c_per_bp: float, sigma_bp: float,
+                widen: float = 0.0, tox: float = 0.0) -> float:
+    """h in price units. sigma_bp is per root-second; widen adds delta x s_e (7.3)."""
+    lat = p.c1 * abs(delta_c_per_bp) / 100 * sigma_bp * math.sqrt(p.tau_gap_s)
+    return max(p.h_min, p.c0 + lat + p.c2 * tox + widen)
+
+
+def reservation(p_fair: float, q: float, h: float, q_max: float) -> float:
+    return p_fair - h * q / q_max
+
+
+def no_quote_reason(p: LiveParams, *, now: float, start: float, end: float, p_fair: float,
+                    mid: float | None, delta_c_per_bp: float, sigma_bp: float, h: float,
+                    nowcast_ok: bool) -> str | None:
+    left = end - now
+    if now - start < p.min_seconds_after_open:
+        return "too early in window"
+    if left < p.stop_quoting_s:
+        return "last seconds"
+    near_50 = p.late_zone_lo < p_fair < p.late_zone_hi
+    if left < p.late_zone_s and near_50:
+        return "late zone"
+    if not nowcast_ok and left < 120 and near_50:
+        return "nowcast off near 50c, last 120 s"
+    if mid is None:
+        return "one-sided book"
+    if not p.min_abs_moneyness <= abs(mid - 0.5) <= p.max_abs_moneyness:
+        return "outside moneyness band"
+    if abs(delta_c_per_bp) / 100 * sigma_bp * math.sqrt(p.our_reaction_p95_s) >= 0.5 * h:
+        return "delta/latency rule"
+    return None
+
+
+def target_quotes(p: LiveParams, p_fair: float, h: float, q: float, book: Book,
+                  own: dict[str, dict[float, float]], tick: float) -> tuple[list[Want], float]:
+    """Quotes to have resting and the reservation price r."""
+    r = reservation(p_fair, q, h, p.q_max)
+    bb = book.best_excluding("bid", own.get("bid", {}))
+    ba = book.best_excluding("ask", own.get("ask", {}))
+    if bb is None or ba is None:
+        return [], r
+    bid = min(floor_tick(r - h, tick), round(bb + tick, 2), round(ba - tick, 2))
+    ask = max(ceil_tick(r + h, tick), round(ba - tick, 2), round(bb + tick, 2))
+    out = []
+    if q + p.size <= p.q_max + 1e-9 and bid >= 0.01:
+        out.append(Want("bid", bid, p.size))
+    if q - p.size >= -p.q_max - 1e-9 and ask <= 0.99:
+        out.append(Want("ask", ask, p.size))
+    return out, r
+
+
+def keep_resting(side: str, price: float, want: float | None, *, p_fair: float,
+                 p_at_quote: float, r: float, h: float, theta: float,
+                 others_best: float | None, throttled: bool = False) -> bool:
+    """Keep a resting quote instead of cancel-replacing it (queue position matters).
+
+    `throttled` (rate headroom low, kill switch 8) skips the requotes that are only price
+    drift: a quote still on the safe side of r and behind no one stays, whatever its price.
+    It does not keep a quote that is no longer wanted at all."""
+    if want is None:
+        return False
+    if not throttled:
+        if abs(price - want) < 1e-9:
+            return True
+        if abs(p_fair - p_at_quote) > theta * h:
+            return False
+    if side == "bid":
+        return price <= r - h / 2 + 1e-9 and others_best is not None and price >= others_best
+    return price >= r + h / 2 - 1e-9 and others_best is not None and price <= others_best
