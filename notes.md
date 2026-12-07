@@ -99,6 +99,9 @@ fixed), K11 three times (short margin, then venue netting twice; both fixed).
 | Run (paper) | Code | Min | Placed | Fills | Uptime | Quote life p50 | 5 s markout c | Net c/contract | P&L | Note |
 |---|---|---|---|---|---|---|---|---|---|---|
 | `20261207T164228Z-13124` | K7 wire-time change | 4 | 20 | 4 | - | - | - | - | +$0.18 app | smoke: clean for K7; 1 fill unbooked (paper id collision, fixed) |
+| `20261207T205730Z-32366` | alt mode, SOL | 60 | 356 att | 15 | - | - | -1.9 | -10.9 settle | -$0.28 | clean hour; jump pause 6c/40c |
+| `20261207T205728Z-32352` | alt mode, ETH | 60 | 180 att | 17 | - | - | +0.1 | -7.9 settle | -$0.99 | clean hour |
+| `20261207T205726Z-32338` | alt mode, XRP | 60 | 215 att | 14 | - | - | -1.5 | -3.5 settle | -$0.73 | clean hour |
 | `20261207T160827Z-7706` | `5bc99f8` | 4 | 6 | 2 | - | - | - | - | - | smoke: clean, flat at stop |
 | `20261207T160030Z-6669` | `1310211` | 4 | - | 2 | - | - | - | - | - | smoke: spurious late_fill (fixed) |
 | `20261207T152043Z-1421` | `f620d03` | 10 | 166 | 20 (19 ct) | 29% | 1.06 s | +2.2 [1.9, 2.6] | +2.9 [1.2, 5.9] | +$0.55 app | 2 windows; paper fills optimistic |
@@ -163,6 +166,15 @@ fixed), K11 three times (short margin, then venue netting twice; both fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-07 · Alt paper hour (clean, 20:57 to 21:57 UTC): negative on all three, even on paper**
+  (`scripts/alt_fingerprints.py`; paper is optimistic). XRP 14 fills: 5 s -1.5c, 30 s -4.3c,
+  settle -3.5c/ct, -$0.73. ETH 17: +0.1c, -1.9c, -7.9c/ct, -$0.99. SOL 15: -1.9c, -5.2c,
+  -10.9c/ct, -$0.28. 57 to 76% of fills within 2 s of placement. Small samples (30 s sd ~5c,
+  so roughly ±2.5c), but every coin is negative at 30 s and at settlement, and XRP and SOL
+  fail Gemini's 5 s kill rule outright. The stream screen's +1 to +2c belongs to the maker at
+  the front (one ~20-contract maker repricing with spot); a joiner behind it fills when prints
+  exceed the queue ahead, i.e. on the bigger, informed trades, the same pattern as BTC. No live
+  alt test on this design.
 - **2026-12-07 · Stream subscriptions piled up until the venue stopped sending frames.** The app
   subscribed every window's book and trades and never unsubscribed. In the hour-long alt paper
   runs (`20261207T195506Z-27624` and two others) the count reached 12 per connection by 20:20

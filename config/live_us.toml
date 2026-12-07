@@ -265,10 +265,11 @@ index_stale_s = 3.0           # Coinbase prints every second while the socket is
 spot_stale_s = 3.0            # heartbeats every 1 s refresh the spot side
 spot_stale_late_s = 3.0
 fill_pause_s = 15.0           # the filled side stays flat 15 s
-jump_pause_c = 6.0            # both sides off 15 s after a 6c venue jump within 300 ms ...
+jump_pause_c = 10.0           # both sides off 15 s after a 10c venue jump within 300 ms ...
 jump_window_ms = 300.0
-range_pause_c = 40.0          # ... or a 40c range over 10 s. Both are the p99 of in-band alt
-                              # books (Dec 6 to 7): a 2c/300 ms jump is 15% of frames and the
-                              # median 10 s range is ~10c, so Gemini's 2c and 8c paused ~always
+range_pause_c = 60.0          # ... or a 60c range over 10 s. Set by share of in-band TIME paused
+                              # on recorded alt books (40 windows each): 10c/60c pauses 8 to 17%;
+                              # 6c/40c (p99 per frame, ~10 frames/s) paused 43 to 60%, and
+                              # Gemini's 2c/8c almost always
 range_window_s = 10.0
 jump_pause_s = 15.0
