@@ -89,9 +89,14 @@ class FakeFeed:
 class FakeStream:
     def __init__(self):
         self.subs = []
+        self.removed = []
 
     async def add(self, kind, slugs):
         self.subs.append((kind, tuple(slugs)))
+        return [f"rid-{len(self.subs)}"]
+
+    async def remove(self, rid):
+        self.removed.append(rid)
 
     async def run(self):
         await asyncio.sleep(3600)
@@ -1739,3 +1744,25 @@ def test_venue_jump_pauses_both_sides(env):
     frame(books, clock, bid=0.71, ask=0.72)
     run(app, clock)
     assert not (app.decision.reason or "").startswith("venue jump pause")
+
+
+def test_ended_windows_are_unsubscribed_after_the_markout_grace(env):
+    """Dec 7 paper runs: subscriptions piled up one window at a time and from ~12 on a
+    connection the venue stopped sending frames. Ended windows are dropped 120 s after the end."""
+    clock, venue, books, app = env
+    frame(books, clock, slug=SLUG)
+    run(app, clock)
+    first = list(app._sub_rids.get(SLUG, []))
+    assert len(first) == 2
+    slug2 = "cpc-btc-updown-5m-2026-11-29-1018z"
+    clock[0] = T0 + 350.0
+    venue.market_doc = market(slug=slug2, start=T0 + 300, end=T0 + 600, tick=0.01, fee=0.11)
+    frame(books, clock, slug=slug2)
+    run(app, clock)
+    assert app.window.slug == slug2
+    assert not set(first) & set(app.stream.removed)          # still inside the grace
+    clock[0] = T0 + 300 + 121.0
+    frame(books, clock, slug=slug2)
+    asyncio.run(app._settlements(clock[0]))
+    assert set(first) <= set(app.stream.removed)
+    assert SLUG not in app.subscribed and SLUG not in app._sub_rids

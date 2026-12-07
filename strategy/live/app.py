@@ -329,6 +329,11 @@ class LiveApp:
         self._reserve_classified = not p.balance_reserves_classify
         self._book_p_model: dict[str, tuple[float, float]] = {}
         self._retire_mids: dict[str, float] = {}
+        # slug -> markets-stream subscription ids, and when to drop them. The venue stops
+        # sending frames once a connection carries ~12 subscriptions (Dec 7 paper runs: every
+        # window's book and trade subscriptions piled up; from 12 on, stalls every 60 s).
+        self._sub_rids: dict[str, list[str]] = {}
+        self._unsub_at: dict[str, float] = {}
         self._start_activity_check: dict | None = None
         self.run_id = capture.run_id if capture is not None else "unlogged"
         self.exit_reason: str | None = None
@@ -467,6 +472,7 @@ class LiveApp:
                     self._book_p_model.pop(w.slug, None)
                     self.settle_due[w.slug] = w.end + 20
                     self.settle_pos[w.slug] = self.q.get(w.slug, 0.0)
+                    self._unsub_at[w.slug] = w.end + 120.0   # after the 60 s markouts
                     self._past_windows[w.slug] = w
                     self._rolling_kpi(now, f"window rolled ({w.slug})")
                 self.window = nw
@@ -500,8 +506,21 @@ class LiveApp:
         if slug in self.subscribed:
             return
         self.subscribed.add(slug)
-        await self.stream.add(MARKET_DATA, [slug])
-        await self.stream.add(TRADE, [slug])
+        rids = list(await self.stream.add(MARKET_DATA, [slug]) or [])
+        rids += list(await self.stream.add(TRADE, [slug]) or [])
+        self._sub_rids[slug] = rids
+
+    async def _retire_subscriptions(self, now: float) -> None:
+        """Drop the stream subscriptions of windows that ended `unsub_after_s` ago."""
+        remove = getattr(self.stream, "remove", None)
+        for slug, due in list(self._unsub_at.items()):
+            if now < due:
+                continue
+            del self._unsub_at[slug]
+            for rid in self._sub_rids.pop(slug, []):
+                if callable(remove):
+                    await remove(rid)
+            self.subscribed.discard(slug)
 
     async def _k(self, w: Window, now: float) -> None:
         if w.slug not in self.k_ours:
@@ -1129,6 +1148,7 @@ class LiveApp:
         return [self.settle_pos.get(s, self.q.get(s, 0.0)) for s in self.settle_due]
 
     async def _settlements(self, now: float) -> None:
+        await self._retire_subscriptions(now)
         mids = getattr(self.books, "mids", None)
         if mids is not None:
             for slug, retire_t in list(self._retire_mids.items()):

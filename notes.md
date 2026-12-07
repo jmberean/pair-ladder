@@ -8,7 +8,7 @@ tracks state, this file tracks knowledge.
 
 ## Handoff (2026-12-07, ~17:30 UTC, second session)
 
-**Done this session (uncommitted on `pre-pilot-audit`):** K7 times the venue wire only;
+**Done this session (merged to `main` as PR #3; now on `alt-coin-test`):** K7 times the venue wire only;
 moneyness band float-edge fix and 2c keep hysteresis (`band_hysteresis = 0.02`); paper order
 ids unique per session; `analytics/tape.py`, `analytics/leadlag.py`, `analytics/fair_filter.py`
 with tests. Results: Polymarket's book leads all our feeds (fastest single book by ~100 to 200 ms,
@@ -162,6 +162,19 @@ fixed), K11 three times (short margin, then venue netting twice; both fixed).
   UTC on Dec 6).
 
 ## Our app (lessons from runs)
+
+- **2026-12-07 · Stream subscriptions piled up until the venue stopped sending frames.** The app
+  subscribed every window's book and trades and never unsubscribed. In the hour-long alt paper
+  runs (`20261207T195506Z-27624` and two others) the count reached 12 per connection by 20:20
+  UTC; from then on every connection stalled 60 s after connecting while the recorder (same key)
+  kept receiving. Only the first ~25 minutes counted. Fixed: ended windows are unsubscribed 120 s
+  after their end. It would have broken any live run longer than ~25 minutes; Dec 7 BTC runs
+  were 18 minutes or less. Paper reruns started 20:57 UTC (`20261207T205726Z-32338` XRP,
+  `...205728Z-32352` ETH, `...205730Z-32366` SOL).
+- **2026-12-07 · First alt paper read (19:55 to 20:20 only, too few fills to judge):** XRP 9
+  fills, 5 s markout +1.2c, 30 s -0.2c; ETH 8, +2.1c, +2.2c; SOL 7, -1.9c, -3.9c. 75 to 100% of
+  fills came within 2 s of placement (Gemini's sniping fingerprint, though paper fills on prints
+  at our price may inflate it). Quoting time 8 to 19% of decisions. `scripts/alt_fingerprints.py`
 
 - **2026-12-07 · Alt books move several cents a second; BTC-style jump pauses fire nonstop.** On
   XRP/ETH/SOL 5m in band, a 2c move within 300 ms is 15% of frames, the median 10 s mid range
