@@ -11,7 +11,11 @@ Each cash movement we cause is a flow, in Up terms (venues/pm_us/orders.py inten
 The venue balance should equal the last balance this model agreed with plus the flows since.
 A difference inside tolerance is explained and re-anchors the model. A difference that is
 exactly the flows of the last `lag_s` seconds is a posting lag: the venue has not shown them
-yet, so the status is "pending" and nothing is halted. Any other difference is "unexplained".
+yet, so the status is "pending" and nothing is halted. A difference equal to the possible
+settlement payout of windows that have ended but are not booked yet (`awaiting`, their net
+positions) is also "pending": the venue credits a settlement before our settlement lookup books
+it (Dec 7 live run 20261207T172759Z-18009: K11 latched on +1.00, the payout booked 280 ms later).
+Any other difference is "unexplained".
 
 Tolerance is `tol_usd` plus the rebate uncertainty: the taker fee is modelled net of the
 rebate, and the venue may charge the gross until it is verified (docs/mvp_live_us.md).
@@ -22,7 +26,9 @@ opening orders; the model then moves its expectation with the reserved amount.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import product
 
 from ledger.fees import us_taker_fee
 
@@ -46,6 +52,24 @@ def fill_flow(intent: str, price: float, qty: float) -> float:
     if intent == "ORDER_INTENT_SELL_SHORT":
         return qty * (1.0 - price)
     raise ValueError(f"no cash flow for intent {intent!r}")
+
+
+def position_flow(q_before: float, side: str, price: float, qty: float) -> float:
+    """Cash change of a fill given the net Up position before it, in USD.
+
+    The venue nets opposite positions in a market: a buy of Up while short releases the short's
+    $1 margin per contract (cash +(1 - p), like selling Down at 1 - p), whatever intent the
+    order carried; a sale of Up while long is +p. Only the part beyond flat opens a new
+    position (-p for a long, -(1 - p) for a short). Dec 7 live run 20261207T174826Z-19848: a
+    BUY_LONG bid filled at 0.10 while short 2; the venue showed balance -0.10 and margin -1,
+    cash +0.90, and the intent-based flow (-0.10) latched kill switch 11 on +1.00."""
+    if side == "bid":                              # buys Up
+        close = min(qty, max(0.0, -q_before))
+        return close * (1.0 - price) - (qty - close) * price
+    if side == "ask":                              # sells Up
+        close = min(qty, max(0.0, q_before))
+        return close * price - (qty - close) * (1.0 - price)
+    raise ValueError(f"side must be bid or ask, got {side!r}")
 
 
 def payout(net_q: float, up: float) -> float:
@@ -97,7 +121,8 @@ class CashModel:
             out -= reserved - self.reserved0
         return out
 
-    def check(self, now: float, balance: float, reserved: float) -> CashCheck:
+    def check(self, now: float, balance: float, reserved: float,
+              awaiting: Sequence[float] = ()) -> CashCheck:
         if self.base is None or self._resync:
             self._anchor(balance, reserved)
             self.last = CashCheck("explained", 0.0, balance, 0.0)
@@ -111,6 +136,8 @@ class CashModel:
         else:
             recent = sum(a for t, a in self.flows if now - t <= self.lag_s)
             status = "pending" if recent and abs(diff + recent) <= tol else "unexplained"
+            if status == "unexplained" and _matches_settlement(diff, awaiting, tol):
+                status = "pending"
         self.last = CashCheck(status, diff, exp, tol)
         return self.last
 
@@ -119,3 +146,14 @@ class CashModel:
         self.flows.clear()
         self.fee_slack = 0.0
         self._resync = False
+
+
+def _matches_settlement(diff: float, awaiting: Sequence[float], tol: float) -> bool:
+    """True if `diff` equals the payouts of some of the ended, unbooked windows under some
+    outcome (each window: not yet credited, Up won, or Down won). At most 6 windows are tried."""
+    qs = [q for q in awaiting if abs(q) > 1e-9][:6]
+    if not qs:
+        return False
+    options = [(0.0, payout(q, 1.0), payout(q, 0.0)) for q in qs]
+    return any(abs(sum(c) - diff) <= tol and any(abs(x) > 1e-9 for x in c)
+               for c in product(*options))

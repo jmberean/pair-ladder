@@ -20,6 +20,7 @@ import random
 import time
 import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,6 +29,13 @@ import httpx
 from venues.pm_us.auth import Signer
 from venues.pm_us.sanitize import Scrubber, redact
 from venues.ratelimit import RateLimiter
+
+# Wire time (ms) of the last HTTP request made in the current task: from just after the rate
+# limiter released it to the response. A caller that times a whole call (limiter wait
+# included) reads this after the await to split venue latency from our own queueing (kill
+# switch 7 must judge the venue only; Dec 7 live: 253 ms p95 timed, ~68 ms on the wire).
+# Directly awaited coroutines share the task's context, so concurrent tasks never mix.
+WIRE_MS: ContextVar[float | None] = ContextVar("pm_us_wire_ms", default=None)
 
 log = logging.getLogger(__name__)
 
@@ -240,7 +248,9 @@ class UsClient:
                 self._emit(method, path, params, body, attempt, cancel, t_wall, t0, None,
                            None, f"{type(e).__name__}: {e}")
                 raise
-            self.log.add(method, path, r.status_code, (time.perf_counter() - t0) * 1000)
+            wire = (time.perf_counter() - t0) * 1000
+            WIRE_MS.set(wire)
+            self.log.add(method, path, r.status_code, wire)
             self._emit(method, path, params, body, attempt, cancel, t_wall, t0, r.status_code,
                        r.text, None)
         if r.status_code == 429:

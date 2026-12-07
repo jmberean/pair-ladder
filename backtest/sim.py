@@ -877,6 +877,8 @@ def simulate_window(
             sigma_bp=sigma_bp,
             h=h,
             nowcast_ok=nowcast_ok,
+            resting=any(o.state != "closed" and o.cancel_sent_ms is None
+                        for o in orders.values()),
         )
         if reason is not None:
             advance_accounting(t_ms, reason)

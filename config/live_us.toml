@@ -40,7 +40,8 @@ max_loss_usd = 10.0            # worst-case loss over positions plus resting ord
 max_order_contracts = 5.0
 max_position_contracts = 10.0  # absolute net position per market
 max_open_orders = 4
-allowed_slug_prefixes = ["cpc-btc-updown-"]
+allowed_slug_prefixes = ["cpc-btc-updown-", "cpceth-eth-updown-", "cpcsol-sol-updown-", "cpcxrp-xrp-updown-"]
+# alts added Dec 7, 2026 (user approved an ETH/SOL/XRP 5m test, paper first, same $10 cap)
 kill_file = "data/live_us/KILL"   # if this file exists, cancel all and stop
 
 [probe]
@@ -124,6 +125,8 @@ q_max = 10.0                  # contracts per market (guard: 10)
 late_zone_s = 15.0            # no quotes in the last 15 s with p in 0.2..0.8
 min_abs_moneyness = 0.20      # census band 0.20..0.40 from 50c (hypothesis under test)
 max_abs_moneyness = 0.40
+band_hysteresis = 0.02        # resting quotes stay until 0.18..0.42 (Dec 7: 15 of 19 band exits
+                              # re-entered within 10 s; 1/3 of all cancels were band exits)
 # Logit blend, model vs mid. Fitted Dec 6 (`pl fit-blend`, 4,006 windows, Nov 21 to Dec 5;
 # docs/results/blend_fit_btc5m.md): inside the quoting band the model adds nothing out of
 # sample (b1 not reliably above 0), so by plan 7.3 quotes centre on mid and the model
@@ -244,3 +247,28 @@ next_window_lead_s = 60.0
 [live.ab]
 gtd_s = 30.0
 gtd_refresh_s = 5.0
+
+# Alt coins (`pl us-live|us-paper --asset eth|sol|xrp`): [live] with these on top. Gemini review
+# round 5's minimum design for thin 2c books (docs/results/gemini_review_assessment_20261207.md):
+# join the touch (h = 1 tick: c0 0.5c, no latency term), the coin's Coinbase spot as the feed
+# (strategy/live/spot_feed.py), out of the last 60 s, hard same-side pause after a fill, both
+# sides off after a venue jump or wide range, smaller inventory. Starting guesses, untuned.
+[live_alt]
+horizon = "5m"
+c0 = 0.005
+c1 = 0.0                      # h = h_min = 1 tick: joins the touch on a 2c book
+delta_latency_frac = 1.0      # no quote while delta x sigma x sqrt(0.15 s) reaches h (BTC: h/2)
+q_max = 5.0
+stop_quoting_s = 60.0         # no quotes in the last 60 s (no coin index proxy for the average)
+k_match_bp = 1.0e9            # K is the venue's; our Coinbase-based K has a basis to the CF index
+index_stale_s = 3.0           # Coinbase prints every second while the socket is alive
+spot_stale_s = 3.0            # heartbeats every 1 s refresh the spot side
+spot_stale_late_s = 3.0
+fill_pause_s = 15.0           # the filled side stays flat 15 s
+jump_pause_c = 6.0            # both sides off 15 s after a 6c venue jump within 300 ms ...
+jump_window_ms = 300.0
+range_pause_c = 40.0          # ... or a 40c range over 10 s. Both are the p99 of in-band alt
+                              # books (Dec 6 to 7): a 2c/300 ms jump is 15% of frames and the
+                              # median 10 s range is ~10c, so Gemini's 2c and 8c paused ~always
+range_window_s = 10.0
+jump_pause_s = 15.0

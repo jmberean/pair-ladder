@@ -154,6 +154,18 @@ def state_of(paper: PaperClient, oid: str) -> str:
     return run(paper.order(oid))["state"]
 
 
+def test_order_ids_are_unique_across_sessions():
+    """The paper ledger persists across runs; ids restarting at paper-1 collided with earlier
+    runs' fills and left them unbooked (Dec 7)."""
+    ids = []
+    for _ in range(2):
+        clock = Clock()
+        paper, _ = make(clock)
+        book(paper, clock, [(0.50, 300)], [(0.51, 100)])
+        ids.append(run(paper.create(req(px=0.50, qty=1)))["id"])
+    assert ids[0] != ids[1]
+
+
 # ---- queue position and fills -------------------------------------------------------------
 
 def test_resting_order_joins_behind_the_displayed_size():

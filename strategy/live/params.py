@@ -36,6 +36,21 @@ class LiveParams:
     stop_quoting_s: float = 5.0         # no quotes at all in the last seconds
     min_abs_moneyness: float = 0.20     # census band (hypothesis under test)
     max_abs_moneyness: float = 0.40
+    # A market already quoted leaves the band only beyond it by this much (hysteresis): Dec 7
+    # live runs 3 and 4, 15 of 19 band exits were back to quoting within 10 s.
+    band_hysteresis: float = 0.0
+    # Whipsaw guards (Gemini review round 5; off at 0). After a fill, the filled side stays
+    # flat for `fill_pause_s`. Both sides stay flat for `jump_pause_s` after the venue mid moves
+    # `jump_pause_c` cents within `jump_window_ms`, or its range over `range_window_s` reaches
+    # `range_pause_c` cents.
+    fill_pause_s: float = 0.0
+    jump_pause_c: float = 0.0
+    jump_window_ms: float = 300.0
+    range_pause_c: float = 0.0
+    range_window_s: float = 10.0
+    jump_pause_s: float = 15.0
+    # No quote while delta x sigma x sqrt(reaction) reaches this share of h (plan 7.4: 0.5).
+    delta_latency_frac: float = 0.5
     # fair value (7.3)
     model_weight: float = 0.5           # logit blend: b1 on the model, 1 - b1 on mid
     vol_model: str = "ewma"             # "ewma" | "har5" (E6 5s HAR-RV on 1m/5m/30m/6h)

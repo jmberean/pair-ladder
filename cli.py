@@ -662,6 +662,32 @@ def _run_capture(go, capture, run_dir: Path, run_id: str, anchor, report_flag: s
     return rc if rc else (0 if capture.failed is None else 1)
 
 
+def _asset_params(cfg: dict, asset: str):
+    """LiveParams for `asset`: [live] as is for BTC; for an alt coin, [live] with [live_alt]
+    on top and asset set. None (with a message) if the guard does not allow the coin's slugs."""
+    from strategy.live.params import LiveParams
+    from venues.pm_us.markets import SLUG_PREFIX
+
+    if asset == "btc":
+        return LiveParams.from_config(cfg)
+    prefix = SLUG_PREFIX[asset]
+    if prefix not in cfg["guard"]["allowed_slug_prefixes"]:
+        print(f"[guard] allowed_slug_prefixes does not include {prefix!r}: add it to quote "
+              f"{asset.upper()}")
+        return None
+    live = {**cfg.get("live", {}), **cfg.get("live_alt", {}), "asset": asset}
+    return LiveParams.from_config({**cfg, "live": live})
+
+
+def _spot_feed(rcfg: dict, p):
+    """The coin's Coinbase spot as the app's index feed (strategy/live/spot_feed.py)."""
+    from strategy.live.spot_feed import SpotFeed
+
+    ws = rcfg.get("signals", {}).get("coinbase_ws", "wss://advanced-trade-ws.coinbase.com")
+    return SpotFeed(f"{p.asset.upper()}-USD", ws_url=ws, ret_s=p.sigma_return_s,
+                    halflife_s=p.sigma_halflife_s)
+
+
 def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
     """The plan's live maker on BTC 5m under the $10 guard, with a local dashboard.
 
@@ -673,7 +699,6 @@ def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
     from strategy.live.app import LiveApp
     from strategy.live.capture import CaptureError, DurableLog, new_run_id
     from strategy.live.index_feed import IndexFeed
-    from strategy.live.params import LiveParams
     from venues.pm_us.books import VenueBooks
     from venues.pm_us.sanitize import Scrubber
     from venues.pm_us.ws import MarketStream, PrivateFeed
@@ -686,8 +711,8 @@ def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
     if kill.exists():
         print(f"kill file {kill} exists: remove it to start")
         return 2
-    p = LiveParams.from_config(cfg)
-    if _rebate_expired(p):
+    p = _asset_params(cfg, getattr(a, "asset", "btc"))
+    if p is None or _rebate_expired(p):
         return 2
     live_dir = Path(cfg["data_root"]) / "live"
     anchor = _open_day_anchor(live_dir)
@@ -725,8 +750,9 @@ def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
                               lambda t, ev: capture("ws", ws=ev))
         private = PrivateFeed(cfg["us"]["ws_base"], client.signer, private_frame,
                               lambda t, ev: capture("private_ws", ws=ev))
-        feed = IndexFeed(rcfg, Store(rcfg["data"]["root"], "btc-usd-live", venue="index"),
-                         nowcast_ms=20, ret_s=p.sigma_return_s, halflife_s=p.sigma_halflife_s)
+        feed = (IndexFeed(rcfg, Store(rcfg["data"]["root"], "btc-usd-live", venue="index"),
+                          nowcast_ms=20, ret_s=p.sigma_return_s, halflife_s=p.sigma_halflife_s)
+                if p.asset == "btc" else _spot_feed(rcfg, p))
         run_info = _run_info(cfg, live_dir, guard)
         async with client:
             from ledger.store import Ledger
@@ -755,7 +781,6 @@ def cmd_us_paper(a: argparse.Namespace, cfg: dict) -> int:
     from strategy.live.app import LiveApp
     from strategy.live.capture import CaptureError, DurableLog, new_run_id
     from strategy.live.index_feed import IndexFeed
-    from strategy.live.params import LiveParams
     from venues.pm_us.auth import CredentialError, load_signer
     from venues.pm_us.client import UsClient, UsSettings
     from venues.pm_us.paper import PaperBooks, PaperClient
@@ -769,8 +794,8 @@ def cmd_us_paper(a: argparse.Namespace, cfg: dict) -> int:
     if paper_kill.exists():
         print(f"kill file {paper_kill} exists: remove it to start")
         return 2
-    p = LiveParams.from_config(cfg)
-    if _rebate_expired(p):
+    p = _asset_params(cfg, getattr(a, "asset", "btc"))
+    if p is None or _rebate_expired(p):
         return 2
     anchor = _open_day_anchor(paper_dir)
     if anchor is None:
@@ -816,8 +841,9 @@ def cmd_us_paper(a: argparse.Namespace, cfg: dict) -> int:
 
         stream = MarketStream(cfg["us"]["ws_base"], signer, market_frame,
                               lambda t, ev: capture("ws", ws=ev))
-        feed = IndexFeed(rcfg, Store(rcfg["data"]["root"], "btc-usd-paper", venue="index"),
-                         nowcast_ms=20, ret_s=p.sigma_return_s, halflife_s=p.sigma_halflife_s)
+        feed = (IndexFeed(rcfg, Store(rcfg["data"]["root"], "btc-usd-paper", venue="index"),
+                          nowcast_ms=20, ret_s=p.sigma_return_s, halflife_s=p.sigma_halflife_s)
+                if p.asset == "btc" else _spot_feed(rcfg, p))
         run_info = _run_info(cfg, paper_dir, guard, environment="paper")
         async with paper:
             from ledger.store import Ledger
@@ -971,7 +997,9 @@ def cmd_us_census(a: argparse.Namespace, cfg: dict) -> int:
     horizons = tuple(int(h) for h in cfg["census_us"]["markout_s"])
     out = us_census.run(day_loader(root, a.product), load_markets(root, a.product), prod,
                         params, us_census.fee_programs(cfg), _ts(a.start), _ts(a.end),
-                        horizons)
+                        horizons, drop_sources=("tick",) if a.sides == "exact" else ())
+    if a.sides == "exact":
+        print("sides: stream and quote rule only; tick-rule sides dropped (counted unsided)")
     note = (" - Polymarket US; sides partly INFERRED, see side sources below"
             if out.side_qty.get("stream", 0) < sum(out.side_qty.values()) else
             " - Polymarket US")
@@ -1519,6 +1547,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="at Ctrl-C, dashboard STOP or --duration, close the window's position "
                          "at the touch before the final cancel (never on a crash, a failed "
                          "check or the kill file)")
+    ul.add_argument("--asset", choices=("btc", "eth", "sol", "xrp"), default="btc",
+                    help="coin to quote; eth/sol/xrp use [live_alt] and the coin's Coinbase spot")
     ul.add_argument("--skip-doc-check", action="store_true",
                     help="start without the venue docs and notices pre-flight (plan 7.2)")
     ul.add_argument("-v", "--verbose", action="store_true")
@@ -1527,6 +1557,8 @@ def build_parser() -> argparse.ArgumentParser:
     up_.add_argument("--env", default="live_us")
     up_.add_argument("--duration", type=float, help="seconds to run (default: until stopped)")
     up_.add_argument("--ui-port", type=int, default=8766)
+    up_.add_argument("--asset", choices=("btc", "eth", "sol", "xrp"), default="btc",
+                     help="coin to quote; eth/sol/xrp use [live_alt] and the coin's Coinbase spot")
     up_.add_argument("--latency-ms", type=float, default=150.0,
                      help="simulated round trip of every order request (default 150, E4 p95)")
     up_.add_argument("--start-cash", type=float, default=10.0,
@@ -1580,6 +1612,8 @@ def build_parser() -> argparse.ArgumentParser:
     uc_.add_argument("--start", required=True, help="UTC ISO time, inclusive (window start)")
     uc_.add_argument("--end", required=True, help="UTC ISO time, exclusive (window start)")
     uc_.add_argument("--json", help="also write the shared census result as JSON here")
+    uc_.add_argument("--sides", choices=("all", "exact"), default="all",
+                     help="exact: drop tick-rule sides (stream and quote rule only)")
     uc_.add_argument("-v", "--verbose", action="store_true")
     ue = sub.add_parser("us-e3", help="back-of-queue phantom maker on recorded books (E3)")
     ue.add_argument("--env", default="live_us")

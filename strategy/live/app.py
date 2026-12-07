@@ -63,7 +63,7 @@ from risk.anchor import AnchorError, DayAnchor
 from risk.guard import Guard, GuardError
 from strategy.live import calendar, kpi, research
 from strategy.live.capture import DurableLog
-from strategy.live.cash import CashCheck, CashModel, fill_flow, payout
+from strategy.live.cash import CashCheck, CashModel, payout, position_flow
 from strategy.live.exits import Exit, exit_decision
 from strategy.live.fair import Fair, fair, propagate
 from strategy.live.index_feed import IndexFeed
@@ -88,7 +88,7 @@ from strategy.live.risk import Risk, Switch, Switches, ToxicityPull
 from strategy.mvp_maker import EventLog
 from venues.pm_us.account import net_up, usd_cash
 from venues.pm_us.books import VenueBooks
-from venues.pm_us.client import ApiError, OrderStateUnknown
+from venues.pm_us.client import WIRE_MS, ApiError, OrderStateUnknown
 from venues.pm_us.markets import Window, window_at
 from venues.pm_us.orders import Quote, intent_for, order_request, venue_price, worst_case_cost
 from venues.pm_us.venue_checks import check_good_till, check_short_convention, parse_time
@@ -234,6 +234,11 @@ class LiveApp:
         self.recon_mismatch: dict | None = None
         self._sweep = False            # cancel venue orders we do not track, on the next halt
         self._booked: set[str] = set()  # fill ids already booked: a fill is booked once (B5)
+        # fill id -> (cash flow booked, quantity): a bust reverses exactly what its fill booked
+        self._fill_flows: dict[str, tuple[float, float]] = {}
+        self._last_fill_t: dict[tuple[str, str], float] = {}   # (slug, side) -> last maker fill
+        self._mid_hist: dict[str, deque[tuple[float, float]]] = {}   # slug -> (recv, mid)
+        self._jump_until: dict[str, float] = {}
         self._unknown_state: str | None = None  # a create's outcome is unknown (B3)
         self._k1_healthy_t: float | None = None  # kill switch 1: start of the current healthy spell
         self._settle_fails: dict[str, int] = {}  # consecutive failed settlement lookups, per slug
@@ -656,7 +661,7 @@ class LiveApp:
                 o["intent"], float(o["price"]["value"]),
                 float(o.get("leavesQuantity", o.get("quantity", 0))), self.conv) for o in oo)
             self._maybe_classify_reserves(now, rc)
-            rc.check = self.cashm.check(now, rc.bal, rc.reserved)
+            rc.check = self.cashm.check(now, rc.bal, rc.reserved, self._awaiting_settlement())
 
     def _recon_settle(self, w: Window, now: float, rc: _Recon) -> None:
         """Act on the last read. A gap it still shows is a mismatch (kill switch 9: a ghost fill at
@@ -848,7 +853,12 @@ class LiveApp:
             return 0.0
         self._booked.add(fid)
         intent = o.intent or intent_for(o.side, self.q.get(o.slug, 0.0))
-        cash = fill_flow(intent, o.price, qty)
+        # by position, not intent: the venue nets opposite positions (position_flow)
+        cash = position_flow(self.q.get(o.slug, 0.0), o.side, o.price, qty)
+        flow = cash
+        self._fill_flows[fid] = (flow, qty)
+        if not o.exit and not o.ghost:
+            self._last_fill_t[(o.slug, o.side)] = now
         fee_gross = float(self._taker_fee_delta(o, before, cum)) if o.exit else 0.0
         if o.exit:   # the taker fee, net of the rebate, is part of what the fill cost us
             cash -= fee_gross * (1.0 - self.p.taker_rebate)
@@ -862,7 +872,7 @@ class LiveApp:
         self.stats["fills"] += 1
         self.log("fill", slug=o.slug, side=o.side, price=o.price, qty=qty, exit=o.exit,
                  order=o.id, fid=fid, t_src=src, mid=f.mid, cancel_race=o.id in self._cancel_sent)
-        self.cashm.flow(now, fill_flow(intent, o.price, qty))
+        self.cashm.flow(now, flow)
         if o.exit:
             self.cashm.taker_fee(now, fee_gross, self.p.taker_rebate)
         if reason := self.risk.on_fill(now, o.side):
@@ -882,11 +892,15 @@ class LiveApp:
         before = o.qty - o.leaves                       # cumulative booked before this bust
         after = max(0.0, before - qty)
         fid = f"{o.id}:{_qty_key(before)}"
-        intent = o.intent or intent_for(o.side, self.q.get(o.slug, 0.0))
         gross_d = self._taker_fee_delta(o, after, before) if o.exit else Decimal(0)
         fee_gross = float(gross_d)
         net_fee = fee_gross * (1.0 - self.p.taker_rebate) if o.exit else 0.0
-        cash = -fill_flow(intent, o.price, qty) + net_fee
+        booked = self._fill_flows.get(f"{o.id}:{_qty_key(before)}")
+        if booked is not None and booked[1] > 1e-12:
+            fill_cash = booked[0] * min(qty, booked[1]) / booked[1]
+        else:   # not booked in this run: assume it opened a position
+            fill_cash = position_flow(0.0, o.side, o.price, qty)
+        cash = -fill_cash + net_fee
         self.cashm.flow(now, cash)
         if o.exit:
             self.cashm.fee_slack = max(0.0, self.cashm.fee_slack - (fee_gross - net_fee))
@@ -955,7 +969,7 @@ class LiveApp:
                  note=note)
 
     def _balance_check(self, now: float, bal: float, reserved: float) -> None:
-        c = self.cashm.check(now, bal, reserved)
+        c = self.cashm.check(now, bal, reserved, self._awaiting_settlement())
         if c.status != self._bal_status:
             self._bal_status = c.status
             if c.status == "pending":
@@ -1108,6 +1122,11 @@ class LiveApp:
                         reason := self.risk.on_markout(now, c)
                     ):
                         self.log("breaker", why=reason)
+
+    def _awaiting_settlement(self) -> list[float]:
+        """Net positions of ended windows whose settlement is not booked yet (kill switch 11
+        accepts their payout as a posting lag)."""
+        return [self.settle_pos.get(s, self.q.get(s, 0.0)) for s in self.settle_due]
 
     async def _settlements(self, now: float) -> None:
         mids = getattr(self.books, "mids", None)
@@ -1374,6 +1393,8 @@ class LiveApp:
         book, raw_bad = self._feed_staleness(w, now)
         if bad := self._feed_gate(now, raw_bad):
             return Decision(reason=bad)
+        if why := self._jump_pause(w.slug, book, now):
+            return Decision(reason=why)
         if self.feed.n_ret < p.sigma_min_obs:
             return Decision(reason=f"warming up: volatility ({self.feed.n_ret}/{p.sigma_min_obs})")
         s_e = self.feed.s_e_bp()
@@ -1419,7 +1440,10 @@ class LiveApp:
         ext = self._exit(q, fv_base.p, h, book, own, now)
         reason = no_quote_reason(p, now=now, start=w.start, end=w.end, p_fair=fv.p, mid=book.mid,
                                  delta_c_per_bp=fv.delta_c_per_bp, sigma_bp=sigma_bp, h=h,
-                                 nowcast_ok=nowcast_ok)
+                                 nowcast_ok=nowcast_ok,
+                                 resting=any(o.slug == w.slug and not o.exit and not o.ghost
+                                             and o.cancel_acked is None
+                                             for o in self.orders.values()))
         if reason:
             return Decision(reason=reason, fair=fv, h=h, r=reservation(fv.p, q, h, p.q_max),
                             exit=ext)
@@ -1435,9 +1459,46 @@ class LiveApp:
         blocked = self.risk.blocked_sides(q, fv.p, fv.delta_c_per_bp, resting_bid=rb,
                                           resting_ask=ra, size=p.size)
         wants = [x for x in wants if x.side not in blocked]
+        if p.fill_pause_s > 0:
+            for side in ("bid", "ask"):
+                t_f = self._last_fill_t.get((w.slug, side))
+                if t_f is not None and now - t_f < p.fill_pause_s:
+                    blocked[side] = f"filled {now - t_f:.1f} s ago"
+            wants = [x for x in wants if x.side not in blocked]
         why = "; ".join(f"{s} blocked: {r_}" for s, r_ in blocked.items()) or None
         return Decision(wants=wants, exit=ext, reason=why, fair=fv, h=h, r=r,
                         throttle=self.switches.active(K8_THROTTLE))
+
+    def _jump_pause(self, slug: str, book, now: float) -> str | None:
+        """Whipsaw guard: both sides flat for `jump_pause_s` after a venue mid jump of
+        `jump_pause_c` cents within `jump_window_ms`, or a range of `range_pause_c` cents over
+        `range_window_s` (Gemini review round 5). Off when both sizes are 0."""
+        p = self.p
+        if p.jump_pause_c <= 0 and p.range_pause_c <= 0:
+            return None
+        if book is not None and book.mid is not None:
+            hist = self._mid_hist.setdefault(slug, deque(maxlen=2000))
+            if not hist or hist[-1][0] != book.recv:
+                hist.append((book.recv, book.mid))
+            keep = max(p.range_window_s, p.jump_window_ms / 1000) + 1.0
+            while hist and hist[0][0] < book.recv - keep:
+                hist.popleft()
+            mid = book.mid
+            if p.jump_pause_c > 0:
+                ref = next((m for t, m in reversed(hist)
+                            if t <= book.recv - p.jump_window_ms / 1000), None)
+                if ref is None and hist:
+                    ref = hist[0][1]
+                if ref is not None and abs(mid - ref) * 100 >= p.jump_pause_c - 1e-9:
+                    self._jump_until[slug] = now + p.jump_pause_s
+            if p.range_pause_c > 0:
+                recent = [m for t, m in hist if t >= book.recv - p.range_window_s]
+                if recent and (max(recent) - min(recent)) * 100 >= p.range_pause_c - 1e-9:
+                    self._jump_until[slug] = now + p.jump_pause_s
+        until = self._jump_until.get(slug)
+        if until is not None and now < until:
+            return f"venue jump pause ({until - now:.0f} s)"
+        return None
 
     def _exit(self, q: float, p_fair: float, h: float, book, own: dict, now: float) -> Exit | None:
         """Exit decision with the stale-book guard: the book's age is measured against the
@@ -1559,6 +1620,7 @@ class LiveApp:
         self.attempts += 1
         send_t = time.time()
         t0 = time.perf_counter()
+        WIRE_MS.set(None)
         try:
             r = await self.c.create(req)
         except GuardError as e:
@@ -1589,7 +1651,7 @@ class LiveApp:
                 self.log("breaker", why=reason)
             return
         ack_t = time.time()
-        ms = (time.perf_counter() - t0) * 1000
+        ms, wait_ms = _wire_split((time.perf_counter() - t0) * 1000)
         self.ack_ms.append(ms)
         self.ack_t.append(ack_t)
         self.ack_all.append(ms)
@@ -1607,7 +1669,7 @@ class LiveApp:
         self.last_px[want.side] = want.price
         self.stats["placed"] += 1
         self.log("placed", id=oid, side=want.side, price=want.price, qty=req["quantity"],
-                 exit=exit, ms=round(ms, 1), intent=req["intent"],
+                 exit=exit, ms=round(ms, 1), wait_ms=round(wait_ms, 1), intent=req["intent"],
                  good_till=req.get("goodTillTime"), send_t=round(send_t, 6),
                  ack_t=round(ack_t, 6), book_t=self.book_t, decision_t=self.decision_t,
                  queue_ahead=q0, venue_times=_venue_times(r))
@@ -1615,7 +1677,8 @@ class LiveApp:
                             "book_to_decision_ms": _delta_ms(self.book_t, self.decision_t),
                             "book_age_at_send_ms": _delta_ms(self.book_t, send_t),
                             "decision_to_send_ms": _delta_ms(self.decision_t, send_t),
-                            "sent_to_ack_ms": round(ms, 3)})
+                            "sent_to_ack_ms": round(ms, 3),
+                            "limiter_wait_ms": round(wait_ms, 3)})
 
     async def _cancel(self, oid: str, why: str) -> None:
         o = self.orders.get(oid)
@@ -1624,6 +1687,7 @@ class LiveApp:
         send_t = time.time()
         self._cancel_sent[oid] = send_t
         t0 = time.perf_counter()
+        WIRE_MS.set(None)
         try:
             await self.c.cancel(oid, o.slug)
         except (ApiError, httpx.TransportError) as e:   # filled, gone, or transport error
@@ -1638,7 +1702,7 @@ class LiveApp:
             )
             return
         ack_t = time.time()
-        ms = (time.perf_counter() - t0) * 1000
+        ms, wait_ms = _wire_split((time.perf_counter() - t0) * 1000)
         o.cancel_acked = ack_t
         self._force_reconcile = True
         self.cancel_ms.append(ms)
@@ -1646,7 +1710,7 @@ class LiveApp:
         self.ack_t.append(ack_t)
         self.stats["canceled"] += 1
         self.log("canceled", id=oid, side=o.side, price=o.price, why=why,
-                 send_t=round(send_t, 6), cancel_ms=round(ms, 1))
+                 send_t=round(send_t, 6), cancel_ms=round(ms, 1), wait_ms=round(wait_ms, 1))
 
     async def _cancel_all(self, slug: str | None, why: str) -> None:
         if slug is None:
@@ -2917,6 +2981,17 @@ def _venue_times(r) -> dict:
 
 def _delta_ms(a: float | None, b: float | None) -> float | None:
     return None if a is None or b is None else round((b - a) * 1000, 3)
+
+
+def _wire_split(total_ms: float) -> tuple[float, float]:
+    """(venue wire ms, our own wait ms) for a call timed at `total_ms`. Kill switch 7 and the
+    ack stats judge the venue, so they use the wire time the client recorded for its last
+    request (`WIRE_MS`), not the rate limiter's queueing (Dec 7 live: 253 ms p95 timed, ~68 ms
+    on the wire). A client that records none (paper) counts the whole call as wire time."""
+    wire = WIRE_MS.get()
+    if wire is None or wire > total_ms:
+        return total_ms, 0.0
+    return wire, total_ms - wire
 
 
 def _num(v) -> float | None:

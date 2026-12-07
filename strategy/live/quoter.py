@@ -49,7 +49,10 @@ def reservation(p_fair: float, q: float, h: float, q_max: float) -> float:
 
 def no_quote_reason(p: LiveParams, *, now: float, start: float, end: float, p_fair: float,
                     mid: float | None, delta_c_per_bp: float, sigma_bp: float, h: float,
-                    nowcast_ok: bool) -> str | None:
+                    nowcast_ok: bool, resting: bool = False) -> str | None:
+    """Why not to quote now, or None. `resting`: we have quotes resting in this market, so
+    the moneyness band is widened by `band_hysteresis` on both edges (enter inside the band,
+    leave only beyond it plus the margin)."""
     left = end - now
     if now - start < p.min_seconds_after_open:
         return "too early in window"
@@ -62,9 +65,14 @@ def no_quote_reason(p: LiveParams, *, now: float, start: float, end: float, p_fa
         return f"nowcast off near 50c, last {p.late_window_s:g} s"
     if mid is None:
         return "one-sided book"
-    if not p.min_abs_moneyness <= abs(mid - 0.5) <= p.max_abs_moneyness:
+    # Rounded: abs(0.70 - 0.5) is 0.19999999999999996 in floats, which put a 0.70 mid outside
+    # a 0.20 band edge while 0.30 was inside (Dec 7 live decision rows).
+    m = round(abs(mid - 0.5), 9)
+    margin = p.band_hysteresis if resting else 0.0
+    if not p.min_abs_moneyness - margin <= m <= p.max_abs_moneyness + margin:
         return "outside moneyness band"
-    if abs(delta_c_per_bp) / 100 * sigma_bp * math.sqrt(p.our_reaction_p95_s) >= 0.5 * h:
+    if (abs(delta_c_per_bp) / 100 * sigma_bp * math.sqrt(p.our_reaction_p95_s)
+            >= p.delta_latency_frac * h):
         return "delta/latency rule"
     return None
 

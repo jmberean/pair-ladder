@@ -1,7 +1,7 @@
 """Expected cash for kill switch 11 (strategy/live/cash.py): flows, fees, lag, tolerance."""
 import pytest
 
-from strategy.live.cash import CashModel, fill_flow, payout, taker_fee_gross
+from strategy.live.cash import CashModel, fill_flow, payout, position_flow, taker_fee_gross
 
 
 def test_fill_flows_by_intent_in_up_terms():
@@ -74,3 +74,32 @@ def test_resync_request_re_anchors_on_the_next_read():
     m.request_resync()
     c = m.check(2.0, 30.0, 0.0)
     assert c.status == "explained" and m.base == 30.0
+
+
+def test_settlement_credited_before_booking_is_pending_not_unexplained():
+    """Dec 7 live run 20261207T172759Z-18009: the venue credited a long's $1 payout 280 ms before
+    our settlement lookup booked it, and kill switch 11 latched."""
+    m = CashModel(tol_usd=0.02, lag_s=5.0, reserve_resting=False)
+    m.check(0.0, 10.0, 0.0)
+    assert m.check(100.0, 11.0, 0.0).status == "unexplained"
+    assert m.check(100.0, 11.0, 0.0, awaiting=[1.0]).status == "pending"
+    assert m.check(100.0, 10.0, 0.0, awaiting=[-2.0]).status == "explained"
+    assert m.check(100.0, 12.0, 0.0, awaiting=[-2.0]).status == "pending"    # short, Up lost
+    assert m.check(100.0, 10.5, 0.0, awaiting=[1.0]).status == "unexplained"
+    m.flow(100.3, payout(1.0, 1.0))                                          # booked
+    assert m.check(100.4, 11.0, 0.0, awaiting=[]).status == "explained"
+
+
+def test_fills_net_against_the_opposite_position():
+    """Dec 7 live run 20261207T174826Z-19848: a bid filled at 0.10 while short 2; the venue moved
+    the balance -0.10 and released $1 of margin, so cash rose 0.90."""
+    assert position_flow(-2.0, "bid", 0.10, 1.0) == pytest.approx(0.90)
+    assert position_flow(0.0, "bid", 0.10, 1.0) == pytest.approx(-0.10)
+    assert position_flow(1.0, "ask", 0.70, 1.0) == pytest.approx(0.70)        # sells a long
+    assert position_flow(0.0, "ask", 0.70, 1.0) == pytest.approx(-0.30)       # opens a short
+    assert position_flow(-1.0, "bid", 0.40, 3.0) == pytest.approx(0.60 - 0.80)  # closes 1, opens 2
+    # flows from flat agree with the intent table
+    buy = fill_flow("ORDER_INTENT_BUY_LONG", 0.6, 2)
+    short = fill_flow("ORDER_INTENT_BUY_SHORT", 0.6, 2)
+    assert position_flow(0.0, "bid", 0.6, 2) == pytest.approx(buy)
+    assert position_flow(0.0, "ask", 0.6, 2) == pytest.approx(short)

@@ -1,5 +1,8 @@
 """Every 60 s: venue requests/s over the last 60 s and any 429s (live raw venue log)."""
-import json, os, time
+import json
+import os
+import time
+
 ROOT = "/Users/john/Workspace/pair-ladder/data/live_us/live/raw"
 path = f"{ROOT}/venue_{time.strftime('%Y-%m-%d', time.gmtime())}.jsonl"
 while not os.path.exists(path):

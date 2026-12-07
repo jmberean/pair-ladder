@@ -107,6 +107,32 @@ def test_no_quote_rules():
         == "nowcast off near 50c, last 120 s"
 
 
+
+def test_band_edges_are_symmetric_in_floats():
+    """abs(0.70 - 0.5) is 0.19999999999999996: a 0.70 mid sat outside a 0.20 edge while 0.30
+    was inside (Dec 7 live decision rows)."""
+    from dataclasses import replace
+    p = replace(P, min_abs_moneyness=0.20, max_abs_moneyness=0.40)
+    base = dict(start=1000.0, end=1300.0, delta_c_per_bp=1.0, sigma_bp=0.7, h=0.01,
+                nowcast_ok=True)
+    for mid in (0.30, 0.70, 0.10, 0.90):
+        assert no_quote_reason(p, now=1100.0, p_fair=mid, mid=mid, **base) is None, mid
+
+
+def test_band_hysteresis_applies_only_while_resting():
+    from dataclasses import replace
+    p = replace(P, min_abs_moneyness=0.20, max_abs_moneyness=0.40, band_hysteresis=0.02)
+    base = dict(start=1000.0, end=1300.0, delta_c_per_bp=1.0, sigma_bp=0.7, h=0.01,
+                nowcast_ok=True)
+    for mid in (0.69, 0.31, 0.915, 0.085):     # just outside the band, inside the margin
+        assert no_quote_reason(p, now=1100.0, p_fair=mid, mid=mid, **base) \
+            == "outside moneyness band", mid
+        assert no_quote_reason(p, now=1100.0, p_fair=mid, mid=mid, resting=True, **base) \
+            is None, mid
+    for mid in (0.675, 0.93):                  # beyond the margin: leave even when resting
+        assert no_quote_reason(p, now=1100.0, p_fair=mid, mid=mid, resting=True, **base) \
+            == "outside moneyness band", mid
+
 # ---- exit manager --------------------------------------------------------------------------
 def test_exit_none_when_flat_or_bid_too_low():
     assert exit_decision(0.0, 0.5, 0.02, 10, 0.49, 0.51, 0.0695, 0.7) is None

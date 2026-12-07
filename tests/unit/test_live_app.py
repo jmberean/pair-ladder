@@ -1125,6 +1125,28 @@ def test_cancel_acks_feed_ack_series_and_ack_ratio_uses_ack_quantile(env):
     assert app.switches.active("k7_ack_widen")
 
 
+def test_ack_series_uses_wire_time_not_limiter_wait(env):
+    """Kill switch 7 judges the venue: a call that waited in our rate limiter records only the
+    wire time the client reported (Dec 7 live: 253 ms p95 timed, ~68 ms on the wire)."""
+    from venues.pm_us.client import WIRE_MS
+
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    oid = venue.orders[0]["id"]
+    real_cancel = venue.cancel
+
+    async def slow_cancel(o, slug):
+        await asyncio.sleep(0.05)      # our limiter wait
+        WIRE_MS.set(3.0)               # what the venue took
+        await real_cancel(o, slug)
+
+    venue.cancel = slow_cancel
+    asyncio.run(app._cancel(oid, "test"))
+    assert app.ack_ms[-1] == pytest.approx(3.0)
+    assert app.cancel_ms[-1] == pytest.approx(3.0)
+
+
 def test_private_down_uses_fast_reconcile_cadence(env):
     clock, venue, books, app = env
 
@@ -1680,3 +1702,40 @@ def test_a_halt_does_not_cancel_a_fresh_flatten_order(tmp_path, monkeypatch):
     frame(books, clock)
     run(app, clock)
     assert venue.orders == []                    # then the halt cancels it
+
+
+def test_fill_pause_keeps_the_filled_side_flat(env):
+    """Whipsaw guard (Gemini round 5): after a bid fill no bid is quoted for fill_pause_s."""
+    clock, venue, books, app = env
+    app.p = replace(app.p, fill_pause_s=15.0)
+    frame(books, clock)
+    run(app, clock)
+    oid = venue.orders[0]["id"]
+    venue.fill(oid)
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.fills and app.fills[0].side == "bid"
+    assert "bid blocked: filled" in (app.decision.reason or "")
+    assert not any(o["intent"] == "ORDER_INTENT_BUY_LONG" for o in venue.orders)
+    clock[0] += 16.0
+    frame(books, clock)
+    run(app, clock)
+    assert "bid blocked" not in (app.decision.reason or "")
+
+
+def test_venue_jump_pauses_both_sides(env):
+    clock, venue, books, app = env
+    app.p = replace(app.p, jump_pause_c=2.0, jump_window_ms=300.0, jump_pause_s=15.0)
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders
+    clock[0] += 0.2
+    frame(books, clock, bid=0.71, ask=0.72)            # 3c jump within 300 ms
+    run(app, clock)
+    assert app.decision.reason.startswith("venue jump pause")
+    assert venue.orders == []
+    clock[0] += 16.0
+    frame(books, clock, bid=0.71, ask=0.72)
+    run(app, clock)
+    assert not (app.decision.reason or "").startswith("venue jump pause")

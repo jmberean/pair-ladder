@@ -55,12 +55,14 @@ import asyncio
 import contextlib
 import json
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from ledger.fees import us_taker_fee
 from recorder.us_stream import parse_book, parse_trade, settlement_row
+from strategy.live.cash import position_flow
 from venues.pm_us.books import Book, VenueBooks
 from venues.pm_us.client import ApiError, CallLog, CancelLaneLimiter, UsClient
 from venues.pm_us.orders import up_price
@@ -180,6 +182,10 @@ class PaperClient:
         self.log = CallLog()
         self._cash = float(start_cash)
         self._n = 0
+        # Order ids carry a per-session tag: the paper ledger persists across runs, and ids
+        # that restarted at paper-1 collided with earlier runs' fills (Dec 7 paper runs:
+        # "fill paper-21:1 is recorded with other terms", the fill left unbooked).
+        self._tag = uuid.uuid4().hex[:8]
         self._orders: dict[str, _Order] = {}      # every order this run
         self._open: dict[str, _Order] = {}        # resting now
         self._mkts: dict[str, _Market] = {}
@@ -333,7 +339,8 @@ class PaperClient:
         if r.post_only and self._crosses(m, r.side, r.up):
             raise self._reject(400, POST_ONLY_CROSS, "/v1/orders")
         self._n += 1
-        o = _Order(id=f"paper-{self._n}", slug=req["marketSlug"], intent=r.intent, side=r.side,
+        o = _Order(id=f"paper-{self._tag}-{self._n}", slug=req["marketSlug"], intent=r.intent,
+                   side=r.side,
                    px=_key(r.up), price_value=f"{r.venue_px:.2f}", qty=r.qty, leaves=r.qty,
                    tif=r.tif, good_till=r.good_till, gtt=r.gtt, post_only=r.post_only)
         self._orders[o.id] = o
@@ -464,7 +471,8 @@ class PaperClient:
     def _fill(self, o: _Order, qty: float, px: float, now: float, *, taker: bool) -> None:
         o.leaves -= qty
         o.cum += qty
-        flow = _fill_flow(o.intent, px, qty)
+        # the venue nets opposite positions: a buy while short releases margin (Dec 7 live)
+        flow = position_flow(self._pos.get(o.slug, 0.0), o.side, px, qty)
         self._cash += flow
         fee = 0.0
         if taker:
