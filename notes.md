@@ -6,6 +6,39 @@ date and a pointer to the evidence. When an entry turns out wrong, strike it thr
 say what replaced it. Longer write-ups live in `docs/results/`; the plan's status table
 tracks state, this file tracks knowledge.
 
+## Handoff (2026-12-07, ~17:30 UTC, second session)
+
+**Done this session (uncommitted on `pre-pilot-audit`):** K7 times the venue wire only;
+moneyness band float-edge fix and 2c keep hysteresis (`band_hysteresis = 0.02`); paper order
+ids unique per session; `analytics/tape.py`, `analytics/leadlag.py`, `analytics/fair_filter.py`
+with tests. Results: Polymarket's book leads all our feeds (fastest single book by ~100 to 200 ms,
+the median nowcast by 0.5 s+), venue-only moves don't revert, so deep quotes on BTC 5m are
+filled by information (`docs/results/leadlag_fair_filter_20261207.md`). ETH/SOL/XRP books are
+thin and wide with flow: the leading candidate (round 4 in
+`docs/results/gemini_review_assessment_20261207.md`). 789 unit tests and 71 fault drills pass.
+
+**Update ~19:20 UTC:** pilot ran twice (rows below); both stops were K11 false trips from venue
+netting, now fixed (`position_flow`). Gemini round 5 moved the alt plan: census on recorded-book
+days only (~5 days, decide around Dec 11 to 12), record each alt's spot first. Next: restart
+`record-signals` to pick up ETH/SOL/XRP; a short live run to confirm the netting fix; a census
+mode that drops tick-rule sides; daily census reruns as Time & Sales files land (~23:30 UTC).
+
+**Next, in order (as written at 17:30).**
+1. Pilot run (operator launches in a terminal, nothing else using the API from this IP):
+   `caffeinate -dims uv run pl us-live --live --duration 3600 --ui-port 8765 --flatten-on-stop`
+   then `uv run python scripts/collect_run.py` and add the row below from `report.txt`.
+   What to check against runs 3 and 4: cancels by reason (band cancels should fall from ~1/3);
+   K7 trips (should be ~0, ack stats now venue-only, `wait_ms` logged on placed/canceled);
+   quote life and req/s; fills, 5 s and 30 s markouts, cancel races; and whether each fill
+   came within ~2 s of a 2c venue jump (`analytics/leadlag.find_jumps` on the run's window).
+2. Resume the alt census (settle fetch was stopped at ETH Nov 24 to free the IP; idempotent):
+   `uv run pl us-settle --start 2026-11-22 --end 2026-12-06 --products eth-5m,sol-5m,xrp-5m --rps 4`
+   then `uv run pl us-census --product eth-5m --start 2026-11-22T00:00 --end 2026-12-07T00:00`
+   (and sol-5m, xrp-5m). Sides before Dec 6 are tick-rule (77%, known bias).
+3. Decisions for the user: adopt Gemini's 14-day stop clock for BTC 5m (gate 1, a free feed that
+   beats our cancel to a venue jump, already fails); buy CME BTC futures history (a few dollars)
+   for the last feed-rescue check; commit and push the branch.
+
 ## Handoff (2026-12-07, ~16:40 UTC)
 
 **Where we are.** Four short live pilot runs today on BTC 5m under the $10 guard: 12 fills, P&L
@@ -23,13 +56,18 @@ and 71 fault drills pass.
    `python3 -u ops/watch/watch_rate.py` (requests/s per minute, any 429). After it:
    `uv run python scripts/collect_run.py`, read `data/live_us/runs/live/<run>/report.txt`, add
    the row below.
-2. Small fixes queued (none started): K7 should time the venue only, not our rate-limiter wait
-   (it read 253 ms p95 while the venue answered in ~68 ms); the dashboard's old "Session P&L"
+2. Small fixes queued: ~~K7 should time the venue only~~ (done Dec 7: wire time from the
+   client, limiter wait logged as `wait_ms`); the dashboard's old "Session P&L"
    marks a position with no mid at 0 (use the Portfolio strip's marking); K3 trips several times
    a run (in-process nowcast residual 0.8 to 0.9 bp vs 0.67 bp in research): find out why.
 3. Decision for the operator: raise K12 from 5 ms to ~20 ms (plan parameter; acks are ~65 ms).
-4. An external LLM review prompt is in `docs/prompts/pair_ladder_review_prompt.md` (the user is
-   sending it). Weigh its suggestions against the 1-hour run before changing strategy settings.
+4. Tape studies (Dec 7): Polymarket leads all our feeds by 0.5 to 1.5 s and venue-only moves do
+   not revert (`docs/results/leadlag_fair_filter_20261207.md`): the overshoot idea is dead and
+   the strongest evidence yet against quoting from our feeds. Round 4 to Gemini drafted.
+   Gemini's review came back (`gemini_resp.md`); verdict per item in
+   `docs/results/gemini_review_assessment_20261207.md`. Its main premise (we join a 450-deep
+   touch) is wrong: we rest 2 to 3 ticks back. Accepted items become offline tests on recorded
+   data; nothing changes live settings until one passes.
 5. Push the branch and open a PR when the user asks.
 
 **How the user wants to work.** Short prose updates like a colleague in a meeting (global
@@ -44,12 +82,15 @@ Updated after every run from its `report.txt` (`scripts/collect_run.py`). The fi
 the running total for live; the run tables keep one row per run, newest first. Gate
 thresholds are in `scripts/pilot_report.py`; at pilot sizes most read `insufficient-n`.
 
-**Live totals (as of 2026-12-07, 4 runs):** 196 quotes placed, 12 fills (incl. 1 recovered by
-K9 and 1 operator flatten), P&L -$0.18, cash $34.8236, 0 rejects, 0 post-only rejects, 0 429s
-since the rate fix. Halts: K9 once (cancel-all bug, fixed), K11 once (short margin, fixed).
+**Live totals (as of 2026-12-07, 6 runs):** 408 quotes placed, 71 fills (incl. 1 recovered by
+K9 and 2 operator flattens), venue cash $34.4736 (-$0.54 since the first run's $35.0136), 0
+rejects, 0 post-only rejects, 0 429s since the rate fix. Halts: K9 once (cancel-all bug,
+fixed), K11 three times (short margin, then venue netting twice; both fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261207T174826Z-19848` | band fix, dirty | 4.5 | 31 | 12 | 21% | - | 69 / 84 | - | +$0.28 cash | dashboard stop; K11 latched 17:51:50 (venue netting, fixed) |
+| `20261207T172759Z-18009` | band + K7 fix, dirty | 18 | 181 | 47 (incl. flatten) | 23% | - | 69 / 91 | - | -$0.63 cash (app -$0.32) | Ctrl-C + flatten; K11 latched 17:45:21 (venue netting, fixed). 5 s markout +1.0c [0.7, 1.5], 30 s -5.7c [-11.7, +3.2]; one whipsaw window -$1.22 |
 | `20261207T161708Z-8647` | `748c565` | 7.6 | 66 | 7 (incl. flatten) | 15% | 1.0 s | 63 / 85 | 1.1 avg, 2.7 peak 60 s | -$0.19 | Ctrl-C; K11 latched 16:22 (short margin) |
 | `20261207T153637Z-2854` | `8066cdb` | 15 | 48 | 4 + 1 ghost | 9% | 2.5 s | 71 / 92 | 0.55 avg, 2.4 peak 60 s | +$0.01 | duration; K9 latched 15:46:51 |
 | `20261207T151459Z-356` | `4d97414` | 3.6 | 82 | 0 | 14% | 0.33 s | 75 / 110 | 2.4 avg, 5.7 peak 60 s | $0.00 | kill file (429s, K7/K8) |
@@ -57,11 +98,25 @@ since the rate fix. Halts: K9 once (cancel-all bug, fixed), K11 once (short marg
 
 | Run (paper) | Code | Min | Placed | Fills | Uptime | Quote life p50 | 5 s markout c | Net c/contract | P&L | Note |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261207T164228Z-13124` | K7 wire-time change | 4 | 20 | 4 | - | - | - | - | +$0.18 app | smoke: clean for K7; 1 fill unbooked (paper id collision, fixed) |
 | `20261207T160827Z-7706` | `5bc99f8` | 4 | 6 | 2 | - | - | - | - | - | smoke: clean, flat at stop |
 | `20261207T160030Z-6669` | `1310211` | 4 | - | 2 | - | - | - | - | - | smoke: spurious late_fill (fixed) |
 | `20261207T152043Z-1421` | `f620d03` | 10 | 166 | 20 (19 ct) | 29% | 1.06 s | +2.2 [1.9, 2.6] | +2.9 [1.2, 5.9] | +$0.55 app | 2 windows; paper fills optimistic |
 
 ## Polymarket US venue (seen on the wire)
+
+- **2026-12-07 · The venue nets opposite positions in a market, releasing short margin.** A bid
+  (BUY_LONG) that fills while we are short moves `currentBalance` by -p and releases $1 of
+  `marginRequirement` per contract, so cash moves +(1 - p), not -p; likewise an ask that fills
+  while long is +p. Both K11 latches on Dec 7 were this (runs `20261207T172759Z-18009`: short 1,
+  bid filled at 0.79, margin 1 to 0; `20261207T174826Z-19848`: short 2, bid at 0.10, margin 2 to
+  1), each exactly +1.00. Fixed: fill cash flows follow the position before the fill
+  (`position_flow` in `strategy/live/cash.py`; the paper venue nets the same way; a bust
+  reverses exactly the flow its fill booked). Gemini round 1 flagged netting (item 9.4).
+- ~~2026-12-07 · The venue credits a settlement before our lookup books it (K11 on run
+  `20261207T172759Z-18009`).~~ Wrong: that trip was netting (above); the settlement 280 ms
+  later was a coincidence. The cash model still accepts a payout of an ended, unbooked window as
+  pending (harmless; the case itself is unverified).
 
 - **2026-12-07 · A short is booked as a sale plus margin.** BUY_SHORT at 0.21 credited +0.21 to
   `currentBalance` and set `marginRequirement` to 1.00; `buyingPower` = balance - margin.
@@ -108,6 +163,103 @@ since the rate fix. Halts: K9 once (cancel-all bug, fixed), K11 once (short marg
 
 ## Our app (lessons from runs)
 
+- **2026-12-07 · Alt books move several cents a second; BTC-style jump pauses fire nonstop.** On
+  XRP/ETH/SOL 5m in band, a 2c move within 300 ms is 15% of frames, the median 10 s mid range
+  ~10c (p99 6c and ~40c). One maker quotes ~20 contracts a level and reprices with spot; 0.5-
+  contract dust sometimes sets the touch. Gemini's 2c/8c pauses held the first paper runs
+  ~always; reset to 6c/300 ms and 40c/10 s.
+- **2026-12-07 · Alt mode built (user-approved ETH/SOL/XRP 5m test, paper first, $10 cap).**
+  `pl us-paper|us-live --asset xrp|eth|sol`: `[live_alt]` on top of `[live]`, the coin's
+  Coinbase ticker as the index feed (`strategy/live/spot_feed.py`; heartbeats keep a quiet coin
+  fresh; residuals zero so K3 cannot trip; K match off: Coinbase K is within ~1.4 bp of the
+  venue's on XRP), join the touch (h = 1 tick), out of the last 60 s, 15 s same-side pause
+  after a fill, 15 s both-sides pause after a 2c/300 ms venue jump or an 8c/10 s range, q_max 5.
+  Guard allows the alt prefixes. BTC params unchanged. Not built: Crypto.com alt books, the
+  BTC-jump cross trigger, a per-contract skew.
+
+- **2026-12-07 · The venue's lead is real but smaller than first measured; our median nowcast is
+  slow.** Receive lag is small (Coinbase 9 ms p50, Polymarket books 45 ms p50) and the lead
+  survives on exchange time. But the Coinbase ticker updates only on trades (~140 ms) and BIP
+  every ~500 ms, and the 7-exchange median lags its fastest member. Share of a 2.35c venue jump
+  shown at t0 by each exchange's own book mid: Crypto.com 55%, Coinbase 36%, Gemini 31%, Kraken
+  23%, Bitstamp 20%, Bullish 12%. At -100 ms the best is 22%: no free feed we have can beat our
+  ~65 ms cancel to a venue jump. `docs/results/gemini_review_assessment_20261207.md` round 4
+- **2026-12-07 · Touch makers earn ~+1 to +2c against stream-visible flow on every 5m product, and
+  hold it at 30 s** (screen, not a gate: `scripts/stream_maker_screen.py`, stream prints with
+  taker sides, books era Dec 6 18:50 to Dec 7 ~19:30, ~138 windows per 5m product; markouts on
+  the book mid, window-clustered). 30 s markout: BTC 5m +1.11c [+0.48, +1.82], ETH 5m +1.21c
+  [+0.07, +2.44], XRP 5m +1.69c [+0.12, +3.15], SOL 5m +2.05c [-0.04, +4.49]; ETH 15m -0.57c.
+  The stream misses 45 to 85% of alt volume (likely the informed fills), so this overstates the
+  edge. Reading: the edge belongs to whoever sits at the front of the touch; on BTC that is never
+  us (we rest 2 to 3 ticks back and fill on informed moves), on the thin alt books it could be.
+  The exact-sides census (`pl us-census --sides exact`, Dec 6 evening): XRP 5m +3.3c [-1.8,
+  +8.3], ETH 5m -1.7c [-7.1, +4.2], ETH 15m -6.8c [-14.6, +3.5].
+- **2026-12-07 · Alt census first look is inconclusive** (Dec 6 18:50 to 24:00 only, books
+  recorded; `reports/census_*_dec6_7.json`): target band ETH 5m -0.95c [-5.0, +2.5], ETH 15m
+  -3.96c [-8.8, +0.3] (30 s markout -4.0c [-7.0, -1.1]), XRP 5m +1.68c [-2.0, +5.4]. The tick
+  rule still sided 32 to 57% of contracts at 56 to 70% accuracy; per Gemini round 5 the decision
+  waits for ~5 days of books with quote-rule and stream sides only. Coinbase ETH/SOL/XRP-USD
+  added to `[signals]` (recorder restart needed).
+- **2026-12-07 · ETH, SOL and XRP books are thin and wide, with flow.** In band: median spread 2c,
+  2 to 12 contracts at the touch, 180 to 1,000 contracts printed per window (BTC 5m: 1c, ~81 at
+  the touch, ~22,000 per window). A 1-contract maker could sit at the front there. Edge unknown
+  until the E2 census runs on them. BTC 5m itself is less saturated than assumed (touch open
+  52% of in-band time).
+- **2026-12-07 · No venue-only reversion; a lagged-mid fair value helps only through spot.** A
+  complementary filter (fair follows the nowcast at once, the venue mid with tau = 2 to 4 s)
+  beats today's tau = 0 by ~2% MSE on the spot-hedged mid 30 s ahead, but only with a 3c clamp,
+  and a venue-only EWMA is worse at every tau. Small refinement, not a priority.
+  `docs/results/leadlag_fair_filter_20261207.md`
+- **2026-12-07 · Polymarket's BTC 5m book leads all our feeds by ~0.5 to 1.5 s.** Around 683 venue
+  mid jumps of 2c+ within 300 ms (71 clean windows, `analytics/leadlag.py`,
+  `reports/leadlag_20261207.json`): at the jump our feeds show ~23% of it; the 20 ms nowcast,
+  Coinbase spot and the BIP future reach the full 2.35c within 1 to 2 s (nowcast 2.30c at
+  +2 s). "Spot-flat" jumps (n = 93) are the same: feeds reach 60 to 75% within 1 s, then venue
+  and spot drift back together. So venue-only moves are moves we see late, not overshoots, and
+  the overshoot idea is dropped. Our spot-cancel-first protection cannot lead the venue. The
+  model's delta converts spot moves to the venue's size almost exactly (a check on delta).
+- **2026-12-07 · Next two tape studies, decidable on today's 169 windows** (Gemini round 3,
+  vetted in `docs/results/gemini_review_assessment_20261207.md`): (A) does Polymarket's mid lead
+  our fast feeds (nowcast, Coinbase spot, BIP) around 2c jumps? If our feeds catch up after the
+  jump, venue-only moves are a blind spot, not overshoots. (B) Does a fair value that follows
+  spot at once but the venue mid with time constant tau (complementary filter; today's
+  propagation is tau = 0) predict the spot-hedged mid 30 s ahead better than tau = 0? The
+  Keep/Pull deep-arrival rule waits for ~1,000 windows.
+- **2026-12-07 · Our keep rule makes us flee on a drift; we only fill on jumps.** A bid at
+  floor(r - h) is cancelled once r comes within h/2 of it, and with `model_weight = 0` r follows
+  the venue mid, so we leave venue-only overshoots (the fills we want) as fast as spot-driven
+  moves. Candidate: keep through venue-only moves, cancel at once on spot-driven ones (to test
+  on tape). From Gemini round 2, checked in `keep_resting`;
+  `docs/results/gemini_review_assessment_20261207.md`
+- **2026-12-07 · US books cover only 169 BTC 5m windows so far** (recorded since Dec 6). Any
+  tape study of resting depth has that much data until the recorder runs longer; the 4,000+
+  windows are settled records and Time & Sales without books.
+- **2026-12-07 · Our quotes rest 2 to 3 ticks behind the touch, not at it.** On a 1c-spread
+  book r is at mid and h is ~2 to 3c, so `floor(r - h)` is 2 to 3 ticks back (decision rows,
+  runs 3 and 4). The "~450 ahead" is the size at our own level. Fills come when the market
+  travels 2 to 3c to us. `docs/results/gemini_review_assessment_20261207.md`
+- **2026-12-07 · A third of our cancels were the moneyness band toggling** ("outside moneyness
+  band": 10 of 47 cancels in run 3, 23 of 65 in run 4). 15 of 19 band exits in runs 2 to 4 were
+  back to quoting within 10 s. Two causes: a float bug (`abs(0.70 - 0.5)` is
+  0.19999999999999996, so a 0.70 mid was outside the 0.20 edge while 0.30 was inside) and no
+  hysteresis. Fixed: the band test rounds, and resting quotes stay until 0.18..0.42
+  (`band_hysteresis = 0.02`); new quotes still need 0.20..0.40.
+- **2026-12-07 · Paper order ids collided across runs.** They restarted at `paper-1` each run,
+  and the paper ledger persists, so a fill matching an earlier run's id was refused
+  ("recorded with other terms") and left unbooked (runs `20261207T160827Z-7706` and
+  `20261207T164228Z-13124`). Ids now carry a per-session tag. Still open: the paper ledger
+  holds positions in old windows that never settled there (`start_position_mismatch` at start).
+- **2026-12-07 · Decision rows show the book and our orders after acting, not the decision's
+  inputs** (`_write_decision` reads `self.books` and `self.orders` at write time, and rows are
+  deduplicated by signature). A band exit logged with an in-band mid is usually a whipsaw
+  between the decision and the write (paper run `20261207T165150Z-14580`: fair 0.33 at the
+  decision, venue logged 0.29/0.30). Don't infer decision inputs from `venue` or `own`.
+- **2026-12-07 · Band fix checked on paper** (`20261207T165150Z-14580`, 4 min): no ledger errors,
+  7 fills booked; remaining band cancels were genuine moves beyond the 2c margin.
+- **2026-12-07 · K7 now times the venue only.** Its old timer started before the rate limiter
+  released the request (253 ms p95 vs ~68 ms on the wire). The client records each request's
+  wire time; the limiter wait is logged as `wait_ms`.
+
 - **2026-12-07 · First live flatten worked:** FLATTEN under the K11 halt closed a short at 1c in
   under a second (run 4). The halt's per-tick cancel-all would have killed a flatten order
   that did not fill at once; exits now get `exit_cancel_after_s` before a halt cancels them.
@@ -144,6 +296,18 @@ since the rate fix. Halts: K9 once (cancel-all bug, fixed), K11 once (short marg
   once at startup with nothing resting. Expected.
 
 ## Operations
+
+- **2026-12-07 · chrony with default polling let the clock drift ~10 ms in an hour.** Default
+  maxpoll 10 (1024 s); the selected Apple source went 64 min without a sample while `chronyc
+  tracking` still read 0.0005 ms. Five NTP servers agreed on -8 to -10 ms; K12 held the first
+  XRP paper run all along. Fixed in `ops/chrony/chrony.conf` (minpoll 4, maxpoll 6); reinstall
+  with `sudo bash ops/chrony/install.sh`, then `sudo chronyc makestep`. Don't trust
+  `chronyc tracking` alone: compare with `sntp time.apple.com`.
+
+- **2026-12-07 · Most of our ack latency is behind Cloudflare, not our line.** Ping to the edge
+  (EWR) 9 ms, TCP connect 12 ms, an unauthenticated 401 answered at ~58 ms. A VPS near the
+  venue saves maybe 10 to 25 ms of ~65, not the 2 to 3× an external review suggested; measure
+  from a VM before deciding.
 
 - **2026-12-07 · chrony now disciplines the clock** (`ops/chrony/`, launchd daemon at boot,
   macOS network time off). First reading: 0.0002 ms from NTP, Apple's server within 1.4 ms.
