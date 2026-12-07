@@ -12,13 +12,13 @@ Updated after every run from its `report.txt` (`scripts/collect_run.py`). The fi
 the running total for live; the run tables keep one row per run, newest first. Gate
 thresholds are in `scripts/pilot_report.py`; at pilot sizes most read `insufficient-n`.
 
-**Live totals (as of 2026-12-07, 3 runs):** 130 quotes placed, 5 fills (4 booked live, 1
-recovered by K9), 5 contracts, P&L +$0.01, cash $35.0136, 0 rejects, 0 post-only rejects,
-1 position mismatch (K9, cancel-all bug), 0 429s since the rate fix. Next run needs the
-cancel-all fix first.
+**Live totals (as of 2026-12-07, 4 runs):** 196 quotes placed, 12 fills (incl. 1 recovered by
+K9 and 1 operator flatten), P&L -$0.18, cash $34.8236, 0 rejects, 0 post-only rejects, 0 429s
+since the rate fix. Halts: K9 once (cancel-all bug, fixed), K11 once (short margin, fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261207T161708Z-8647` | `748c565` | 7.6 | 66 | 7 (incl. flatten) | 15% | 1.0 s | 63 / 85 | 1.1 avg, 2.7 peak 60 s | -$0.19 | Ctrl-C; K11 latched 16:22 (short margin) |
 | `20261207T153637Z-2854` | `8066cdb` | 15 | 48 | 4 + 1 ghost | 9% | 2.5 s | 71 / 92 | 0.55 avg, 2.4 peak 60 s | +$0.01 | duration; K9 latched 15:46:51 |
 | `20261207T151459Z-356` | `4d97414` | 3.6 | 82 | 0 | 14% | 0.33 s | 75 / 110 | 2.4 avg, 5.7 peak 60 s | $0.00 | kill file (429s, K7/K8) |
 | `20261207T151029Z-99286` | `de5d114` | 1.4 | 0 | 0 | 0% | - | 73 / 95 (checks) | - | $0.00 | Ctrl-C (GTD check bug) |
@@ -30,6 +30,12 @@ cancel-all fix first.
 | `20261207T152043Z-1421` | `f620d03` | 10 | 166 | 20 (19 ct) | 29% | 1.06 s | +2.2 [1.9, 2.6] | +2.9 [1.2, 5.9] | +$0.55 app | 2 windows; paper fills optimistic |
 
 ## Polymarket US venue (seen on the wire)
+
+- **2026-12-07 · A short is booked as a sale plus margin.** BUY_SHORT at 0.21 credited +0.21 to
+  `currentBalance` and set `marginRequirement` to 1.00; `buyingPower` = balance - margin.
+  Closing it (SELL_SHORT at 0.01) released the margin. Our cash is now `currentBalance -
+  marginRequirement`, which moves by -(1 - p) on a short as the models assume. Run
+  `20261207T161708Z-8647` tripped K11 on the old reading (+1.00 unexplained).
 
 - **2026-12-07 · Cancel-all lists orders that already filled.** `POST /v1/orders/open/cancel`
   returned `canceledOrderIds: ["E6831VF055PA"]` 14 ms after that order had filled (private
@@ -69,6 +75,13 @@ cancel-all fix first.
   UTC on Dec 6).
 
 ## Our app (lessons from runs)
+
+- **2026-12-07 · First live flatten worked:** FLATTEN under the K11 halt closed a short at 1c in
+  under a second (run 4). The halt's per-tick cancel-all would have killed a flatten order
+  that did not fill at once; exits now get `exit_cancel_after_s` before a halt cancels them.
+- **2026-12-07 · Adverse selection shows in the 16:20 window of run 4:** in a falling market we
+  bought at 69c, sold at 23c, bought at 19c, sold at 14c (-51c before the short). 5 s
+  markout over the run -4.6c per contract. Too few fills to conclude; the main thing to watch.
 
 - **2026-12-07 · Paper smoke runs catch what unit fakes miss.** The 4-minute paper run with
   `--flatten-on-stop` (`20261207T160030Z-6669`) showed booked fills being re-reported as

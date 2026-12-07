@@ -356,3 +356,16 @@ def test_top_of_book_and_account():
     pos = {"a": {"netPositionDecimal": "-2"}, "b": {"netPositionDecimal": "0"},
            "c": {"netPositionDecimal": "3", "expired": True}}
     assert net_up(pos) == {"a": -2.0}
+
+
+def test_usd_cash_nets_the_short_margin_requirement():
+    """Live run 20261207T161708Z-8647: a BUY_SHORT at 0.21 credited +0.21 to currentBalance
+    and booked a 1.00 marginRequirement; net cash fell 0.79, as our models assume."""
+    from venues.pm_us.account import usd_cash
+    before = [{"currency": "USD", "currentBalance": 34.6236, "marginRequirement": 0,
+               "buyingPower": 34.6236}]
+    after = [{"currency": "USD", "currentBalance": 34.8336, "marginRequirement": 1,
+              "buyingPower": 33.8336}]
+    assert usd_cash(after) - usd_cash(before) == pytest.approx(-0.79)
+    assert usd_cash(after) == pytest.approx(after[0]["buyingPower"])
+    assert usd_cash([{"currency": "USD", "currentBalance": 25.0}]) == 25.0   # field absent

@@ -1661,3 +1661,22 @@ def test_a_booked_fill_on_a_dropped_order_is_not_reported_again_as_late(tmp_path
     frame(books, clock)
     run(app, clock)
     assert "late_fill" not in logged and app.stats["fills"] == 1
+
+
+def test_a_halt_does_not_cancel_a_fresh_flatten_order(tmp_path, monkeypatch):
+    """Live run 4: FLATTEN under a K11 halt; the halt's cancel-all ran every tick. A flatten
+    order that does not fill at once must get exit_cancel_after_s before the halt cancels it."""
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    venue.bid = 0.70                             # our sell at the book's 0.74 will rest
+    app.switches.latch("k11_balance", clock[0], "test")
+    asyncio.run(app._flatten(app.window, "test"))
+    exit_ids = [o.id for o in app.orders.values() if o.exit]
+    assert len(exit_ids) == 1 and len(venue.orders) == 1
+    clock[0] += 0.2
+    frame(books, clock)
+    run(app, clock)
+    assert [o["id"] for o in venue.orders] == exit_ids   # still resting under the halt
+    clock[0] += app.p.exit_cancel_after_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders == []                    # then the halt cancels it

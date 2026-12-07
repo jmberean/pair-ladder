@@ -1915,6 +1915,12 @@ class LiveApp:
         if halts := self.switches.halt_reasons():
             d = Decision(reason="halted: " + "; ".join(halts), halt="; ".join(halts))
             self.decision = d
+            if any(o.exit and o.slug == w.slug and now - o.t < self.p.exit_cancel_after_s
+                   for o in self.orders.values()):
+                # A risk-reducing exit (an operator flatten under a halt, Dec 7 live run 4) gets
+                # its exit_cancel_after_s before the halt's cancel-all; nothing else rests.
+                self._research(self._record, w, now, d)
+                return
             await self._act(w, now, d)
             self._research(self._record, w, now, d)
             return
