@@ -116,6 +116,10 @@ TERMINAL_STATES = ("FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED")
 # Orders taken off tracking stay known this long, so a fill reported after the drop (a private
 # frame that trails a cancel, as on Dec 7 live run 3) is still booked.
 DROPPED_KEEP_S = 30.0
+# Exit reasons after which `--flatten-on-stop` may flatten: the operator's or the clock's, never
+# a crash, a capture failure, an unknown order state, a failed venue check or the kill file.
+# The kill file is the emergency stop: it never trades.
+ORDERLY_STOPS = ("interrupted (Ctrl-C)", "stop requested (dashboard)", "duration reached")
 RECON_READS = 3      # reads per reconcile before a gap or balance change is acted on (B4, B6)
 SETTLE_RETRY_MAX_S = 240.0   # a failing settlement lookup backs off up to this (B7)
 
@@ -271,6 +275,11 @@ class LiveApp:
         self.manual_pause = False
         self.cancel_request = False
         self.stop_request = False
+        # Operator flatten (dashboard FLATTEN; `--flatten-on-stop` at an orderly stop): one
+        # taker order at the touch closes the window's position, then quoting stays paused.
+        self.flatten_request = False
+        self.flatten_on_stop = False
+        self.flatten_result: dict | None = None
         self._last_reconcile = -math.inf
         self._last_pos_reconcile = -math.inf
         self._last_balance = -math.inf
@@ -1702,6 +1711,71 @@ class LiveApp:
                          n=len(ids))
         await self._cancel_all(w.slug, why)
 
+    # ---- operator flatten -------------------------------------------------------------------
+    async def _flatten(self, w: Window, why: str) -> dict:
+        """Close this window's position with one taker order at the touch, on the operator's word
+        (dashboard FLATTEN, or `--flatten-on-stop` at an orderly stop). Quoting is paused first
+        and stays paused. Refuses, and says why, unless the position is freshly reconciled
+        (no K9 freeze, no unknown create, every order settled) and the book is live and open:
+        a halt is exactly when the position or the book may be wrong, so halts never flatten
+        by themselves. The order goes through the guard like any other; its limit is the touch
+        seen now, so it fills at that price or better, or not at all (the remainder is
+        cancelled within exit_cancel_after_s by the loop, or by the shutdown's cancel-all)."""
+        now = time.time()
+        res: dict = {"t": round(now, 3), "why": why, "slug": w.slug, "ok": False}
+        self.flatten_result = res
+        self.manual_pause = True
+        try:
+            await self._cancel_all(w.slug, f"flatten: {why}")
+            await asyncio.wait_for(self._reconcile(w, time.time(), force_positions=True),
+                                   timeout=self.p.reconcile_deadline_s)
+        except Exception as e:
+            res["refused"] = f"reconcile failed: {type(e).__name__}"
+            self.log("flatten", **res)
+            return res
+        now = time.time()
+        q = self.q.get(w.slug, 0.0)
+        res["q"] = q
+        refused = None
+        if self.recon_mismatch is not None or self.switches.active(K9):
+            refused = "reconciliation freeze (K9): position not trusted"
+        elif self._unknown_state is not None:
+            refused = "a create's outcome is unknown"
+        elif any(o.slug == w.slug for o in self.orders.values()):
+            refused = "orders still settling after the cancel; try again"
+        elif abs(q) < 1e-9:
+            res["ok"], res["result"] = True, "already flat"
+        elif w.end - now < 1.0:
+            refused = "window closing"
+        elif bad := self.books.staleness(w.slug, now, self.p.book_stale_s,
+                                         self.p.print_without_book_s):
+            refused = f"book not usable: {bad}"
+        if refused is not None or res["ok"]:
+            if refused is not None:
+                res["refused"] = refused
+            self.log("flatten", **res)
+            return res
+        book = self.books.get(w.slug)
+        side = "ask" if q > 0 else "bid"   # sell Up to close a long, buy Up to close a short
+        px = book.bid if q > 0 else book.ask
+        if px is None:
+            res["refused"] = "no touch to trade against"
+            self.log("flatten", **res)
+            return res
+        res.update(side=side, price=px, qty=abs(q))
+        n0 = self.attempts
+        await self._place(w, Want(side, px, abs(q)), book.mid if book.mid is not None else px,
+                          exit=True)
+        sent = self.attempts > n0
+        resting = any(o.exit and o.slug == w.slug for o in self.orders.values())
+        flat = abs(self.q.get(w.slug, 0.0)) < 1e-9
+        res["ok"] = sent and (resting or flat)
+        res["result"] = ("sent" if res["ok"]
+                         else "not sent (see guard_blocked, rejected or order_skipped)")
+        self.stats["flattens"] = self.stats.get("flattens", 0) + 1
+        self.log("flatten", **res)
+        return res
+
     # ---- venue checks ----------------------------------------------------------------------
     async def _venue_checks(self, w: Window, now: float) -> str | None:
         """Run the pending checks when the book allows; a reason to wait, or None."""
@@ -1772,6 +1846,7 @@ class LiveApp:
 
     async def _checks_failed(self, w: Window, why: str) -> str:
         await self._checks_cleanup(w)
+        self.exit_reason = self.exit_reason or f"venue check failed: {why}"
         self.stop_request = True
         self.log("stop_requested", why=f"venue check: {why}")
         return f"stopped: {why}"
@@ -1830,6 +1905,9 @@ class LiveApp:
         if self.cancel_request:
             self.cancel_request = False
             await self._stage("cancel", self._cancel_all, w.slug, "operator cancel-all")
+        if self.flatten_request:
+            self.flatten_request = False
+            await self._stage("flatten", self._flatten, w, "operator (dashboard)")
         if halts := self.switches.halt_reasons():
             d = Decision(reason="halted: " + "; ".join(halts), halt="; ".join(halts))
             self.decision = d
@@ -2580,6 +2658,14 @@ class LiveApp:
     async def _shutdown(self, tasks: list, error: str | None) -> None:
         """Every exit path: cancel all, reconcile final fills, check that nothing is left,
         stop the streams, and write the summary. Nothing here may raise past the caller's exit."""
+        orderly = str(self.exit_reason or "").startswith(ORDERLY_STOPS)
+        if self.flatten_on_stop and orderly and self.window is not None:
+            try:
+                await asyncio.wait_for(self._flatten(self.window, f"on stop: {self.exit_reason}"),
+                                       timeout=2 * self.p.reconcile_deadline_s)
+            except Exception as e:
+                self._log_safely("flatten", why="on stop", ok=False,
+                                 refused=f"failed: {type(e).__name__}")
         for slug in {o.slug for o in self.orders.values()} | (
                 {self.window.slug} if self.window else set()):
             try:
@@ -2739,6 +2825,7 @@ class LiveApp:
                        for o in self.orders.values()],
             "position": q, "cash": self.cash, "cash0": self.cash0, "pnl": pnl,
             "portfolio": pf,
+            "flatten": self.flatten_result, "flatten_on_stop": self.flatten_on_stop,
             "loss_used": loss_used, "loss_cap": self.g.caps.max_loss_usd,
             "window_loss": None if w is None else round(self.window_loss(w.slug), 4),
             "loss_limits": {"window": self.p.l_w_usd, "day": self.p.l_d_usd},

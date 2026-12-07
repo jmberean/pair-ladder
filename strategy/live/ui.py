@@ -6,6 +6,7 @@ POST /api/stop          stop: cancel every order and end the run
 POST /api/pause         stop quoting (resting quotes are cancelled), keep running
 POST /api/resume        quote again
 POST /api/cancel        cancel all resting orders now
+POST /api/flatten       cancel all, pause, and close the window's position at the touch
 POST /api/approve-rule  approve the latched rule pause (kill switch 4) by adopting the live
                         rules. JSON body: {"regime_id": "<the live regime shown on the page>",
                         "note": "..."}; refused if the live rules are no longer that regime.
@@ -200,6 +201,9 @@ class Dashboard:
         elif path == "/api/cancel":
             a.cancel_request = True
             a.log("operator", action="cancel_all")
+        elif path == "/api/flatten":
+            a.flatten_request = True
+            a.log("operator", action="flatten")
         else:
             return {"ok": False, "error": "unknown action"}
         return {"ok": True}

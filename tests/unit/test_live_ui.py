@@ -559,3 +559,15 @@ def test_state_passes_the_portfolio_view_through():
         pf = json.loads(body)["portfolio"]
         assert pf["total"] == 1.5 and pf["since"] == "2026-12-06" and pf["stale"] is True
     serve(PortfolioApp(), check)
+
+
+def test_flatten_button_needs_the_token_and_sets_the_request():
+    async def check(ui, port):
+        app = ui.app
+        code, _ = await _req(port, "POST", "/api/flatten")          # no token
+        assert code == 403 and not getattr(app, "flatten_request", False)
+        code, body = await _req(port, "POST", "/api/flatten", ui.token)
+        assert code == 200 and app.flatten_request and json.loads(body)["ok"]
+        code, page = await _req(port, "GET", "/")
+        assert b'id="btnFlatten"' in page and b"/api/flatten" in page
+    serve(FakeApp(), check)

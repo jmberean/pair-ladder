@@ -68,9 +68,11 @@ cancel-all fix first.
 
 ## Our app (lessons from runs)
 
-- **2026-12-07 · Stop and cancel-all leave positions open** to settle (by design, so a halt
-  never trades on a doubtful position or book). Operator-initiated flatten (dashboard button,
-  opt-in on stop) is being added.
+- **2026-12-07 · Stops and halts leave positions open to settle; the operator can flatten.**
+  Halts never trade (K9, stale book and rate limits are when the position or book is in
+  doubt). Dashboard FLATTEN and `--flatten-on-stop` (Ctrl-C, STOP, duration; never the kill
+  file or a crash) send one taker order at the touch after a fresh reconcile, and refuse
+  otherwise.
 - **2026-12-07 · K7 may be counting our own rate-limiter wait** as venue latency (it read 253 ms
   p95 while the venue answered in ~68 ms). To check.
 - **2026-12-07 · With the rate fixes, quotes live ~2.5 s and the account ran at 0.55 req/s

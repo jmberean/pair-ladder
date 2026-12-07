@@ -734,6 +734,7 @@ def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
             app = LiveApp(client, guard, p, cfg["us"]["short_price_convention"], capture,
                           feed, books, stream, ledger=ledger, capture=capture, private=private,
                           run_info=run_info, anchor=anchor)
+            app.flatten_on_stop = bool(getattr(a, "flatten_on_stop", False))
             holder["app"] = app
             return await _serve_app(
                 app, a.ui_port, run_id=run_id, run_dir=live_dir,
@@ -824,6 +825,7 @@ def cmd_us_paper(a: argparse.Namespace, cfg: dict) -> int:
             ledger = Ledger(Path(cfg["data_root"]) / "ledger", environment="paper")
             app = LiveApp(paper, guard, p, conv, capture, feed, books, stream, ledger=ledger,
                           capture=capture, run_info=run_info, anchor=anchor, environment="paper")
+            app.flatten_on_stop = bool(getattr(a, "flatten_on_stop", False))
             holder["app"] = app
             return await _serve_app(
                 app, a.ui_port, run_id=run_id, run_dir=paper_dir,
@@ -1513,6 +1515,10 @@ def build_parser() -> argparse.ArgumentParser:
     ul.add_argument("--duration", type=float, help="seconds to run (default: until stopped)")
     ul.add_argument("--ui-port", type=int, default=8765)
     ul.add_argument("--no-browser", action="store_true", help="do not open the dashboard")
+    ul.add_argument("--flatten-on-stop", action="store_true",
+                    help="at Ctrl-C, dashboard STOP or --duration, close the window's position "
+                         "at the touch before the final cancel (never on a crash, a failed "
+                         "check or the kill file)")
     ul.add_argument("--skip-doc-check", action="store_true",
                     help="start without the venue docs and notices pre-flight (plan 7.2)")
     ul.add_argument("-v", "--verbose", action="store_true")
@@ -1529,6 +1535,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="short price convention of the paper venue, used only while "
                           "[us] short_price_convention is unverified")
     up_.add_argument("--no-browser", action="store_true", help="do not open the dashboard")
+    up_.add_argument("--flatten-on-stop", action="store_true",
+                     help="as for us-live: close the window's position at an orderly stop")
     up_.add_argument("-v", "--verbose", action="store_true")
     cd = sub.add_parser("check-docs",
                         help="venue docs and notices check (plan 7.2); exit 1 on change")

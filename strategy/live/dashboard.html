@@ -112,6 +112,7 @@
   <div id="clock" class="clock"></div>
   <button class="ghost" id="btnPause">Pause</button>
   <button class="ghost" id="btnCancel">Cancel all</button>
+  <button class="ghost" id="btnFlatten" title="Cancel all, pause, and close this window's position at the touch">Flatten</button>
   <button class="stop" id="btnStop">■ Stop</button>
 </header>
 <main>
@@ -190,6 +191,10 @@ $("btnStop").onclick = async () => {
   await post("/api/stop"); $("btnStop").disabled = true; $("btnStop").textContent = "stopping…";
 };
 $("btnCancel").onclick = () => post("/api/cancel");
+$("btnFlatten").onclick = async () => {
+  if (!confirm("FLATTEN? Cancels every order, pauses quoting, and closes this window's position with one taker order at the touch.")) return;
+  await post("/api/flatten");
+};
 $("btnPause").onclick = () => post(last && last.manual_pause ? "/api/resume" : "/api/pause");
 
 function sign(el, v) { el.classList.toggle("pos", v > 0); el.classList.toggle("neg", v < 0); }
@@ -209,6 +214,11 @@ function render(s) {
   $("why").textContent = s.reason ? "▸ " + s.reason : (quoting ? "▸ all checks pass" : "");
   $("clock").textContent = tm(s.now) + " UTC · up " + Math.floor(s.uptime_s / 60) + "m";
   $("btnPause").textContent = s.manual_pause ? "Resume" : "Pause";
+  if (s.flatten) {
+    const f = s.flatten;
+    $("btnFlatten").title = "last flatten " + tm(f.t) + ": " +
+      (f.refused ? "refused, " + f.refused : (f.result || (f.ok ? "ok" : "failed")));
+  }
 
   $("pnl").textContent = usd(s.pnl); sign($("pnl"), s.pnl || 0);
   $("pos").textContent = fmt(s.position, 2);

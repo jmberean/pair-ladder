@@ -147,6 +147,13 @@ errors per minute); fills rare on a $10 pilot.
 3. **Kill file**: `touch data/live_us/KILL`. The next loop cancels and stops. Remove the file
    to start a later run.
 4. **Dashboard CANCEL ALL or PAUSE** keep the process running; use them to act without stopping.
+5. **Positions.** Every stop and halt cancels orders but leaves the position to settle with its
+   window (at most 5 minutes; the guard already counts it at its worst case). To close it
+   instead: the dashboard **FLATTEN** button (cancel all, pause, one taker order at the touch for
+   the whole position), or start the run with `--flatten-on-stop` to do the same at Ctrl-C,
+   dashboard STOP or `--duration`. Flatten refuses, and says why in the button's tooltip and the
+   `flatten` event, under a K9 freeze, an unknown create, orders still settling, a stale or
+   closed book, or under 1 s left. The kill file never flattens: it is the emergency stop.
 
 If the run ends without a summary (the process was killed, or the summary write failed),
 open the Polymarket US app and cancel every resting order, then check the last

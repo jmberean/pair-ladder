@@ -1539,3 +1539,95 @@ def test_k9_ghost_covers_dropped_orders_so_a_late_report_is_not_booked_twice(
     frame(books, clock)
     run(app, clock)
     assert app.stats["fills"] == 1 and app.q[SLUG] == 1.0
+
+
+# ---- operator flatten (dashboard FLATTEN, --flatten-on-stop) ------------------------------------
+def _long_one(tmp_path, monkeypatch, conv="unverified"):
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    venue, books, app = make_app(tmp_path, clock, config_conv=conv)
+    app.feed.level = K * (1 + 7e-4)
+    frame(books, clock)
+    run(app, clock)
+    venue.fill(venue.orders[0]["id"])        # our bid fills: long 1 Up
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.q[SLUG] == 1.0
+    return clock, venue, books, app
+
+
+def test_flatten_closes_a_long_at_the_bid_with_one_taker_order_and_pauses(tmp_path, monkeypatch):
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    n = len(venue.created)
+    app.flatten_request = True
+    clock[0] += 0.1
+    frame(books, clock)
+    run(app, clock)
+    sent = venue.created[n:]
+    assert len(sent) == 1
+    req = sent[0]
+    assert req["intent"] == "ORDER_INTENT_SELL_LONG" and req["price"]["value"] == "0.74"
+    assert req["participateDontInitiate"] is False and float(req["quantity"]) == 1.0
+    assert venue.pos == 0.0
+    assert app.manual_pause is True
+    assert app.flatten_result["ok"] is True and app.flatten_result["side"] == "ask"
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.q.get(SLUG, 0.0) == 0.0 and app.stats["mismatches"] == 0
+    assert len(venue.created) == n + 1          # paused: no new quotes
+
+
+def test_flatten_closes_a_short_at_the_ask(tmp_path, monkeypatch):
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    venue, books, app = make_app(tmp_path, clock, config_conv="yes")
+    app.feed.level = K * (1 + 7e-4)
+    frame(books, clock)
+    run(app, clock)
+    venue.pos, app.q[SLUG] = -1.0, -1.0      # short 1 Up (long 1 Down), books agree
+    n = len(venue.created)
+    asyncio.run(app._flatten(app.window, "test"))
+    req = venue.created[-1]
+    assert len(venue.created) == n + 1
+    assert req["intent"] == "ORDER_INTENT_SELL_SHORT" and req["participateDontInitiate"] is False
+    assert app.flatten_result["side"] == "bid" and app.flatten_result["price"] == 0.75
+    assert venue.pos == 0.0
+
+
+def test_flatten_refuses_on_k9_freeze_stale_book_and_does_nothing_when_flat(
+        tmp_path, monkeypatch):
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    n = len(venue.created)
+    app.recon_mismatch = {"since": clock[0], "reason": "test"}
+    r = asyncio.run(app._flatten(app.window, "test"))
+    assert not r["ok"] and "K9" in r["refused"] and len(venue.created) == n
+    app.recon_mismatch = None
+    clock[0] += 30.0                             # no book frame for 30 s
+    r = asyncio.run(app._flatten(app.window, "test"))
+    assert not r["ok"] and r["refused"].startswith("book not usable") and len(venue.created) == n
+    venue.pos, app.q[SLUG] = 0.0, 0.0
+    frame(books, clock)
+    r = asyncio.run(app._flatten(app.window, "test"))
+    assert r["ok"] and r["result"] == "already flat" and len(venue.created) == n
+
+
+@pytest.mark.parametrize("reason,flag,expect", [
+    ("interrupted (Ctrl-C)", True, True),
+    ("stop requested (dashboard)", True, True),
+    ("duration reached", True, True),
+    ("kill file: data/live_us/KILL present", True, False),
+    ("crash: RuntimeError", True, False),
+    ("venue check failed: post-only far bid filled", True, False),
+    ("interrupted (Ctrl-C)", False, False),
+])
+def test_flatten_on_stop_only_on_orderly_stops_and_only_when_asked(
+        tmp_path, monkeypatch, reason, flag, expect):
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    app.flatten_on_stop, app.exit_reason = flag, reason
+    n = len(venue.created)
+    asyncio.run(app._shutdown([], None))
+    sells = [r for r in venue.created[n:] if r["intent"] == "ORDER_INTENT_SELL_LONG"]
+    assert bool(sells) is expect
+    assert venue.orders == []                    # nothing left resting either way
