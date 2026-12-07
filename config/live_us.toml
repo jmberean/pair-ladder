@@ -25,7 +25,7 @@ user_agent = "client/1.0"
 # window (post-only BUY_SHORT at 0.97 and 0.03; venues/pm_us/venue_checks.py) and uses
 # the answer for that run; `pl us-probe` runs the same check. Set it here once a check has
 # settled it, so later runs skip the check.
-short_price_convention = "unverified"
+short_price_convention = "yes"   # settled on the wire Dec 7, 2026 run 20261207T151029Z-99286: BUY_SHORT 0.97 rested, 0.03 rejected (top 0.91/0.92)
 
 [us.keychain]
 account = "pair-ladder"

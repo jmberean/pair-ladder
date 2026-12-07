@@ -73,10 +73,9 @@ budget bounds the session's loss without tracking cost basis.
 
 ## Still to VERIFY on the wire
 
-- Short-side price convention. `pl us-probe` and `pl us-live` check it on the wire. The
-  docs lean to the YES price: the v1 and v2 order overviews say `price.value` is always
-  the long side's price ("Buy Iowa at 0.83" is BUY_SHORT at 0.17), and only the v1
-  "Buy NO" example sends a NO price (read 2026-12-06).
+- ~~Short-side price convention~~ **Settled Dec 7, 2026: "yes" (the Up price).** Run
+  `20261207T151029Z-99286`, Up book 0.91/0.92: post-only BUY_SHORT at 0.97 rested (echoed
+  as SELL, OUTCOME_SIDE_NO), at 0.03 rejected. `[us] short_price_convention = "yes"`.
 - Whether resting bids reduce `currentBalance`. The guard is conservative either way.
 - Sign of `netPositionDecimal` for a short: negative per the portfolio overview and the
   v2 orders overview ("A NO holding has a negative `netPositionDecimal`"). Confirm on
@@ -88,7 +87,11 @@ budget bounds the session's loss without tracking cost basis.
   resting at most about 10 s. With `[live] require_gtd = true` (default), quoting begins
   only once the run's on-the-wire check has seen the venue expire one; if the GTD check fails
   or the venue rejects GTD mid-run, quoting stops rather than falling back to GTC. Minimum expiry: not
-  documented. An order that leaves the book without our cancel is looked up, and only
+  documented. **Dec 7, 2026 (run `20261207T151029Z-99286`): the venue expires GTD orders
+  by itself**, 2 ms after `goodTillTime` (private frame `EXECUTION_TYPE_EXPIRED`, order
+  state `ORDER_STATE_EXPIRED`). `GET /v1/order` lags: 160 ms after expiry it still read
+  `ORDER_STATE_NEW` with `leavesQuantity` 1, and right after create it returned 404. The
+  check now re-reads the order for up to 3 s until a final state. An order that leaves the book without our cancel is looked up, and only
   its `cumQuantity` counts as a fill. Expiries and venue cancels, as in a halt, are
   not fills.
 - Private WebSocket message format (the docs mix camelCase and snake_case).
