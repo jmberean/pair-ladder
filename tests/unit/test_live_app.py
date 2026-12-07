@@ -1369,3 +1369,93 @@ def test_toxicity_pull_observes_in_tick_and_blocks_quoting(tmp_path, monkeypatch
     run(app, clock)
     assert app.decision.reason is None and venue.orders
 
+
+
+# ---- forced reconciles are spaced (Dec 7 live run 2: 7-9 requests per quote cycle) -------------
+def _spaced(tmp_path, monkeypatch, gap=1.0):
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    venue, books, app = make_app(tmp_path, clock,
+                                 params=LiveParams(force_reconcile_min_s=gap))
+    app.feed.level = K * (1 + 7e-4)
+    frame(books, clock)
+    run(app, clock)                     # first tick: reconcile and a quote
+    assert len(venue.orders) == 1
+    return clock, venue, books, app
+
+
+def test_routine_forced_reconcile_waits_for_the_gap_and_skips_positions(tmp_path, monkeypatch):
+    clock, venue, books, app = _spaced(tmp_path, monkeypatch)
+    oid = venue.orders[0]["id"]
+    oo, pos = venue.open_orders_calls, venue.positions_calls
+    # a private frame about our order with no fill (NEW, CANCELED): routine
+    app.on_private_frame(clock[0], json.dumps({"order": {"id": oid, "cumQuantity": "0"}}))
+    assert app._force_reconcile and not app._urgent_reconcile
+    clock[0] += 0.3
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == oo          # inside the 1 s gap: no read
+    clock[0] += 0.8
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == oo + 1      # gap passed: one read of open orders
+    assert venue.positions_calls == pos           # positions stay on their own cadence
+
+
+def test_private_fill_frame_reconciles_at_once_with_positions(tmp_path, monkeypatch):
+    clock, venue, books, app = _spaced(tmp_path, monkeypatch)
+    oid = venue.orders[0]["id"]
+    oo, pos = venue.open_orders_calls, venue.positions_calls
+    venue.fill(oid)
+    t_fill = clock[0] + 0.05
+    app.on_private_frame(t_fill, json.dumps({"order": {"id": oid, "cumQuantity": "1"}}))
+    assert app._urgent_reconcile
+    clock[0] = t_fill + 0.05                      # well inside the gap
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == oo + 1 and venue.positions_calls == pos + 1
+    assert app.stats["fills"] == 1 and app.q[SLUG] == 1.0
+    assert app.fills[-1].t_src == "private" and app.fills[-1].t == pytest.approx(t_fill)
+    assert not app._urgent_reconcile
+
+
+def test_failed_cancel_reconciles_at_once(tmp_path, monkeypatch):
+    clock, venue, books, app = _spaced(tmp_path, monkeypatch)
+    oid = venue.orders[0]["id"]
+
+    async def broken_cancel(o, slug):
+        raise ApiError(404, "order not found", "/v1/order/cancel")
+    venue.cancel = broken_cancel
+    asyncio.run(app._cancel(oid, "test"))
+    assert app._urgent_reconcile
+    oo = venue.open_orders_calls
+    clock[0] += 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == oo + 1
+
+
+def test_urgent_flag_survives_a_failed_reconcile(tmp_path, monkeypatch):
+    clock, venue, books, app = _spaced(tmp_path, monkeypatch)
+    app._urgent_reconcile = True
+
+    async def down(slugs):
+        raise ApiError(429, "Error 1015: You are being rate limited", "/v1/orders/open")
+    real = venue.open_orders
+    venue.open_orders = down
+    clock[0] += 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app._urgent_reconcile                  # still owed
+    venue.open_orders = real
+    clock[0] += 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert not app._urgent_reconcile
+
+
+def test_live_config_spaces_forced_reconciles_and_caps_requests():
+    import tomllib
+    cfg = tomllib.loads((Path(__file__).parents[2] / "config" / "live_us.toml").read_text())
+    assert LiveParams.from_config(cfg).force_reconcile_min_s >= 1.0
+    assert cfg["us"]["requests_per_second"] <= 5.0

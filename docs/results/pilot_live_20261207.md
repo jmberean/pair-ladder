@@ -53,9 +53,23 @@ orders left. Run folders: `data/live_us/runs/live/<run>/` (`scripts/collect_run.
   stays resting behind the touch (plan 7.4 allows "at or behind"); it still goes on a
   `theta x h` move, on the wrong side of r, or at its good-till refresh.
 
+## Paper check, then request-rate fix
+
+Paper run `20261207T152043Z-1421` (600 s, new quoter settings): quote life rose from 0.33 s
+to 1.06 s and placements per quoting second fell from about 2.6 to 1.0, but with 7 to 9
+requests per cycle that is still about 8 req/s while quoting. Most remaining requotes come
+from the wrong-side-of-r rule: fair is the venue mid (`model_weight = 0`) and moves ~1c
+when anyone pennies. Paper booked 20 fills where live run 2 had none: paper fills are
+optimistic.
+
+Then: `[us] requests_per_second` 10 to 4 (the client's own limiter and K8 now see the real
+ceiling) and `[live] force_reconcile_min_s = 1.0` (forced reconciles at most once a second;
+unknown creates, failed cancels and private frames showing a fill still reconcile at once,
+with positions). The post-cancel `GET /v1/order` stays: when it returns 200 it carries the
+`cumQuantity` that catches a cancel-race fill, and with spacing it runs about once per
+cancelled order.
+
 ## Open
 
-- Whether to coalesce forced reconciles (one per ~1 s) and drop the post-cancel
-  `GET /v1/order` that only returns 404, and whether to lower `[us] requests_per_second`
-  from 10 to about 4 so the app's own limiter and K8 see the real ceiling.
+- Whether to smooth fair value against touch flicker (the main remaining requote source).
 - Post-only reject text: still none seen. `netPositionDecimal` sign for a short: no short yet.

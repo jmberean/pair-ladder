@@ -14,7 +14,8 @@ gateway_base = "https://gateway.polymarket.us"  # public market data
 ws_base = "wss://api.polymarket.us"
 # Docs disagree: 25 req/s shared (rate-limits page) or 20 req/s per key (changelog).
 # Stay well under both.
-requests_per_second = 10.0
+requests_per_second = 4.0  # was 10. Dec 7 live run 2: Cloudflare 429 (Error 1015) at ~5.7 req/s
+                           # sustained (~345 in 60 s); the edge limit is below the docs' 20-25
 max_concurrency = 4
 timeout_s = 10.0
 max_retries = 3            # GETs and cancels only; creates and modifies are never retried
@@ -132,6 +133,7 @@ model_weight = 0.0
 vol_model = "har5"
 sigma_cap_bp = 20.0
 use_kalman_nowcast = true
+force_reconcile_min_s = 1.0   # forced reconciles at most once a second (Dec 7 run 2: 7-9 requests per quote cycle)
 min_requote_ms = 1500.0       # was 200; per-side placement cooldown (Dec 7 run 2 churn)
 d_max_usd_per_bp = 1.0
 v_max_usd = 5.0

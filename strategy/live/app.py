@@ -299,6 +299,9 @@ class LiveApp:
         )
         self.anchor = anchor
         self._force_reconcile = False
+        # A forced reconcile that cannot wait for force_reconcile_min_s: a failed cancel, or a
+        # private frame showing a fill on a tracked order. Unknown creates use _unknown_state.
+        self._urgent_reconcile = False
         self._reserve_classified = not p.balance_reserves_classify
         self._book_p_model: dict[str, tuple[float, float]] = {}
         self._retire_mids: dict[str, float] = {}
@@ -525,6 +528,7 @@ class LiveApp:
         self._last_reconcile = now
         rc = _Recon(q_old=self.q.get(w.slug, 0.0))
         priv_n = sum(len(v) for v in self._priv_seen.values())
+        urgent, self._urgent_reconcile = self._urgent_reconcile, False
         settled = False
         try:
             for n in range(RECON_READS):
@@ -541,8 +545,10 @@ class LiveApp:
                 self._force_reconcile = False
             self._unknown_state = None
         finally:
-            if not settled and abs(rc.inferred) > 1e-9:
-                self.q[w.slug] = rc.q_old + rc.inferred
+            if not settled:
+                self._urgent_reconcile = self._urgent_reconcile or urgent
+                if abs(rc.inferred) > 1e-9:
+                    self.q[w.slug] = rc.q_old + rc.inferred
 
     def _maybe_classify_reserves(self, now: float, rc: _Recon) -> None:
         """Classify on the first quiet reconcile with resting bids whether `currentBalance`
@@ -1563,7 +1569,7 @@ class LiveApp:
             await self.c.cancel(oid, o.slug)
         except (ApiError, httpx.TransportError) as e:   # filled, gone, or transport error
             o.cancel_failed = time.time()
-            self._force_reconcile = True
+            self._force_reconcile = self._urgent_reconcile = True
             self.log(
                 "cancel_error", id=oid,
                 status=e.status if isinstance(e, ApiError) else None,
@@ -1603,7 +1609,7 @@ class LiveApp:
                 if o.slug in slug_set:
                     o.cancel_failed = fail_t
                     self._cancel_sent[oid] = send_t
-            self._force_reconcile = True
+            self._force_reconcile = self._urgent_reconcile = True
             return
         cancelled_ids = set(ids)
         for i in ids:
@@ -1614,7 +1620,7 @@ class LiveApp:
             if o.slug in slug_set and oid not in cancelled_ids:
                 o.cancel_failed = fail_t
                 self._cancel_sent[oid] = send_t
-                self._force_reconcile = True
+                self._force_reconcile = self._urgent_reconcile = True
         self.stats["canceled"] += len(ids)
         self.log("cancel_all", slug=slug or "*", why=why, n=len(ids))
 
@@ -1739,9 +1745,16 @@ class LiveApp:
             else self.p.reconcile_orders_s
         )
         recon_ok = True
-        if self._unknown_state is not None or self._force_reconcile:
+        # Forced reconciles (cancel acks, private frames about our orders) are spaced at least
+        # force_reconcile_min_s apart: on Dec 7 live run 2 they ran almost every tick and each
+        # quote cycle cost 7 to 9 requests, into Cloudflare 429s. Unknown creates, failed
+        # cancels and private frames showing a fill do not wait, and read positions.
+        urgent = self._unknown_state is not None or self._urgent_reconcile
+        if urgent or (self._force_reconcile
+                      and now - self._last_reconcile >= self.p.force_reconcile_min_s):
             recon_ok = await self._stage(
-                "reconcile", self._reconcile, w, now, force_positions=True,
+                "reconcile", self._reconcile, w, now,
+                force_positions=urgent or self.p.force_reconcile_min_s <= 0.0,
                 deadline=self.p.reconcile_deadline_s,
             )
         elif (now - self._last_reconcile >= recon_s
@@ -2072,6 +2085,9 @@ class LiveApp:
             lst = self._priv_seen.setdefault(oid, [])
             if len(lst) < 500:
                 lst.append((t, cum))
+            o = self.orders.get(oid)
+            if cum is not None and o is not None and cum > o.qty - o.leaves + 1e-9:
+                self._urgent_reconcile = True   # a fill: book it now, not at the next slot
         self._force_reconcile = True
 
     def on_market_frame(self, recv_ms: int, msg: dict) -> None:

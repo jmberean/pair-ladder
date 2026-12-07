@@ -143,6 +143,9 @@ class LiveParams:
     cancel_retry_s: float = 1.0
     # M7: order reconcile cadence while the private socket is down (B3 uses it as a trigger)
     private_down_reconcile_s: float = 1.0
+    # Minimum gap between forced reconciles (cancel acks, private frames). 0 = every tick.
+    # Unknown creates, failed cancels and private frames showing a fill never wait.
+    force_reconcile_min_s: float = 0.0
     # B5: propagate spot moves between book frames into p_fair (the backtest's plan_mid)
     spot_cancel_first: bool = True
     # M3: the late zone for staleness and nowcast rules starts this long before the end
@@ -169,6 +172,9 @@ class LiveParams:
     def __post_init__(self) -> None:
         if self.vol_model not in ("ewma", "har5"):
             raise ValueError(f"unknown vol_model {self.vol_model!r}; expected 'ewma' or 'har5'")
+        if self.force_reconcile_min_s < 0.0:
+            raise ValueError(
+                f"force_reconcile_min_s must be >= 0, got {self.force_reconcile_min_s}")
         if self.min_requote_ms < 0.0:
             raise ValueError(f"min_requote_ms must be >= 0, got {self.min_requote_ms}")
         object.__setattr__(self, "macro_events", tuple(self.macro_events))
