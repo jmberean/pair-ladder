@@ -154,6 +154,12 @@ open the Polymarket US app and cancel every resting order, then check the last
 
 ## After the run
 
+0. **Run folder.** `uv run python scripts/collect_run.py` (latest run; `--run <id>`, or
+   `--root data/live_us/paper` for paper) copies the run's rows out of the shared day files
+   into `data/live_us/runs/<env>/<run>/`: manifest, summary, every stream (events,
+   decisions, fills, kpi, shadow, model, hot, `raw/venue`, `raw/private`), the run's ledger
+   rows (by time), `report.txt`, `report.json` and an `index.json` of row counts. This is
+   the folder to read or send back.
 1. **Report.** `uv run python scripts/pilot_report.py --run <run-id> --json reports/pilot_<run-id>.json`
    (for a paper run, pass `--root data/live_us/paper`:
    `uv run python scripts/pilot_report.py --root data/live_us/paper --run <run-id>`).
