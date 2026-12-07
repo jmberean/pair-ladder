@@ -166,6 +166,13 @@ fixed), K11 three times (short margin, then venue netting twice; both fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-07 · Spot propagation now shifts in z, not logit** (round 6 math audit, checked): on a
+  probit model the logit shift over-amplified moves whenever the model sat further in the tail
+  than the mid (mid 0.90, model 0.995, a 0.3 z move: 0.796 vs 0.837). Also from round 6: our
+  run-level intervals from a pairs cluster bootstrap over 3 to 15 windows were too narrow (use a
+  cluster t or wild bootstrap; treat under 10 windows as descriptive); exits and skew should use
+  gamma p(1 - p) per the plan, not h. Verdicts in `docs/results/gemini_review_assessment_20261207.md`.
+
 - **2026-12-07 · Alt paper hour (clean, 20:57 to 21:57 UTC): negative on all three, even on paper**
   (`scripts/alt_fingerprints.py`; paper is optimistic). XRP 14 fills: 5 s -1.5c, 30 s -4.3c,
   settle -3.5c/ct, -$0.73. ETH 17: +0.1c, -1.9c, -7.9c/ct, -$0.99. SOL 15: -1.9c, -5.2c,

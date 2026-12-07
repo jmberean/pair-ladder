@@ -7,13 +7,13 @@ import random
 from dataclasses import replace
 
 import pytest
+from scipy.stats import norm
 
 from backtest.sim import _spot_propagated_mid as sim_spot_propagated_mid
 from model.discrete import Grid, fair_value, moments
 from strategy.live.fair import (
     Fair,
     blend,
-    expit,
     fair,
     logit,
     propagate,
@@ -35,14 +35,13 @@ TRIPLES = [
 
 def _original_sim_formula(book_mid: float, p_model_now: float,
                           p_model_at_book: float | None) -> float:
-    """The sim's pre-B5 `_spot_propagated_mid`, copied verbatim as the reference."""
+    """Reference: the z-space shift Phi(Phi^-1(mid) + dz) (round 6; logit before Dec 7)."""
     if p_model_at_book is None:
         return book_mid
-    dl = logit(p_model_now) - logit(p_model_at_book)
-    if abs(dl) < 1e-12:
+    dz = norm.ppf(p_model_now) - norm.ppf(p_model_at_book)
+    if abs(dz) < 1e-12:
         return book_mid
-    shifted = expit(logit(book_mid) + dl)
-    return min(max(shifted, 0.01), 0.99)
+    return min(max(float(norm.cdf(norm.ppf(book_mid) + dz)), 0.01), 0.99)
 
 
 def _fv(p_model: float, p: float = 0.5) -> Fair:
@@ -214,3 +213,12 @@ def test_no_missing_print_is_identical_to_direct_pipeline():
 def test_fair_default_interpolated_is_zero():
     assert Fair(0.5, 0.5, 0.0, 0.0).interpolated == 0
     assert replace(Fair(0.5, 0.5, 0.0, 0.0), interpolated=3).interpolated == 3
+
+
+def test_shift_is_in_z_space_for_the_probit_model():
+    """External review round 6: mid 0.90, model 0.995 at the book, model moves -0.3 in z.
+    A logit shift gave 0.796; the z shift prices it at the venue's moneyness: 0.837."""
+    p_now = float(norm.cdf(norm.ppf(0.995) - 0.3))
+    assert spot_propagated_mid(0.90, p_now, 0.995) == pytest.approx(
+        float(norm.cdf(norm.ppf(0.90) - 0.3)), abs=1e-9)
+    assert spot_propagated_mid(0.90, p_now, 0.995) == pytest.approx(0.8368, abs=1e-3)

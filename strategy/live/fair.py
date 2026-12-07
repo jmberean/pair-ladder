@@ -11,7 +11,7 @@ where the model adds nothing out of sample, so p is the mid there and the model 
 delta, the no-quote rules and risk.
 
 Between book frames (audit B5): with `model_weight == 0` the quoter centers on the venue
-mid, shifted by the model's logit change since that book frame (`spot_propagated_mid`), so
+mid, shifted by the model's z change since that book frame (`spot_propagated_mid`), so
 a spot move cancels stale quotes before the venue book moves. `propagate` applies that to a
 `Fair`. The live app and `backtest/sim.py` both call these functions.
 
@@ -25,6 +25,8 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+
+from scipy.stats import norm
 
 from model.discrete import Grid, fair_value, moments
 
@@ -53,17 +55,28 @@ def blend(p_model: float, mid: float | None, model_weight: float) -> float:
     return expit(model_weight * logit(p_model) + (1 - model_weight) * logit(mid))
 
 
+_Z_CLIP = 1e-12   # keeps Phi^-1 finite (|z| <= ~7) for a model that is all but decided
+
+
+def _probit(p: float) -> float:
+    return float(norm.ppf(min(max(p, _Z_CLIP), 1.0 - _Z_CLIP)))
+
+
 def spot_propagated_mid(book_mid: float, p_model_now: float,
                         p_model_at_book: float | None) -> float:
-    """Shift the venue mid by the model's logit change since the book frame, clamped to
-    [0.01, 0.99]. With no model value at the book, or no shift, `book_mid` is returned
-    exactly, so a fresh venue frame keeps its own mid."""
+    """Shift the venue mid by the model's move since the book frame, in z: the model is
+    p = Phi(z), so the mid moves as Phi(Phi^-1(mid) + z_now - z_at_book), clamped to
+    [0.01, 0.99]. This prices the spot move at the venue's own moneyness. (Until Dec 7 the
+    shift was in logit, which on a probit model over-amplifies whenever the model sits
+    further in the tail than the mid: mid 0.90, model 0.995, a 0.3 z move gave 0.796
+    against 0.837; external review round 6, checked.) With no model value at the book, or no
+    shift, `book_mid` is returned exactly, so a fresh venue frame keeps its own mid."""
     if p_model_at_book is None:
         return book_mid
-    dl = logit(p_model_now) - logit(p_model_at_book)
-    if abs(dl) < 1e-12:
+    dz = _probit(p_model_now) - _probit(p_model_at_book)
+    if abs(dz) < 1e-12:
         return book_mid
-    shifted = expit(logit(book_mid) + dl)
+    shifted = float(norm.cdf(_probit(book_mid) + dz))
     return min(max(shifted, 0.01), 0.99)
 
 

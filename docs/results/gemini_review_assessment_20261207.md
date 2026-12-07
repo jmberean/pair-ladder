@@ -131,3 +131,22 @@ same day (scratch scripts `ts_audit.py`, `ex_books.py`):
 | Census on recorded-book days only, quote rule and stream sides; tick-rule days only as a volume sanity check; wait for about 5 days of books | **accept** | First look (Dec 6 18:50 to 24:00 only; tick rule still on 32 to 57% of contracts, scoring 56 to 70%): ETH 5m -0.95c [-5.0, +2.5], ETH 15m -3.96c [-8.8, +0.3] with 30 s markout -4.0c [-7.0, -1.1], XRP 5m +1.68c [-2.0, +5.4]. Inconclusive; ETH 15m is the only clearly negative signal. The census needs a mode that drops tick-rule sides |
 | Product rule: in-band volume at least 250 contracts a window (ETH 15m, ETH 5m, XRP 5m), 30 s maker markout lower bound above +0.25c and 5 s above -0.5c on 5+ days, spot shows 50%+ of venue jumps by t0, pick the max of prints × markout; ETH 5m on a tie | **accept** | |
 | Two-day live kill rule on an alt: 5 s markout below -0.5c, 1 s trade-through above 50%, or adverse spot move in the 1 s after fills above 1c | **accept** | Plus its fingerprint table (1 s markout, two-sided windows, instant fills) as the live readout |
+
+## Round 6 (math audit)
+
+Every formula as coded, with units; Gemini labelled each correct, error or improvement. Worked
+examples checked numerically before acting.
+
+| Item | Gemini | Verdict | Notes |
+|---|---|---|---|
+| 1 Fair value | correct algebra; s_e double-counts up to 1 s of diffusion; Phi too thin-tailed | **accept (later)** | Student-t numbers confirmed: variance-matched t4 at z = 1 gives 11.5% vs 15.9%, at z = 2.5 1.21% vs 0.62%. Matters for delta and rules (model weight is 0 in band). Fit p = F_t(z / c) on settled windows; not isotonic |
+| 2 Volatility | overlapping 5 s EWMA unbiased; 300 s half-life too slow for guards | **accept (later)** | A 30 to 60 s half-life for guards and pauses |
+| 3 Quoting: "slower disables the no-quote guard" | error | **rejected** | Its example raised the latency inside h but not inside the guard; both use `our_reaction_p95_s`. Checked: the guard fires for X >= 0.041, 0.026, 0.019 at 0.15, 0.25, 0.40 s, so slower fires earlier. True part: with c1 = 1.5 the guard rarely binds on BTC because h scales with the same X |
+| 3 Quoting: skew h × q / q_max | error | **accept as improvement** | The plan's design rule is r = p - gamma q p(1 - p); the code ties gamma to h. Use a fixed gamma |
+| 4 Spot propagation in logit | error | **fixed** | Confirmed: mid 0.90, model 0.995, z move -0.3: logit gave 0.796, z-space 0.837 (4c). Now Phi(Phi^-1(mid) + dz) in `strategy/live/fair.py` (live and sim share it) |
+| 5 Exits use h in the holding value | error | **accept** | Same point as round 1; its BTC worked example checks (fires at q = 5 in a vol spike). Replace h / q_max with gamma_hold p(1 - p) (0.015 to 0.025). Low urgency at 1-contract size |
+| 6 Cash netting | correct | **ok** | Its fee caveat is covered: K11's tolerance includes the rebate slack |
+| 7 Stats: pairs cluster bootstrap with 3 to 15 windows under-covers | error | **accept** | Standard result. Use cluster t with G - 1 df or a wild cluster bootstrap with Webb weights below ~30 windows; treat G < 10 as descriptive. Our paper/live run intervals (3 to 15 windows) were too narrow |
+| 7 Ratio estimator optimistic when busy windows are worse | error | **accept as caution** | Wait for 30+ windows before trusting ratio point estimates |
+| 7 Kill rule error rates (~9 to 17% false stop, ~17% false continue at -1c) | improvement | **accept** | Hedge the 5 s markout or use a two-stage rule |
+| 8 Pause calibration by marginal markout, vol-normalized thresholds | improvement | **accept (later)** | Needs ~300 to 400 simulated fills on tape |
