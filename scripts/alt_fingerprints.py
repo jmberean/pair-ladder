@@ -9,6 +9,12 @@ each fill (cents of probability, via the fill's delta: needs `delta_c_per_bp` in
 
 Kill rule (2-day live test, round 5): stop a coin if 5 s markout < -0.5c, or 1 s trade-through
 > 50%, or the adverse spot move after fills averages > 1c.
+
+Markout intervals (per horizon h): m{h}_w is the contract-weighted markout (sum of cents x qty
+over sum of qty, per window, then pooled), and m{h}_lo / m{h}_hi its 95% cluster-t interval over
+windows (kpi.ratio_ci). m{h} itself stays the unweighted mean of the fills' marks. m{h}_G counts
+the windows in the interval; m{h}_descriptive is true below 10 windows, where the interval only
+describes the sample.
 """
 
 from __future__ import annotations
@@ -17,8 +23,15 @@ import argparse
 import glob
 import json
 import statistics as st
+import sys
 from collections import defaultdict
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from strategy.live import kpi  # noqa: E402
 
 
 def load(root: Path, runs: set[str]) -> tuple[dict, dict]:
@@ -47,6 +60,13 @@ def summarize(run: str, fills: dict, marks: dict) -> dict:
         v = [marks[f["fid"]][h] for f in fs if h in marks.get(f["fid"], {})]
         out[f"m{h}"] = round(st.mean(v), 2) if v else None
         out[f"n{h}"] = len(v)
+        rows = [(f["slug"], f["qty"] * marks[f["fid"]][h], f["qty"])
+                for f in fs if h in marks.get(f["fid"], {})]
+        ci = kpi.ratio_ci(rows)  # one row per fill; ratio_ci sums each window first
+        for key, val in (("w", ci["value"]), ("lo", ci["lo"]), ("hi", ci["hi"])):
+            out[f"m{h}_{key}"] = None if val is None else round(val, 2)
+        out[f"m{h}_G"] = ci["n_clusters"]
+        out[f"m{h}_descriptive"] = ci["descriptive"]
     ttf = [f["time_to_fill_s"] for f in fs if f.get("time_to_fill_s") is not None]
     out["instant_share"] = round(sum(t < 2.0 for t in ttf) / len(ttf), 2) if ttf else None
     out["cancel_race_share"] = round(sum(bool(f.get("cancel_race")) for f in fs) / len(fs), 2)

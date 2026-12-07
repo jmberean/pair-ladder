@@ -10,14 +10,15 @@ mark counts only when it was taken at fill time + h (mark_timely). A fill withou
 Conventions: money in USD; prices in Up terms (0 to 1); edges and markouts in cents per
 contract. A markout is favourable to us when positive: a bid (we bought Up at p) marks at
 mid_h - p, an ask (we sold Up at p) at p - mid_h. A settlement mark uses the outcome value
-(1 if Up won). The window is the statistical unit: intervals resample whole windows.
+(1 if Up won). The window is the statistical unit: intervals are cluster-t over windows.
 """
 
 from __future__ import annotations
 
 import math
-import random
 from collections.abc import Callable, Sequence
+
+from census.stats import cluster_t_ratio
 
 HORIZONS = (1, 5, 30, 60)
 BOOT = 2000
@@ -51,11 +52,18 @@ def ratio_ci(
     seed: int = SEED,
     alpha: float = 0.05,
 ) -> dict:
-    """sum(num) / sum(den) over rows, with a 95% interval from a cluster bootstrap.
+    """sum(num) / sum(den) over rows, with a small-sample cluster-t interval.
 
-    rows are (cluster, num, den); the cluster is the window. Resampling draws whole clusters
-    with replacement, so the interval reflects the number of windows, not of fills. The
-    interval is None with fewer than two clusters or no denominator."""
+    rows are (cluster, num, den); the cluster is the window. Rows of one window are summed
+    first, so the interval reflects the number of windows, not of fills. The interval is
+    census.stats.cluster_t_ratio: t with G - 1 degrees of freedom on the window-clustered
+    delta-method SE. A pairs bootstrap under-covers with 3 to 15 windows, so none is used.
+    `method` is "cluster_t"; `descriptive` is True below 10 windows (too few to judge). The
+    interval is None with fewer than two clusters or no denominator.
+
+    boot and seed are unused: they were the bootstrap's size and seed. They stay in the
+    signature so existing callers keep working; passing boot=0 no longer drops the interval.
+    """
     agg: dict[str, list[float]] = {}
     for c, n, d in rows:
         a = agg.setdefault(c, [0.0, 0.0])
@@ -70,22 +78,13 @@ def ratio_ci(
         "hi": None,
         "n_clusters": len(cl),
         "den": den,
+        "method": "cluster_t",
+        "descriptive": len(cl) < 10,
     }
-    if den <= 0 or len(cl) < 2 or boot <= 0:
-        return out  # boot=0: point estimate only (the live loop must not stall on a bootstrap)
-    rng = random.Random(seed)
-    k = len(cl)
-    stats = []
-    for _ in range(boot):
-        sn = sd = 0.0
-        for _ in range(k):
-            n, d = cl[rng.randrange(k)]
-            sn += n
-            sd += d
-        if sd > 0:
-            stats.append(sn / sd)
-    if stats:
-        out["lo"], out["hi"] = pctl(stats, alpha / 2), pctl(stats, 1 - alpha / 2)
+    if den <= 0 or len(cl) < 2:
+        return out
+    _, lo, hi, _ = cluster_t_ratio([n for n, _ in cl], [d for _, d in cl], alpha=alpha)
+    out["lo"], out["hi"] = lo, hi
     return out
 
 

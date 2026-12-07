@@ -166,6 +166,13 @@ fixed), K11 three times (short margin, then venue netting twice; both fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-07 · Run-level intervals are now cluster-t, not a pairs bootstrap** (`kpi.ratio_ci`,
+  `census.stats.cluster_t_ratio`; round 6). With 3 to 15 windows the bootstrap under-covered
+  (3 windows of +1, +2, +3 gave about [+1, +3] against the t interval [-0.5, +4.5]). Reports
+  mark fewer than 10 windows as descriptive. `pilot_report.py`'s P5.net gate reads the lower
+  bound, so small runs now fail it more often (intended). A Webb wild bootstrap was added too
+  but is not wider than the pairs bootstrap here; the t interval is the one to use.
+
 - **2026-12-07 · Spot propagation now shifts in z, not logit** (round 6 math audit, checked): on a
   probit model the logit shift over-amplified moves whenever the model sat further in the tail
   than the mid (mid 0.90, model 0.995, a 0.3 z move: 0.796 vs 0.837). Also from round 6: our
@@ -173,7 +180,14 @@ fixed), K11 three times (short margin, then venue netting twice; both fixed).
   cluster t or wild bootstrap; treat under 10 windows as descriptive); exits and skew should use
   gamma p(1 - p) per the plan, not h. Verdicts in `docs/results/gemini_review_assessment_20261207.md`.
 
-- **2026-12-07 · Alt paper hour (clean, 20:57 to 21:57 UTC): negative on all three, even on paper**
+- **2026-12-07 · Alt paper hour, corrected: per contract and with honest intervals it is
+  inconclusive, not "negative on all three".** The entry below averaged markouts per fill; some
+  paper fills were fractional. Per contract, with a cluster-t 95% interval over 7 to 8 windows
+  (descriptive only): 30 s markout XRP -6.1c [-17.8, +5.7], ETH -2.0c [-7.5, +3.6], SOL +1.3c
+  [-5.2, +7.7]; settlement XRP -6.6c, ETH -6.9c, SOL -2.3c (intervals ±15 to 30c). Leaning
+  negative on XRP and ETH, nothing for SOL. The decision against a live alt test on this design
+  still stands on the mechanism (we fill behind the fast maker), not on these numbers.
+- ~~**2026-12-07 · Alt paper hour (clean, 20:57 to 21:57 UTC): negative on all three, even on paper**~~
   (`scripts/alt_fingerprints.py`; paper is optimistic). XRP 14 fills: 5 s -1.5c, 30 s -4.3c,
   settle -3.5c/ct, -$0.73. ETH 17: +0.1c, -1.9c, -7.9c/ct, -$0.99. SOL 15: -1.9c, -5.2c,
   -10.9c/ct, -$0.28. 57 to 76% of fills within 2 s of placement. Small samples (30 s sd ~5c,
