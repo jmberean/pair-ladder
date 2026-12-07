@@ -427,3 +427,16 @@ def test_switches_trip_clear_and_latch():
     assert sw.active("soft")
     assert sw.as_dict()["soft"]["state"] == "tripped"
 
+
+
+def test_inventory_risk_uses_gamma_p_one_minus_p():
+    from strategy.live.exits import exit_decision
+    from strategy.live.quoter import reservation
+    assert reservation(0.25, 2.0, 0.05, 10.0, gamma=0.02) == pytest.approx(0.25 - 0.02 * 2 * 0.1875)
+    assert reservation(0.25, 2.0, 0.05, 10.0) == pytest.approx(0.25 - 0.05 * 2 / 10)   # old form
+    # Round 6's example: a vol spike widens h to 5.4c; with h in the hold value a long of 5 at
+    # fair 0.70 was taker-exited at a 0.69 bid; with gamma p(1 - p) it is held.
+    kw = dict(buffer=0.01, min_qty=5.0)
+    assert exit_decision(5.0, 0.70, 0.054, 10.0, 0.69, 0.71, 0.0695, 0.70, **kw) is not None
+    assert exit_decision(5.0, 0.70, 0.054, 10.0, 0.69, 0.71, 0.0695, 0.70, gamma=0.02,
+                         **kw) is None

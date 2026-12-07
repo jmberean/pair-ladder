@@ -51,6 +51,10 @@ class LiveParams:
     jump_pause_s: float = 15.0
     # No quote while delta x sigma x sqrt(reaction) reaches this share of h (plan 7.4: 0.5).
     delta_latency_frac: float = 0.5
+    # Inventory risk (plan 7.4 and 7.5): r = p - inv_gamma x q x p(1 - p), and the exit manager
+    # values holding the same way. 0 keeps the older form, h x q / q_max, which ties inventory
+    # risk to quoting latency (external review rounds 1 and 6).
+    inv_gamma: float = 0.0
     # fair value (7.3)
     model_weight: float = 0.5           # logit blend: b1 on the model, 1 - b1 on mid
     vol_model: str = "ewma"             # "ewma" | "har5" (E6 5s HAR-RV on 1m/5m/30m/6h)

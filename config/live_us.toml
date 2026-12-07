@@ -132,6 +132,10 @@ band_hysteresis = 0.02        # resting quotes stay until 0.18..0.42 (Dec 7: 15 
 # sample (b1 not reliably above 0), so by plan 7.3 quotes centre on mid and the model
 # drives only delta, the no-quote rules and risk. Refit weekly and when the band changes.
 model_weight = 0.0
+# Inventory risk as the plan states it: r = p - inv_gamma q p(1 - p), and exits value holding the
+# same way (external review rounds 1 and 6). 0.02 per contract: at p 0.25 one contract skews r by
+# 0.38c (the old h / q_max gave 0.1 to 0.3c, and widened with latency, not with the payoff risk).
+inv_gamma = 0.02
 # Volatility & nowcast upgrades (E6 5s HAR-RV + raised cap; E5 Kalman nowcast; B6 cooldown).
 vol_model = "har5"
 sigma_cap_bp = 20.0

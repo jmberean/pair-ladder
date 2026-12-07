@@ -1,6 +1,6 @@
 """Quoter (plan 7.4): reservation price, half-spread, one level per side, no-quote rules.
 
-    r   = p_fair - gamma q p(1 - p),  gamma such that the skew is h at |q| = q_max
+    r   = p_fair - gamma q p(1 - p)   (`inv_gamma`; 0 keeps the older h q / q_max)
     h   = max(h_min, c0 + c1 x delta x sigma x sqrt(tau_gap) + c2 x toxicity)
     bid = min(floor(r - h), others' best bid + tick, others' best ask - tick)
     ask = max(ceil(r + h),  others' best ask - tick, others' best bid + tick)
@@ -43,7 +43,10 @@ def half_spread(p: LiveParams, delta_c_per_bp: float, sigma_bp: float,
     return max(p.h_min, p.c0 + lat + p.c2 * tox + widen)
 
 
-def reservation(p_fair: float, q: float, h: float, q_max: float) -> float:
+def reservation(p_fair: float, q: float, h: float, q_max: float, gamma: float = 0.0) -> float:
+    """r = p - gamma q p(1 - p) (plan 7.4); with gamma 0, the older h q / q_max."""
+    if gamma > 0:
+        return p_fair - gamma * q * p_fair * (1.0 - p_fair)
     return p_fair - h * q / q_max
 
 
@@ -80,7 +83,7 @@ def no_quote_reason(p: LiveParams, *, now: float, start: float, end: float, p_fa
 def target_quotes(p: LiveParams, p_fair: float, h: float, q: float, book: Book,
                   own: dict[str, dict[float, float]], tick: float) -> tuple[list[Want], float]:
     """Quotes to have resting and the reservation price r."""
-    r = reservation(p_fair, q, h, p.q_max)
+    r = reservation(p_fair, q, h, p.q_max, p.inv_gamma)
     bb = book.best_excluding("bid", own.get("bid", {}))
     ba = book.best_excluding("ask", own.get("ask", {}))
     if bb is None or ba is None:

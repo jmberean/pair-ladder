@@ -1464,12 +1464,11 @@ class LiveApp:
                                  resting=any(o.slug == w.slug and not o.exit and not o.ghost
                                              and o.cancel_acked is None
                                              for o in self.orders.values()))
+        r_now = reservation(fv.p, q, h, p.q_max, p.inv_gamma)
         if reason:
-            return Decision(reason=reason, fair=fv, h=h, r=reservation(fv.p, q, h, p.q_max),
-                            exit=ext)
+            return Decision(reason=reason, fair=fv, h=h, r=r_now, exit=ext)
         if tox_why := self.tox.reason(now, self._spot_move(now, 1.0)):
-            return Decision(reason=tox_why, fair=fv, h=h, r=reservation(fv.p, q, h, p.q_max),
-                            exit=ext)
+            return Decision(reason=tox_why, fair=fv, h=h, r=r_now, exit=ext)
         wants, r = target_quotes(p, fv.p, h, q, book, own, w.tick)
         if self.conv not in ("yes", "no"):   # short intents need the verified convention
             wants = [x for x in wants if not ((x.side == "ask" and q <= 0)
@@ -1532,7 +1531,7 @@ class LiveApp:
             q, p_fair, h, p.q_max, book.best_excluding("bid", own["bid"]),
             book.best_excluding("ask", own["ask"]), p.api_taker_theta, p.taker_rebate,
             buffer=p.exit_buffer, min_qty=p.exit_min_qty, fee_unrebated=p.exit_fee_unrebated,
-            book_age_s=age, max_book_age_s=p.exit_book_max_age_s)
+            book_age_s=age, max_book_age_s=p.exit_book_max_age_s, gamma=p.inv_gamma)
 
     def _own(self, slug: str) -> dict[str, dict[float, float]]:
         own: dict[str, dict[float, float]] = {"bid": {}, "ask": {}}
