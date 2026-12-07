@@ -6,6 +6,33 @@ date and a pointer to the evidence. When an entry turns out wrong, strike it thr
 say what replaced it. Longer write-ups live in `docs/results/`; the plan's status table
 tracks state, this file tracks knowledge.
 
+## Handoff (2026-12-07, ~22:20 UTC, third session)
+
+**Where we are.** BTC 5m market making at our speed looks structurally adverse: Polymarket's
+book leads every feed we have (fastest exchange book by ~100 to 200 ms), so our resting quotes
+fill mainly when stale (live 30 s markout -5 to -7c over 71 fills). The edge on every product
+goes to the maker at the front of the touch. An alt-coin mode (`--asset eth|sol|xrp`) was built
+and paper-tested for an hour per coin: inconclusive per contract with 7 to 8 windows (30 s:
+XRP -6.1c, ETH -2.0c, SOL +1.3c, intervals ±6 to 12c), and mechanically we still fill behind one
+fast maker, so no live alt test on that design. PR #3 merged to `main`; branch `alt-coin-test`
+holds 6 commits since (not pushed): stream unsubscribe fix, z-space spot shift, gamma p(1 - p)
+skew and exits (`inv_gamma = 0.02`), cluster-t run intervals, Student-t link (null), alt paper
+results. 815 unit tests and 71 fault drills pass. Recorders running detached: `us-record`,
+`stream-brti`, `record-signals` (now also ETH/SOL/XRP-USD). chrony fixed (polls 16 to 64 s).
+
+**Open decision (the user's):** one more narrow paper attempt ("quote only when we'd be first":
+step inside 3c+ spreads or only with ~0 queue ahead), or adopt Gemini's stop criteria and stop
+market making on these products. Gemini round 7 (our problem and conclusion, asking for
+solutions) is drafted for the user to paste; its answer lands in `gemini_resp.md`; vet every
+claim against code and data before acting (rounds 1 to 6 verdicts in
+`docs/results/gemini_review_assessment_20261207.md`; it made checkable errors in rounds 2, 5, 6).
+
+**Next.** Push `alt-coin-test` and open a PR when the user asks. A live run to confirm the
+netting fix on the wire (any live run under the $10 guard; netting caused both Dec 7 K11
+trips). Resume the alt settle fetch only if the alt census still matters. Pending smaller items:
+pause calibration by marginal markout (needs a strict trade-through replay), Crypto.com alt
+books, the BTC-jump cross trigger for alts.
+
 ## Handoff (2026-12-07, ~17:30 UTC, second session)
 
 **Done this session (merged to `main` as PR #3; now on `alt-coin-test`):** K7 times the venue wire only;
