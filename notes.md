@@ -32,7 +32,10 @@ cancel-all fix first.
 - **2026-12-07 · Cancel-all lists orders that already filled.** `POST /v1/orders/open/cancel`
   returned `canceledOrderIds: ["E6831VF055PA"]` 14 ms after that order had filled (private
   `EXECUTION_TYPE_FILL` at 15:46:49.005). Never treat that list as "no fill": look up
-  `cumQuantity`. Live run 3 missed the fill until K9 caught it.
+  `cumQuantity`. Live run 3 missed the fill until K9 caught it. Fixed: listed orders stay
+  tracked as cancel-acked, a 404 lookup falls back to the private frames' `cumQuantity`, and
+  dropped orders are kept 30 s so a trailing fill report is still booked (a K9 ghost covers
+  them, so nothing is booked twice).
 - **2026-12-07 · A short shows as negative `netPositionDecimal`** (`-1.0000`, `qtySold` 1) in
   `GET /v1/portfolio/positions`. Settles the VERIFY.
 - **2026-12-07 · Settlement P&L in the ledger and on the venue agree to the cent** (run 3:

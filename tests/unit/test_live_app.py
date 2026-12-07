@@ -1459,3 +1459,83 @@ def test_live_config_spaces_forced_reconciles_and_caps_requests():
     cfg = tomllib.loads((Path(__file__).parents[2] / "config" / "live_us.toml").read_text())
     assert LiveParams.from_config(cfg).force_reconcile_min_s >= 1.0
     assert cfg["us"]["requests_per_second"] <= 5.0
+
+
+# ---- cancel-all lists a just-filled order (Dec 7 live run 3, order E6831VF055PA) ----
+def _run3(tmp_path, monkeypatch, frame_before_reconcile=True):
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    venue, books, app = make_app(tmp_path, clock, params=LiveParams(force_reconcile_min_s=1.0))
+    app.feed.level = K * (1 + 7e-4)
+    frame(books, clock)
+    run(app, clock)
+    oid = venue.orders[0]["id"]
+    venue.fill(oid)                          # filled at the venue ...
+    real_cancel_all = venue.cancel_all
+
+    async def lists_the_filled_order(slugs=None):
+        await real_cancel_all(slugs)
+        return [oid]                         # ... yet the cancel-all reply lists it
+    venue.cancel_all = lists_the_filled_order
+
+    async def lookup_404(o):
+        raise ApiError(404, '{"message":"not found"}', f"/v1/order/{o}")
+    venue.order = lookup_404                 # and the lookup 404s right after the cancel
+    t_fill = clock[0] + 0.01
+    asyncio.run(app._cancel_all(SLUG, "k3_nowcast: test"))
+    fill_frame = json.dumps({"orderSubscriptionUpdate": {"execution": {
+        "type": "EXECUTION_TYPE_FILL", "order": {"id": oid, "cumQuantity": 1}}}})
+    return clock, venue, books, app, oid, t_fill, fill_frame
+
+
+def test_cancel_all_reply_does_not_drop_a_filled_order_and_the_trailing_frame_books_it(
+        tmp_path, monkeypatch):
+    clock, venue, books, app, oid, t_fill, fill_frame = _run3(tmp_path, monkeypatch)
+    assert oid in app.orders and app.orders[oid].cancel_acked is not None   # still tracked
+    app.on_private_frame(t_fill + 0.015, fill_frame)                        # 15 ms later
+    assert app._urgent_reconcile
+    clock[0] += 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.stats["fills"] == 1 and app.q[SLUG] == 1.0
+    assert app.fills[-1].t_src == "private"
+    assert app.stats["mismatches"] == 0
+    assert _switch_state(app, "k9_reconciliation")["state"] != "latched"
+
+
+def test_a_fill_reported_after_the_order_was_dropped_is_still_booked(tmp_path, monkeypatch):
+    clock, venue, books, app, oid, t_fill, fill_frame = _run3(tmp_path, monkeypatch)
+    # the venue's positions lag the fill, so the routine reconcile sees nothing amiss
+    real_positions = venue.positions
+
+    async def lagging_positions():
+        return {}
+    venue.positions = lagging_positions
+    clock[0] += 1.1                          # routine reconcile before the frame: 404, dropped
+    frame(books, clock)
+    run(app, clock)
+    assert oid not in app.orders and oid in app._dropped
+    venue.positions = real_positions
+    app.on_private_frame(clock[0], fill_frame)   # the fill report trails the drop
+    assert app._urgent_reconcile
+    clock[0] += 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.stats["fills"] == 1 and app.q[SLUG] == 1.0
+    assert app.fills[-1].t_src == "private"
+    assert app.stats["mismatches"] == 0
+
+
+def test_k9_ghost_covers_dropped_orders_so_a_late_report_is_not_booked_twice(
+        tmp_path, monkeypatch):
+    clock, venue, books, app, oid, t_fill, fill_frame = _run3(tmp_path, monkeypatch)
+    clock[0] += 1.1                          # positions show the fill first: K9 ghost
+    frame(books, clock)
+    run(app, clock)
+    assert app.stats["mismatches"] == 1 and app.q[SLUG] == 1.0
+    assert oid not in app._dropped
+    app.on_private_frame(clock[0], fill_frame)   # the trailing report is now ignored
+    clock[0] += 1.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.stats["fills"] == 1 and app.q[SLUG] == 1.0

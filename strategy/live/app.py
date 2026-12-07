@@ -113,6 +113,9 @@ K14_DAY = "k14_day_loss"           # daily loss at l_d_usd: stops the trading da
 K_LEDGER = "ledger_write"          # a ledger write failed: latched until reset_ledger_halt()
 CALENDAR = ("calendar_maintenance", "calendar_macro", "calendar_next_window")
 TERMINAL_STATES = ("FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED")
+# Orders taken off tracking stay known this long, so a fill reported after the drop (a private
+# frame that trails a cancel, as on Dec 7 live run 3) is still booked.
+DROPPED_KEEP_S = 30.0
 RECON_READS = 3      # reads per reconcile before a gap or balance change is acted on (B4, B6)
 SETTLE_RETRY_MAX_S = 240.0   # a failing settlement lookup backs off up to this (B7)
 
@@ -323,6 +326,7 @@ class LiveApp:
         self.cancel_ms: list[float] = []
         self._prev_reconcile_t: float | None = None
         self._priv_seen: dict[str, list[tuple[float, float | None]]] = {}
+        self._dropped: dict[str, tuple[Order, float]] = {}   # see DROPPED_KEEP_S
         self._cancel_sent: dict[str, float] = {}   # orders whose cancel failed (a race)
         self._all_fills: list[Fill] = []
         self._windows_out: list[dict] = []
@@ -601,13 +605,14 @@ class LiveApp:
         oo = await self.c.open_orders([w.slug])
         rc.oo, rc.orphans, rc.pos, rc.gap, rc.bal, rc.check = oo, [], None, 0.0, None, None
         open_by_id = {o["id"]: o for o in oo}
+        self._late_fills(w.slug, now, rc)
         for oid, o in list(self.orders.items()):
             if o.slug != w.slug:
                 continue
             v = open_by_id.get(oid)
             if v is None:   # left the book, cancel-acked, or open listing lagged
                 if oid in self.cancelled:
-                    self.orders.pop(oid, None)
+                    self._drop(o, now)
                     rc.changed = True
                     continue
                 got = await self._gone(o, now)
@@ -666,6 +671,9 @@ class LiveApp:
                     ghost = Order("?", w.slug, side, px, abs(rc.gap), abs(rc.gap), now, px,
                                   ghost=True)
                     self._on_fill(ghost, abs(rc.gap), now)
+                # The ghost stands for every unseen fill in this window: a late private report
+                # on a dropped order must not book the same contracts a second time.
+                self._dropped = {k: v for k, v in self._dropped.items() if v[0].slug != w.slug}
             self.q = rc.pos
         if rc.orphans:
             self._freeze(now, f"{len(rc.orphans)} open order(s) this run did not place",
@@ -706,6 +714,37 @@ class LiveApp:
         self._last_balance = -math.inf
         self.log("kill_switch", name=K11, state="released", approved_by=approved_by, note=note)
 
+    def _drop(self, o: Order, now: float) -> None:
+        """Stop tracking `o` (gone or terminal), keeping it for DROPPED_KEEP_S in case a fill on
+        it is reported late."""
+        self.orders.pop(o.id, None)
+        self.cancelled.add(o.id)
+        self._dropped[o.id] = (o, now)
+
+    def _priv_cum(self, oid: str) -> float | None:
+        """The highest cumQuantity any private frame showed for `oid`, or None."""
+        cums = [c for _, c in self._priv_seen.get(oid, []) if c is not None]
+        return max(cums) if cums else None
+
+    def _late_fills(self, slug: str, now: float, rc) -> None:
+        """Book fills that private frames report on orders already dropped (a cancel-all reply
+        can list an order that filled just before the cancel landed: Dec 7 live run 3)."""
+        for oid, (o, t0) in list(self._dropped.items()):
+            if now - t0 > DROPPED_KEEP_S:
+                del self._dropped[oid]
+                continue
+            if o.slug != slug:
+                continue
+            pcum = self._priv_cum(oid)
+            if pcum is None or pcum <= o.qty - o.leaves + 1e-9:
+                continue
+            self.log("late_fill", id=oid, side=o.side, price=o.price, cum=pcum,
+                     booked=round(o.qty - o.leaves, 6))
+            got = self._book_delta(o, pcum - (o.qty - o.leaves), now)
+            o.leaves = max(0.0, o.qty - pcum)
+            rc.inferred += got
+            rc.changed = True
+
     async def _gone(self, o: Order, now: float) -> float:
         """An order left the book without our cancel (or after our cancel ack), or the listing
         lagged. Only cumQuantity counts: non-terminal orders stay tracked; terminal orders move
@@ -718,9 +757,12 @@ class LiveApp:
                      status=e.status if isinstance(e, ApiError) else None)
         cum = _num(v.get("cumQuantity"))
         if cum is None:
-            self.orders.pop(o.id, None)
+            # The lookup 404s right after a cancel (Dec 7). A private frame's cumQuantity is the
+            # venue's own execution report: use it before assuming anything.
+            cum = self._priv_cum(o.id)
+        if cum is None:
+            self._drop(o, now)
             if o.cancel_acked is not None:
-                self.cancelled.add(o.id)
                 return 0.0
             return self._on_fill(o, o.leaves, now) if o.leaves > 1e-9 else 0.0
         state = str(v.get("state") or "")
@@ -730,11 +772,9 @@ class LiveApp:
             o.leaves = max(0.0, o.qty - cum)
             if o.leaves > 1e-9:
                 return booked
-            self.orders.pop(o.id, None)
-            self.cancelled.add(o.id)
+            self._drop(o, now)
             return booked
-        self.orders.pop(o.id, None)
-        self.cancelled.add(o.id)
+        self._drop(o, now)
         if o.cancel_acked is None:
             if state.endswith("EXPIRED"):
                 self.stats["expired"] += 1
@@ -761,8 +801,7 @@ class LiveApp:
         booked = self._book_delta(o, cum - (o.qty - o.leaves), now)
         o.leaves = max(0.0, o.qty - cum)
         if str(v.get("state") or "").endswith(TERMINAL_STATES):
-            self.orders.pop(o.id, None)
-            self.cancelled.add(o.id)
+            self._drop(o, now)
         return booked
 
     def _taker_fee_delta(self, o: Order, q0: float, q1: float) -> Decimal:
@@ -1618,10 +1657,18 @@ class LiveApp:
                     self._cancel_sent[oid] = send_t
             self._force_reconcile = self._urgent_reconcile = True
             return
+        # The reply lists orders that filled just before the cancel landed (Dec 7 live run 3), so
+        # a listed order is cancel-acked, not dropped: the next reconcile reads its cumQuantity.
         cancelled_ids = set(ids)
+        ack_t = time.time()
         for i in ids:
-            self.cancelled.add(i)
-            self.orders.pop(i, None)
+            if (o := self.orders.get(i)) is not None:
+                o.cancel_acked = ack_t
+                self._cancel_sent[i] = send_t
+            else:
+                self.cancelled.add(i)
+        if ids:
+            self._force_reconcile = True
         fail_t = time.time()
         for oid, o in self.orders.items():
             if o.slug in slug_set and oid not in cancelled_ids:
@@ -1642,9 +1689,14 @@ class LiveApp:
                          why=f"{why}; sweep of untracked orders", error=repr(e)[:500])
             else:
                 self._sweep = False
-                for i in ids:
-                    self.cancelled.add(i)
-                    self.orders.pop(i, None)
+                ack_t = time.time()
+                for i in ids:   # tracked ones stay until a reconcile reads their cumQuantity
+                    if (o := self.orders.get(i)) is not None:
+                        o.cancel_acked = ack_t
+                    else:
+                        self.cancelled.add(i)
+                if ids:
+                    self._force_reconcile = True
                 self.stats["canceled"] += len(ids)
                 self.log("cancel_all", slug=w.slug, why=f"{why}; sweep of untracked orders",
                          n=len(ids))
@@ -2065,7 +2117,7 @@ class LiveApp:
                 oid = None
                 for k in ("id", "orderId", "order_id"):
                     v = obj.get(k)
-                    if isinstance(v, str) and v in self.orders:
+                    if isinstance(v, str) and (v in self.orders or v in self._dropped):
                         oid = v
                         break
                 if oid is not None:
@@ -2092,7 +2144,7 @@ class LiveApp:
             lst = self._priv_seen.setdefault(oid, [])
             if len(lst) < 500:
                 lst.append((t, cum))
-            o = self.orders.get(oid)
+            o = self.orders.get(oid) or self._dropped.get(oid, (None, 0.0))[0]
             if cum is not None and o is not None and cum > o.qty - o.leaves + 1e-9:
                 self._urgent_reconcile = True   # a fill: book it now, not at the next slot
         self._force_reconcile = True

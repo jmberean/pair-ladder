@@ -163,5 +163,9 @@ def test_k13_loop_stall_cancels_every_quote_then_the_loop_requotes(rig, monkeypa
     assert rig.app.stats["watchdog"] == 1
     after = rig.venue.calls[n_before:]
     assert after[0] == "balances"                  # run() reads the balance first
-    assert after[1:3] == ["cancel_all", "create"], after
+    # cancel-all, then (Dec 7 live run 3) a reconcile reads the cancelled order's cumQuantity
+    # before the loop requotes: the venue's cancel-all reply can list a just-filled order
+    assert after[1] == "cancel_all", after
+    first_create = after.index("create")
+    assert "open_orders" in after[2:first_create] and "order" in after[2:first_create], after
     assert len(rig.venue.created) == 2
