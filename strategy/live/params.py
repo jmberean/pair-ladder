@@ -52,10 +52,12 @@ class LiveParams:
     index_stale_s: float = 2.0
     book_stale_s: float = 1.0
     print_without_book_s: float = 1.0
+    feed_reset_s: float = 5.0           # #1: quoting resumes after this long healthy (plan 7.6)
     # risk (7.6), scaled to $10
     d_max_usd_per_bp: float = 1.0
     v_max_usd: float = 5.0
-    l_w_usd: float = 5.0                # worst-case loss per window
+    l_w_usd: float = 5.0                # worst-case loss per window (block, and kill switch 14)
+    l_d_usd: float = 15.0               # daily loss: kill switch 14 stops the day ($75 scaled)
     markout_breaker_c: float = -1.0
     markout_n: int = 20
     markout_pause_s: float = 900.0
@@ -101,6 +103,7 @@ class LiveParams:
     headroom_clear_margin: float = 0.05
     clock_check_s: float = 60.0         # #12: NTP offset cadence (off the loop)
     clock_max_ms: float = 5.0           # #12: halt while |offset| is above this
+    clock_max_age_s: float = 180.0      # #12: older than this halts like no reading (3x check)
     clock_server: str = "time.apple.com"
     balance_tol_usd: float = 0.02       # #11: unexplained cash tolerance
     balance_lag_s: float = 180.0        # #11: venue posting lag allowed for our flows
@@ -144,6 +147,11 @@ class LiveParams:
             raise ValueError("headroom_cancel must not exceed headroom_throttle")
         if self.exit_buffer < 0 or self.exit_min_qty < 0 or self.exit_book_max_age_s < 0:
             raise ValueError("exit_buffer, exit_min_qty and exit_book_max_age_s must be >= 0")
+        if self.clock_max_age_s <= self.clock_check_s:
+            raise ValueError("clock_max_age_s must exceed clock_check_s, or every reading expires "
+                             "between checks")
+        if self.feed_reset_s < 0 or self.l_d_usd <= 0 or self.l_w_usd <= 0:
+            raise ValueError("feed_reset_s must be >= 0; l_w_usd and l_d_usd must be > 0")
         Schedule.from_params(self)      # raises on a bad zone, time or macro event
 
     @classmethod

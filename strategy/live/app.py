@@ -45,6 +45,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
 
+from ledger.export import trading_day
 from ledger.fees import us_taker_fee
 from ledger.store import Ledger
 from metadata.monitor import (
@@ -58,7 +59,7 @@ from recorder.us_stream import parse_trade, settlement_row
 from risk.guard import Guard, GuardError
 from strategy.live import calendar, kpi, research
 from strategy.live.capture import DurableLog
-from strategy.live.cash import CashModel, fill_flow, payout, taker_fee_gross
+from strategy.live.cash import CashCheck, CashModel, fill_flow, payout, taker_fee_gross
 from strategy.live.exits import Exit, exit_decision, net_fee_per_contract
 from strategy.live.fair import Fair, fair
 from strategy.live.index_feed import IndexFeed
@@ -78,23 +79,31 @@ from venues.pm_us.account import net_up, usd_cash
 from venues.pm_us.books import VenueBooks
 from venues.pm_us.client import ApiError, OrderStateUnknown
 from venues.pm_us.markets import Window, window_at
-from venues.pm_us.orders import Quote, intent_for, order_request, worst_case_cost
+from venues.pm_us.orders import Quote, intent_for, order_request, venue_price, worst_case_cost
 from venues.pm_us.venue_checks import check_good_till, check_short_convention
 from venues.pm_us.ws import MARKET_DATA, TRADE, _ts_ns
 
 log = logging.getLogger(__name__)
 
 # kill switch names (plan 7.6 table numbers in the comments)
+K1 = "k1_feed"                     # stale feed or book: cancels, resumes after feed_reset_s healthy
 K3 = "k3_nowcast"                  # nowcast residual above kill_nowcast_bp
 K7_WIDEN = "k7_ack_widen"          # ack latency above ack_widen_x: widen quotes
 K7_CANCEL = "k7_ack_cancel"        # ack latency above ack_cancel_x: cancel all
 K8_THROTTLE = "k8_throttle"        # rate headroom low: skip non-essential requotes
 K8_CANCEL = "k8_cancel"            # rate headroom critical: cancel all
 K9 = "k9_reconciliation"           # latched until reset_recon_freeze()
+K10 = "k10_fill_busted"            # a fill the venue took back: reconciled; latched for review
 K11 = "k11_balance"                # latched until reset_balance_halt()
-K12 = "k12_clock"                  # NTP offset above clock_max_ms
+K12 = "k12_clock"                  # NTP offset above clock_max_ms, or reading older than max age
+K14_WINDOW = "k14_window_loss"     # window worst-case loss at l_w_usd: stops the window
+
+K14_DAY = "k14_day_loss"           # daily loss at l_d_usd: stops the trading day (17:00 ET)
 K_LEDGER = "ledger_write"          # a ledger write failed: latched until reset_ledger_halt()
 CALENDAR = ("calendar_maintenance", "calendar_macro", "calendar_next_window")
+TERMINAL_STATES = ("FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED")
+RECON_READS = 3      # reads per reconcile before a gap or balance change is acted on (B4, B6)
+SETTLE_RETRY_MAX_S = 240.0   # a failing settlement lookup backs off up to this (B7)
 
 
 @dataclass
@@ -128,6 +137,27 @@ class Fill:
     t_src: str = "detect"        # "private", "estimated" or "ghost"
     marks: dict = field(default_factory=dict)   # "1","5","30","60","settle" -> cents
     rec: dict | None = None      # the fill row written at fill time (features included)
+    cash: float = 0.0            # cash the fill moved, USD, fee included (kill switch 14)
+
+
+@dataclass
+class _Recon:
+    """One reconciliation: the fills it booked (cumulative over its reads) and what the last
+    read saw (the fields after `inferred` are replaced by every read)."""
+    q_old: float                 # the slug's position before this reconcile
+    inferred: float = 0.0        # signed position change booked from orders, all reads so far
+    changed: bool = False
+    oo: list[dict] = field(default_factory=list)
+    orphans: list[str] = field(default_factory=list)
+    pos: dict[str, float] | None = None
+    gap: float = 0.0             # venue position minus q_old + inferred, on the last read
+    bal: float | None = None
+    reserved: float = 0.0
+    check: CashCheck | None = None
+
+    def suspect(self) -> bool:
+        return abs(self.gap) > 1e-6 or (self.check is not None
+                                        and self.check.status == "unexplained")
 
 
 @dataclass
@@ -159,9 +189,11 @@ class LiveApp:
         self.risk = Risk(p)
         self.schedule = calendar.Schedule.from_params(p)
         self.switches = Switches(
-            Switch(K3), Switch(K7_WIDEN, halts=False), Switch(K7_CANCEL),
-            Switch(K8_THROTTLE, halts=False), Switch(K8_CANCEL),
-            Switch(K9, latch=True), Switch(K11, latch=True), Switch(K12),
+            Switch(K1, halts=False), Switch(K3), Switch(K7_WIDEN, halts=False),
+            Switch(K7_CANCEL), Switch(K8_THROTTLE, halts=False), Switch(K8_CANCEL),
+            Switch(K9, latch=True), Switch(K10, halts=False, latch=True),
+            Switch(K11, latch=True), Switch(K12),
+            Switch(K14_WINDOW, latch=True), Switch(K14_DAY, latch=True),
             Switch(CALENDAR[0]), Switch(CALENDAR[1]), Switch(CALENDAR[2]),
             *([Switch(K_LEDGER, latch=True)] if ledger is not None else []),
         )
@@ -169,11 +201,18 @@ class LiveApp:
         self.clock_probe = clock_probe or partial(ntp_offset, p.clock_server)
         self.clock_offset_ms: float | None = None
         self.clock_err_ms: float | None = None
+        self._clock_read_t = -math.inf         # when the offset in force was measured (B8)
         self._clock_at = -math.inf
         self._clock_task: asyncio.Task | None = None
         self._postonly_re = re.compile(p.postonly_reject_re, re.I)
         self.recon_mismatch: dict | None = None
         self._sweep = False            # cancel venue orders we do not track, on the next halt
+        self._booked: set[str] = set()  # fill ids already booked: a fill is booked once (B5)
+        self._unknown_state: str | None = None  # a create's outcome is unknown (B3)
+        self._k1_healthy_t: float | None = None  # kill switch 1: start of the current healthy spell
+        self._settle_fails: dict[str, int] = {}  # consecutive failed settlement lookups, per slug
+        self._loss_day: str | None = None        # trading day of kill switch 14's day limit
+        self._day_cash: float | None = None      # cash when that trading day began
         self._bal_status = "explained"
         self._exit_hold: str | None = None
         self._headroom: float | None = None
@@ -220,7 +259,7 @@ class LiveApp:
                       "fills": 0, "exits": 0, "watchdog": 0, "mismatches": 0,
                       "refreshed": 0, "expired": 0, "venue_canceled": 0,
                       "throttled": 0, "rule_changes": 0, "postonly_rejected": 0,
-                      "kill_trips": 0, "clock_failed": 0}
+                      "kill_trips": 0, "clock_failed": 0, "busts": 0, "stage_errors": 0}
         # venue checks (good-till-date, short convention), once per run before quoting
         self.gtd_on = False
         self.gtd_checked = p.gtd_s <= 0
@@ -372,6 +411,9 @@ class LiveApp:
                     self._past_windows[w.slug] = w
                     self._rolling_kpi(now, f"window rolled ({w.slug})")
                 self.window = nw
+                if self.switches.release(K14_WINDOW, now):    # kill switch 14: next window
+                    self.log("kill_switch", name=K14_WINDOW, state="released",
+                             approved_by="window rolled", note=nw.slug)
                 self.log("window", slug=nw.slug, start=nw.start, end=nw.end,
                          status=str(nw.raw.get("status")))
                 await self._subscribe(nw.slug)
@@ -414,85 +456,110 @@ class LiveApp:
 
     # ---- reconciliation and fills ---------------------------------------------------------
     async def _reconcile(self, w: Window, now: float, *, force_positions: bool = False) -> None:
+        """Reconcile orders, positions and cash with the venue (kill switches 9, 10 and 11).
+
+        The reads (open orders, positions, balance) happen at different moments, so a fill that
+        lands between two of them shows in one and not the next. A read that does not add up (a
+        position gap, or a balance the booked flows cannot explain) is read again, fresh: every
+        tracked order is looked up, then positions and balance. Only what the last read still
+        cannot explain is acted on: a gap books a ghost fill and latches kill switch 9, an
+        unexplained balance latches kill switch 11. Each fill is booked once (`_on_fill` refuses
+        an id it has booked), so a re-read never counts a fill twice. A completed reconcile
+        clears the unknown-create hold (B3)."""
         self._prev_reconcile_t = (self._last_reconcile if self._last_reconcile > -math.inf
                                   else now - 5.0)
         self._last_reconcile = now
+        rc = _Recon(q_old=self.q.get(w.slug, 0.0))
+        for n in range(RECON_READS):
+            await self._recon_read(w, now, rc, fresh=n > 0,
+                                   force_positions=force_positions or n > 0)
+            if not rc.suspect():
+                break
+            if n + 1 < RECON_READS:
+                self.log("recon_reread", slug=w.slug, read=n + 1, gap=round(rc.gap, 6),
+                         diff=None if rc.check is None else round(rc.check.diff, 4))
+        self._recon_settle(w, now, rc)
+        self._unknown_state = None
+
+    async def _recon_read(self, w: Window, now: float, rc: _Recon, *, fresh: bool,
+                          force_positions: bool) -> None:
+        """One read of the venue: open orders, then (when `fresh`) a lookup of each tracked
+        order, then positions and balance when due. Fills and busts are booked as they are seen,
+        so every later check uses the flows already in the books."""
         oo = await self.c.open_orders([w.slug])
+        rc.oo, rc.orphans, rc.pos, rc.gap, rc.bal, rc.check = oo, [], None, 0.0, None, None
         open_by_id = {o["id"]: o for o in oo}
-        inferred = 0.0
-        order_changed = False
         for oid, o in list(self.orders.items()):
             if o.slug != w.slug:
                 continue
             v = open_by_id.get(oid)
-            if v is None:
+            if v is None:   # left the book without our cancel: filled, expired or cancelled
                 del self.orders[oid]
-                order_changed = True
+                rc.changed = True
                 if oid not in self.cancelled and o.leaves > 1e-9:
-                    inferred += await self._gone(o, now)
+                    rc.inferred += await self._gone(o, now)
                 continue
             leaves = float(v.get("leavesQuantity", v.get("quantity", o.leaves)))
-            if leaves < o.leaves - 1e-9:
-                order_changed = True
-                inferred += self._on_fill(o, o.leaves - leaves, now)
+            if abs(leaves - o.leaves) > 1e-9:
+                rc.changed = True
+                if leaves < o.leaves:
+                    rc.inferred += self._on_fill(o, o.leaves - leaves, now)
+                else:   # kill switch 10: the venue took fill quantity back
+                    rc.inferred += self._on_bust(o, leaves - o.leaves, now)
                 o.leaves = leaves
+            if fresh:
+                got = await self._lookup_open(o, now)
+                rc.inferred += got
+                rc.changed = rc.changed or abs(got) > 1e-9
         # kill switch 9: an open order this run did not place (a crash leftover, a manual order)
-        orphans = [i for i in open_by_id if i not in self.orders and i not in self.cancelled]
-        need_pos = (
-            force_positions
-            or order_changed
-            or self.cash is None
-            or now - self._last_pos_reconcile >= self.p.reconcile_positions_s
-        )
-        gap = 0.0
-        if need_pos:
+        rc.orphans = [i for i in open_by_id if i not in self.orders and i not in self.cancelled]
+        if (force_positions or rc.changed or self.cash is None
+                or now - self._last_pos_reconcile >= self.p.reconcile_positions_s):
             self._last_pos_reconcile = now
-            pos = net_up(await self.c.positions())
-            if self._start_pending:
-                self._start_capture(pos, oo)
-            q_old, q_new = self.q.get(w.slug, 0.0), pos.get(w.slug, 0.0)
-            gap = q_new - (q_old + inferred)
-            if abs(gap) > 1e-6:
-                # kill switch 9: book the fill we did not see at our last price on that side,
-                # so the cash model and the P&L stay close, then freeze until a manual reset
-                side = "bid" if gap > 0 else "ask"
-                px = self.last_px.get(side)
-                self.stats["mismatches"] += 1
-                self.log("position_mismatch", slug=w.slug, q_old=q_old, q_new=q_new,
-                         inferred=inferred, booked_side=side, booked_px=px)
-                self._freeze(now, f"position mismatch: venue {q_new:+g}, our books "
-                             f"{q_old + inferred:+g}",
-                             {"slug": w.slug, "q_old": q_old, "q_new": q_new,
-                              "inferred": inferred, "booked_side": side, "booked_px": px})
-                if px is not None:
-                    ghost = Order("?", w.slug, side, px, abs(gap), abs(gap), now, px,
-                                  ghost=True)
-                    self._on_fill(ghost, abs(gap), now)
-            self.q = pos
-        else:
-            pos = self.q
-        if orphans:
-            self._freeze(now, f"{len(orphans)} open order(s) this run did not place",
-                         {"slug": w.slug, "order_ids": orphans[:10]})
-        need_bal = (
-            self.cash is None
-            or inferred
-            or abs(gap) > 1e-6
-            or self.cashm.pending
-            or now - self._last_balance >= self.p.reconcile_positions_s
-        )
-        if need_bal:
+            rc.pos = net_up(await self.c.positions())
+            rc.gap = rc.pos.get(w.slug, 0.0) - (rc.q_old + rc.inferred)
+        if (self.cash is None or rc.inferred or abs(rc.gap) > 1e-6 or self.cashm.pending
+                or fresh or now - self._last_balance >= self.p.reconcile_positions_s):
             self._last_balance = now
-            bal = usd_cash(await self.c.balances())
-            self.cash = bal
-            if self.cash0 is None:
-                self.cash0 = bal
-            reserved = sum(worst_case_cost(
+            rc.bal = usd_cash(await self.c.balances())
+            rc.reserved = sum(worst_case_cost(
                 o["intent"], float(o["price"]["value"]),
                 float(o.get("leavesQuantity", o.get("quantity", 0))), self.conv) for o in oo)
-            self._balance_check(now, bal, reserved)
-            self._ledger_balance(now, bal, reserved)
-        self.g.sync(self.cash if self.cash is not None else 0.0, oo, pos)
+            rc.check = self.cashm.check(now, rc.bal, rc.reserved)
+
+    def _recon_settle(self, w: Window, now: float, rc: _Recon) -> None:
+        """Act on the last read. A gap it still shows is a mismatch (kill switch 9: a ghost fill at
+        our last price on that side, then a freeze). Orphans freeze. The balance is checked last,
+        so it is judged against the flows booked, ghost included (kill switch 11)."""
+        if rc.pos is not None:
+            if self._start_pending:
+                self._start_capture(rc.pos, rc.oo)
+            if abs(rc.gap) > 1e-6:
+                q_new = rc.pos.get(w.slug, 0.0)
+                side = "bid" if rc.gap > 0 else "ask"
+                px = self.last_px.get(side)
+                self.stats["mismatches"] += 1
+                self.log("position_mismatch", slug=w.slug, q_old=rc.q_old, q_new=q_new,
+                         inferred=rc.inferred, booked_side=side, booked_px=px)
+                self._freeze(now, f"position mismatch: venue {q_new:+g}, our books "
+                                  f"{rc.q_old + rc.inferred:+g}",
+                             {"slug": w.slug, "q_old": rc.q_old, "q_new": q_new,
+                              "inferred": rc.inferred, "booked_side": side, "booked_px": px})
+                if px is not None:
+                    ghost = Order("?", w.slug, side, px, abs(rc.gap), abs(rc.gap), now, px,
+                                  ghost=True)
+                    self._on_fill(ghost, abs(rc.gap), now)
+            self.q = rc.pos
+        if rc.orphans:
+            self._freeze(now, f"{len(rc.orphans)} open order(s) this run did not place",
+                         {"slug": w.slug, "order_ids": rc.orphans[:10]})
+        if rc.bal is not None:
+            self.cash = rc.bal
+            if self.cash0 is None:
+                self.cash0 = rc.bal
+            self._balance_check(now, rc.bal, rc.reserved)
+            self._ledger_balance(now, rc.bal, rc.reserved)
+        self.g.sync(self.cash if self.cash is not None else 0.0, rc.oo, self.q)
 
     def _freeze(self, now: float, reason: str, detail: dict) -> None:
         """Kill switch 9: cancel everything (on the next halt pass), latch until reset."""
@@ -521,32 +588,10 @@ class LiveApp:
         self._last_balance = -math.inf
         self.log("kill_switch", name=K11, state="released", approved_by=approved_by, note=note)
 
-    def reset_ledger_halt(self, approved_by: str = "operator", note: str = "") -> None:
-        """Manual reset of the ledger halt. Retries the writes that failed, in order, and clears
-        the halt only once every one is in the ledger. Raises ValueError when no ledger is
-        attached or the halt is not latched, or when a write still fails."""
-        if self.ledger is None or self.switches.get(K_LEDGER).state != "latched":
-            raise ValueError("no ledger halt to clear")
-        now = time.time()
-        if not self._ledger_drain(now):
-            raise ValueError(f"the ledger still fails: {self.switches.get(K_LEDGER).reason}")
-        self.switches.release(K_LEDGER, now)
-        self.log("kill_switch", name=K_LEDGER, state="released", approved_by=approved_by,
-                 note=note)
-
-    def _balance_check(self, now: float, bal: float, reserved: float) -> None:
-        c = self.cashm.check(now, bal, reserved)
-        if c.status != self._bal_status:
-            self._bal_status = c.status
-            if c.status == "pending":
-                self.log("balance_pending", diff=round(c.diff, 4), tol=round(c.tol, 4))
-        if c.status == "unexplained":     # kill switch 11
-            self._latch(K11, now, f"unexplained balance change {c.diff:+.2f} USD "
-                                  f"(tolerance {c.tol:.2f})")
-
     async def _gone(self, o: Order, now: float) -> float:
         """An order left the book without our cancel: filled, expired (good-till-date) or
-        cancelled by the venue (halts cancel all orders). Only cumQuantity is a fill."""
+        cancelled by the venue (halts cancel all orders). Only cumQuantity counts: the order's
+        cumulative quantity against what is booked decides the fill (or a bust)."""
         try:
             v = await self.c.order(o.id)
         except ApiError as e:
@@ -564,9 +609,40 @@ class LiveApp:
         if not state.endswith("FILLED"):
             self.log("order_gone", id=o.id, side=o.side, price=o.price, state=state,
                      filled=round(max(new, 0.0), 6))
-        return self._on_fill(o, new, now) if new > 1e-9 else 0.0
+        return self._book_delta(o, new, now)
+
+    async def _lookup_open(self, o: Order, now: float) -> float:
+        """A fresh read asks the venue about an order still on the list. The listing can lag a
+        fill, and the order's cumulative quantity is the record. A terminal state takes the order
+        off our tracking (it is no longer ours to sweep or to quote against)."""
+        try:
+            v = await self.c.order(o.id)
+        except ApiError as e:
+            self.log("order_lookup_failed", id=o.id, status=e.status)
+            return 0.0
+        cum = _num(v.get("cumQuantity"))
+        if cum is None:
+            return 0.0
+        booked = self._book_delta(o, cum - (o.qty - o.leaves), now)
+        o.leaves = o.qty - cum
+        if str(v.get("state") or "").endswith(TERMINAL_STATES):
+            self.orders.pop(o.id, None)
+            self.cancelled.add(o.id)
+        return booked
+
+    def _book_delta(self, o: Order, delta: float, now: float) -> float:
+        """Book a change in an order's cumulative fill: a fill if positive, a bust if negative.
+        Returns the signed position change. The caller then sets the order's leaves."""
+        if delta > 1e-9:
+            return self._on_fill(o, delta, now)
+        if delta < -1e-9:
+            return self._on_bust(o, -delta, now)
+        return 0.0
 
     def _on_fill(self, o: Order, qty: float, now: float) -> float:
+        """Book `qty` more filled on `o`. Returns the signed position change. A fill id is booked
+        once (B5): a repeat from a ghost, a re-read or a lookup of the same cumulative quantity
+        is a no-op and returns 0."""
         b = self.books.get(o.slug)
         cum = o.qty - o.leaves + qty
         if o.ghost:
@@ -574,8 +650,16 @@ class LiveApp:
         else:
             fid = f"{o.id}:{_qty_key(cum)}"
             t_fill, src = self._fill_time(o, now, cum)
+        if fid in self._booked:
+            return 0.0
+        self._booked.add(fid)
+        intent = o.intent or intent_for(o.side, self.q.get(o.slug, 0.0))
+        cash = fill_flow(intent, o.price, qty)
+        if o.exit:   # the taker fee, net of the rebate, is part of what the fill cost us
+            gross = taker_fee_gross(self.p.api_taker_theta, qty, o.price)
+            cash -= gross * (1 - self.p.taker_rebate)
         f = Fill(t_fill, o.slug, o.side, o.price, qty, b.mid if b else None, o.exit,
-                 fid=fid, t_src=src)
+                 fid=fid, t_src=src, cash=cash)
         w = self._window_of(o.slug)
         f.rec = self._fill_record(f, o, qty, now, w, b, self.decision.fair)
         self.fills.append(f)
@@ -584,7 +668,6 @@ class LiveApp:
         self.stats["fills"] += 1
         self.log("fill", slug=o.slug, side=o.side, price=o.price, qty=qty, exit=o.exit,
                  order=o.id, fid=fid, t_src=src, mid=f.mid, cancel_race=o.id in self._cancel_sent)
-        intent = o.intent or intent_for(o.side, self.q.get(o.slug, 0.0))
         self.cashm.flow(now, fill_flow(intent, o.price, qty))
         if o.exit:
             self.cashm.taker_fee(now, taker_fee_gross(self.p.api_taker_theta, qty, o.price),
@@ -594,6 +677,81 @@ class LiveApp:
         self._ledger_fill(o, qty, now, intent, cum)
         self._write("fills", f.rec, sync=True)
         return qty if o.side == "bid" else -qty
+
+    def _on_bust(self, o: Order, qty: float, now: float) -> float:
+        """Kill switch 10: the venue took `qty` of one of our fills back (busted or adjusted).
+
+        The fill's cash and position reverse, so the books agree with the venue, and the fill is
+        busted in the ledger when that is a whole fill. The switch latches for a manual review
+        (plan 7.6: reconcile and alert; quoting is not halted). Returns the signed position
+        change."""
+        b = self.books.get(o.slug)
+        before = o.qty - o.leaves                       # cumulative booked before this bust
+        fid = f"{o.id}:{_qty_key(before)}"
+        intent = o.intent or intent_for(o.side, self.q.get(o.slug, 0.0))
+        cash = -fill_flow(intent, o.price, qty)
+        self.cashm.flow(now, cash)
+        bust_id = f"{o.id}:bust:{_qty_key(before - qty)}"
+        self._booked.add(bust_id)
+        f = Fill(now, o.slug, o.side, o.price, -qty, b.mid if b else None, o.exit,
+                 fid=bust_id, t_src="bust", cash=cash)
+        self.window_fills[o.slug].append(f)
+        self.stats["busts"] += 1
+        reason = f"fill busted or adjusted: {qty:g} of order {o.id} ({o.side} {o.price:.2f})"
+        self.log("fill_busted", slug=o.slug, side=o.side, price=o.price, qty=qty, order=o.id,
+                 fid=fid)
+        whole = next((x for x in self.window_fills.get(o.slug, []) if x.fid == fid), None)
+        if self.ledger is not None:
+            if whole is not None and abs(whole.qty - qty) < 1e-9:
+                self._ledger_write(now, "bust", "record_bust", fid, reason, local_ts=now)
+            else:
+                self.log("bust_ledger_manual", fid=fid, qty=qty,
+                         why="a part of a fill: the ledger busts whole fills; fix it by hand")
+        self._latch(K10, now, reason)
+        return -qty if o.side == "bid" else qty
+
+    def reset_ledger_halt(self, approved_by: str = "operator", note: str = "") -> None:
+        """Manual reset of the ledger halt. Retries the writes that failed, in order, and clears
+        the halt only once every one is in the ledger. Raises ValueError when no ledger is
+        attached or the halt is not latched, or when a write still fails."""
+        if self.ledger is None or self.switches.get(K_LEDGER).state != "latched":
+            raise ValueError("no ledger halt to clear")
+        now = time.time()
+        if not self._ledger_drain(now):
+            raise ValueError(f"the ledger still fails: {self.switches.get(K_LEDGER).reason}")
+        self.switches.release(K_LEDGER, now)
+        self.log("kill_switch", name=K_LEDGER, state="released", approved_by=approved_by,
+                 note=note)
+
+    def reset_bust_halt(self, approved_by: str = "operator", note: str = "") -> None:
+        """Manual review of kill switch 10 (a busted or adjusted fill): clears the latch. The
+        books were already reconciled when it tripped. Raises ValueError when not latched."""
+        now = time.time()
+        if not self.switches.release(K10, now):
+            raise ValueError("no fill-bust review pending")
+        self.log("kill_switch", name=K10, state="released", approved_by=approved_by, note=note)
+
+    def reset_loss_halt(self, approved_by: str = "operator", note: str = "") -> None:
+        """Manual review of kill switch 14's daily limit: the operator has checked the day, so the
+        day's loss is measured again from the current cash. The limit also clears by itself at
+        the next trading day (17:00 ET). Raises ValueError when the day limit is not latched."""
+        now = time.time()
+        if not self.switches.release(K14_DAY, now):
+            raise ValueError("no daily loss halt to clear")
+        if self.cash is not None:
+            self._day_cash = self.cash
+        self.log("kill_switch", name=K14_DAY, state="released", approved_by=approved_by,
+                 note=note)
+
+    def _balance_check(self, now: float, bal: float, reserved: float) -> None:
+        c = self.cashm.check(now, bal, reserved)
+        if c.status != self._bal_status:
+            self._bal_status = c.status
+            if c.status == "pending":
+                self.log("balance_pending", diff=round(c.diff, 4), tol=round(c.tol, 4))
+        if c.status == "unexplained":     # kill switch 11
+            self._latch(K11, now, f"unexplained balance change {c.diff:+.2f} USD "
+                                  f"(tolerance {c.tol:.2f})")
 
     # ---- ledger (plan 7.8) -----------------------------------------------------------------
     def _window_of(self, slug: str) -> Window | None:
@@ -738,7 +896,15 @@ class LiveApp:
             if now < due:
                 continue
             self.settle_due[slug] = now + 15
-            m = await self.c.market(slug)
+            try:
+                m = await self.c.market(slug)
+            except ApiError as e:   # B7: retry with backoff; the rest of the tick still runs
+                n = self._settle_fails[slug] = self._settle_fails.get(slug, 0) + 1
+                wait = min(15.0 * 2 ** (n - 1), SETTLE_RETRY_MAX_S)
+                self.settle_due[slug] = now + wait
+                self.log("settle_error", slug=slug, status=e.status, attempt=n, retry_s=wait)
+                continue
+            self._settle_fails.pop(slug, None)
             row = settlement_row(m, int(now * 1000)) if m else None
             if row is None:
                 continue
@@ -845,9 +1011,14 @@ class LiveApp:
         if self.clock_offset_ms is None:
             self._switch(K12, now, True, "clock offset not measured yet")
         else:
-            off = self.clock_offset_ms
-            self._switch(K12, now, abs(off) > p.clock_max_ms,
-                         f"clock offset {off:+.2f} ms, limit {p.clock_max_ms:g} ms")
+            off, age = self.clock_offset_ms, now - self._clock_read_t
+            if age > p.clock_max_age_s:   # B8: a failed probe must not keep an old offset valid
+                self._switch(K12, now, True, f"clock reading {age:.0f} s old, limit "
+                                             f"{p.clock_max_age_s:g} s (last offset {off:+.2f} ms)")
+            else:
+                self._switch(K12, now, abs(off) > p.clock_max_ms,
+                             f"clock offset {off:+.2f} ms, limit {p.clock_max_ms:g} ms")
+        self._loss_switches(w, now)
         mt = self.schedule.maintenance(now)
         self._switch(CALENDAR[0], now, mt is not None, mt or "")
         mr = self.schedule.macro_release(now)
@@ -855,6 +1026,42 @@ class LiveApp:
         nxt = self.next_window.start if self.next_window is not None else None
         nw = self.schedule.next_window(now, w.end, nxt)
         self._switch(CALENDAR[2], now, nw is not None, nw or "")
+
+    def window_loss(self, slug: str) -> float:
+        """Plan 7.6 worst-case window loss, USD: the cash the window's fills have cost so far (fees
+        included; an open position pays 0 in its worst outcome, so its cost is already in) plus
+        the worst-case cost of every resting opening order, as the guard counts it."""
+        realized = sum(f.cash for f in self.window_fills.get(slug, []))
+        resting = sum(worst_case_cost(o.intent, venue_price(o.intent, o.price, self.conv),
+                                      o.leaves, self.conv)
+                      for o in self.orders.values()
+                      if o.slug == slug and not o.exit and o.intent)
+        return max(0.0, -realized) + resting
+
+    def _loss_switches(self, w: Window, now: float) -> None:
+        """Kill switch 14 (plan 7.6). The window's worst-case loss at l_w_usd stops the window; it
+        clears when the window rolls (`_windows`). The session's loss at l_d_usd stops the trading
+        day (17:00 ET); it clears at the next trading day or on a manual reset."""
+        lw = self.window_loss(w.slug)
+        self._switch(K14_WINDOW, now, lw >= self.p.l_w_usd,
+                     f"window worst-case loss {lw:.2f} USD, limit {self.p.l_w_usd:g}")
+        day = trading_day(now)
+        if day != self._loss_day and self.cash is not None:   # a new trading day: loss from zero
+            if self._loss_day is not None and self.switches.release(K14_DAY, now):
+                self.log("kill_switch", name=K14_DAY, state="released",
+                         approved_by="trading day rolled", note=day)
+            self._loss_day, self._day_cash = day, self.cash
+        ld = self._day_loss()
+        if ld is not None:
+            self._switch(K14_DAY, now, ld >= self.p.l_d_usd,
+                         f"day loss {ld:.2f} USD, limit {self.p.l_d_usd:g}")
+
+    def _day_loss(self) -> float | None:
+        """Plan 7.6 daily loss, USD: the cash lost since the trading day began, plus the worst-case
+        cost of resting orders and of orders sent but not yet seen (the guard's terms)."""
+        if self._day_cash is None or self.cash is None:
+            return None
+        return max(0.0, self._day_cash - self.cash) + self.g.resting_cost + sum(self.g.pending)
 
     def _clock_schedule(self, now: float) -> None:
         """Start an NTP check when due. It runs off the loop, so ticks never wait for it."""
@@ -879,10 +1086,30 @@ class LiveApp:
             self.log("clock_probe_failed", error=err)
             return
         self.clock_offset_ms, self.clock_err_ms = float(r[0]), float(r[1])
+        self._clock_read_t = now
         self.log("clock", offset_ms=round(self.clock_offset_ms, 3),
                  err_ms=round(self.clock_err_ms, 3))
 
     # ---- decision --------------------------------------------------------------------------
+    def _feed_gate(self, now: float, bad: str | None) -> str | None:
+        """Kill switch 1 (plan 7.6): a stale feed or book cancels the market's quotes at once.
+        It resets only after `feed_reset_s` of continuous health (B1): a fresh frame alone does
+        not requote. Returns the reason to hold quotes, or None when quoting may go on."""
+        if bad is not None:
+            self._k1_healthy_t = None
+            self._switch(K1, now, True, bad)
+            return bad
+        if not self.switches.active(K1):
+            return None
+        if self._k1_healthy_t is None:
+            self._k1_healthy_t = now
+        healthy = now - self._k1_healthy_t
+        if healthy >= self.p.feed_reset_s:
+            self._switch(K1, now, False)
+            self._k1_healthy_t = None
+            return None
+        return f"feed healthy {healthy:.1f} s, quoting resumes after {self.p.feed_reset_s:g} s"
+
     def _decide(self, w: Window, now: float) -> Decision:
         p = self.p
         if self.manual_pause:
@@ -894,13 +1121,16 @@ class LiveApp:
             return Decision(reason=f"rule change paused: {diff_fields}")
         if reason := self.risk.paused(now):
             return Decision(reason=f"breaker: {reason}")
-        if bad := self.books.staleness(w.slug, now, p.book_stale_s, p.print_without_book_s):
-            return Decision(reason=bad)
+        mode = self.books.state.get(w.slug)   # kill switch 5: the venue's mode, auto when normal
+        if mode is not None and mode != "MARKET_STATE_OPEN":
+            return Decision(reason=f"market {mode.removeprefix('MARKET_STATE_').lower()}")
+        book_bad = self.books.staleness(w.slug, now, p.book_stale_s, p.print_without_book_s)
         book = self.books.get(w.slug)
         late = w.end - now < 120 and book is not None and book.mid is not None \
             and p.late_zone_lo < book.mid < p.late_zone_hi
-        if bad := self.feed.staleness(now, p.index_stale_s,
-                                      p.spot_stale_late_s if late else p.spot_stale_s):
+        feed_bad = None if book_bad else self.feed.staleness(
+            now, p.index_stale_s, p.spot_stale_late_s if late else p.spot_stale_s)
+        if bad := self._feed_gate(now, book_bad or feed_bad):
             return Decision(reason=bad)
         if self.feed.n_ret < p.sigma_min_obs:
             return Decision(reason=f"warming up: volatility ({self.feed.n_ret}/{p.sigma_min_obs})")
@@ -1037,6 +1267,10 @@ class LiveApp:
                 and self._postonly_re.search(e.body or "") is not None)
 
     async def _place(self, w: Window, want: Want, p_fair: float, exit: bool = False) -> None:
+        if self._unknown_state is not None:   # B3: never send past an unknown create unreconciled
+            self.log("order_skipped", side=want.side, price=want.price,
+                     why="a create's outcome is unknown: reconcile first")
+            return
         q = self.q.get(w.slug, 0.0)
         now = time.time()
         good_till = now + self.p.gtd_s if self.gtd_on else None
@@ -1059,6 +1293,8 @@ class LiveApp:
             return
         except ApiError as e:
             ack_ms = round((time.perf_counter() - t0) * 1000, 1)
+            if 400 <= e.status < 500:   # refused outright: it rests nowhere (B2)
+                self.g.release(req)
             if self._is_postonly_reject(req, e):
                 self.stats["postonly_rejected"] += 1
                 self.log("postonly_reject", side=want.side, price=want.price, status=e.status,
@@ -1234,30 +1470,48 @@ class LiveApp:
 
     # ---- loop ------------------------------------------------------------------------------
     async def tick(self, now: float) -> None:
+        """One loop. A create whose outcome is unknown sets the unknown-create hold (B3): until a
+        reconcile completes, the next loop reconciles before it sends anything."""
+        try:
+            await self._tick(now)
+        except OrderStateUnknown:
+            self._unknown_state = "a create's outcome is unknown"
+            raise
+
+    async def _tick(self, now: float) -> None:
         self._exit_hold = None
-        await self._windows(now)
+        await self._stage("windows", self._windows, now)
         w = self.window
         if w is None or not w.start <= now < w.end:
             self.decision = Decision(reason="no live window (venue halted or between windows)")
             return
-        if (
-            now - self._last_reconcile >= self.p.reconcile_orders_s
-            or now - self._last_pos_reconcile >= self.p.reconcile_positions_s
-        ):
-            await self._reconcile(w, now)
-        await self._k(w, now)
-        self._markouts(now)
-        await self._settlements(now)
+        # Every stage is isolated (B7): a failed read or research step is logged, and the kill
+        # switches and cancels below still run.
+        recon_ok = True
+        if self._unknown_state is not None:
+            recon_ok = await self._stage("reconcile", self._reconcile, w, now,
+                                         force_positions=True)
+        elif (now - self._last_reconcile >= self.p.reconcile_orders_s
+              or now - self._last_pos_reconcile >= self.p.reconcile_positions_s):
+            recon_ok = await self._stage("reconcile", self._reconcile, w, now)
+        await self._stage("index_lookup", self._k, w, now)
+        self._research(self._markouts, now)
+        await self._stage("settlements", self._settlements, now)
         self._clock_schedule(now)
         self._kill_switches(w, now)
         if self.cancel_request:
             self.cancel_request = False
-            await self._cancel_all(w.slug, "operator cancel-all")
+            await self._stage("cancel", self._cancel_all, w.slug, "operator cancel-all")
         if halts := self.switches.halt_reasons():
             d = Decision(reason="halted: " + "; ".join(halts), halt="; ".join(halts))
             self.decision = d
             await self._act(w, now, d)
-            self._record(w, now, d)
+            self._research(self._record, w, now, d)
+            return
+        if not recon_ok:   # no reconciled position or cash to decide on: quotes wait
+            d = Decision(reason="reconcile failed: quotes held until one completes")
+            self.decision = d
+            await self._act(w, now, d)
             return
         if not (self.gtd_checked and self.conv_checked):
             if wait := await self._venue_checks(w, now):
@@ -1270,7 +1524,33 @@ class LiveApp:
         d = self._decide(w, now)
         self.decision = d
         await self._act(w, now, d)
-        self._record(w, now, d)
+        self._research(self._record, w, now, d)
+
+    async def _stage(self, name: str, fn, *args, **kwargs) -> bool:
+        """Run one async tick stage. A failure is logged and the tick goes on (B7). An unknown
+        create still propagates: the caller must see it."""
+        try:
+            await fn(*args, **kwargs)
+        except OrderStateUnknown:
+            raise
+        except Exception as e:
+            self._stage_failed(name, e)
+            return False
+        return True
+
+    def _research(self, fn, *args) -> None:
+        """A sync research or bookkeeping step (markouts, history, KPIs, capture): a failure is
+        logged and the tick goes on (B7)."""
+        try:
+            fn(*args)
+        except Exception as e:
+            self._stage_failed(getattr(fn, "__name__", "research"), e)
+
+    def _stage_failed(self, name: str, e: Exception) -> None:
+        self.stats["stage_errors"] += 1
+        log.exception("stage %s failed; the loop goes on", name)
+        self._log_safely("stage_error", stage=name, error=type(e).__name__,
+                         detail=str(e)[:300])
 
     def _record(self, w: Window, now: float, d: Decision) -> None:
         if now - self._last_hist < 0.25:
@@ -1321,7 +1601,7 @@ class LiveApp:
                     await self.tick(time.time())
                 except ApiError as e:   # transient venue error: log and go on
                     self.log("api_error", status=e.status, path=e.path, body=e.body[:2000])
-                self._after_tick(time.time())
+                self._research(self._after_tick, time.time())   # KPIs and capture never stop it
                 self.stats["loops"] += 1
                 last = time.monotonic()
                 await asyncio.sleep(self.p.loop_interval_s)
@@ -1929,6 +2209,8 @@ class LiveApp:
                         "age_s": round(now - o.t, 1)} for o in self.orders.values()],
             "position": q, "cash": self.cash, "cash0": self.cash0, "pnl": pnl,
             "loss_used": loss_used, "loss_cap": self.g.caps.max_loss_usd,
+            "window_loss": None if w is None else round(self.window_loss(w.slug), 4),
+            "loss_limits": {"window": self.p.l_w_usd, "day": self.p.l_d_usd},
             "paused": paused, "manual_pause": self.manual_pause,
             "rule_paused": self.rule_monitor.is_paused(self._product),
             "rule_change": self._rule_change_view(),

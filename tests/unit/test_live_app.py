@@ -235,6 +235,10 @@ def frame(books, clock, bid=0.74, ask=0.75, state="MARKET_STATE_OPEN", slug=SLUG
 
 def run(app, clock, n=1):
     for _ in range(n):
+        # the live loop runs the NTP check every clock_check_s (off the loop); a test loop that
+        # jumps the clock must too, or the reading goes stale (kill switch 12, B8)
+        if clock[0] - app._clock_at >= app.p.clock_check_s:
+            asyncio.run(app.clock_check(clock[0]))
         asyncio.run(app.tick(clock[0]))
 
 

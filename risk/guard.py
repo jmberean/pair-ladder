@@ -85,6 +85,15 @@ class Guard:
     def trip(self, reason: str) -> None:
         self.tripped = self.tripped or reason
 
+    def release(self, req: dict) -> None:
+        """A create the venue refused outright (a definite 4xx: it rests nowhere). Its worst-case
+        cost stops counting at once, rather than at the next reconcile (up to 5 s later). An
+        unknown outcome (OrderStateUnknown) is never released: the order may be resting."""
+        cost = worst_case_cost(req["intent"], float(req["price"]["value"]),
+                               float(req["quantity"]), self.convention)
+        if cost in self.pending:
+            self.pending.remove(cost)
+
     def check(self, req: dict) -> None:
         if reason := self.killed():
             raise GuardError(f"killed: {reason}")
