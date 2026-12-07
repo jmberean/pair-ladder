@@ -568,9 +568,10 @@ def test_b6_midrun_400_goodtill_disables_gtd_and_stops_quoting_without_gtc_fallb
 
 def test_b6_slow_open_orders_hits_reconcile_deadline_cancels_and_trips_tick_watchdog(rigs):
     """B6 deadlines and tick watchdog: a sleeping `open_orders` times out `_reconcile` at
-    `reconcile_deadline_s`, cancels resting quotes within one tick, and trips the `run()`
-    tick watchdog (`stats['watchdog'] >= 1`)."""
-    rig = rigs(params=LiveParams(reconcile_deadline_s=0.1, tick_stall_s=0.08))
+    `reconcile_deadline_s`, cancels resting quotes within one tick, and a tick that outlasts
+    every deadline trips the `run()` tick watchdog (`stats['watchdog'] >= 1`). The stall limit
+    sits above the reconcile deadline, so a reconcile inside its deadline never trips it."""
+    rig = rigs(params=LiveParams(reconcile_deadline_s=0.1, tick_stall_s=0.2))
     rig.quote()
     assert rig.venue.orders
 
@@ -589,13 +590,51 @@ def test_b6_slow_open_orders_hits_reconcile_deadline_cancels_and_trips_tick_watc
     assert rig.app.stats["stage_errors"] >= 1
     assert rig.app.decision.reason == "reconcile failed: quotes held until one completes"
 
-    # Now drive run() over one slow reconcile tick: watchdog must log a tick stall.
+    # A slow reconcile alone ends at its deadline, under tick_stall_s: no watchdog.
+    assert rig.app.stats["watchdog"] == 0
+
+    # Work that no deadline covers stalls the tick: the watchdog logs it and cancels all.
     rig.advance(5.1)
     rig.frame()
+    real_tick = rig.app.tick
+
+    async def stalled_tick(now):
+        await real_tick(now)
+        await asyncio.sleep(0.3)
+
+    rig.app.tick = stalled_tick
     _stop_after_ticks(rig.app, 1)
     asyncio.run(asyncio.wait_for(rig.app.run(duration_s=None), 5.0))
     assert rig.app.stats["watchdog"] >= 1
     assert any(e["kind"] == "watchdog" and "tick_ms" in e for e in rig.app.recent)
+
+
+def test_b6_reconcile_inside_its_deadline_does_not_trip_tick_watchdog(rigs):
+    """Dec 7 paper run: a fill-triggered reconcile took ~1.05 s, over the old tick_stall_s of
+    1.0, so every fill pulled every quote. A reconcile that ends inside reconcile_deadline_s
+    must leave quotes up and the watchdog quiet."""
+    rig = rigs(params=LiveParams(reconcile_deadline_s=0.5, tick_stall_s=0.6))
+    rig.quote()
+    assert rig.venue.orders
+
+    real_oo = rig.venue.open_orders
+
+    async def slow_oo(slugs=None):
+        await asyncio.sleep(0.2)
+        return await real_oo(slugs)
+
+    rig.venue.open_orders = slow_oo
+    rig.advance(5.1)
+    rig.frame()
+    _stop_after_ticks(rig.app, 1)
+    asyncio.run(asyncio.wait_for(rig.app.run(duration_s=None), 5.0))
+    assert rig.app.stats["watchdog"] == 0
+    assert not any(e["kind"] == "watchdog" for e in rig.app.recent)
+
+
+def test_params_refuse_tick_stall_at_or_below_reconcile_deadline():
+    with pytest.raises(ValueError, match="tick_stall_s must exceed reconcile_deadline_s"):
+        LiveParams(reconcile_deadline_s=3.0, tick_stall_s=1.0)
 
 
 # ---- 3.1: transport error on cancel --------------------------------------------------------

@@ -136,7 +136,8 @@ class LiveParams:
     require_gtd: bool = True            # quote only after good-till-date passed its wire check
     reconcile_deadline_s: float = 3.0   # an in-loop reconcile past this is abandoned (quotes held)
     read_deadline_s: float = 1.5        # K lookup, settlements, cancel verification
-    tick_stall_s: float = 1.0           # a tick longer than this logs a stall and cancels all
+    tick_stall_s: float = 4.0           # a tick longer than this logs a stall and cancels all;
+                                        # above reconcile_deadline_s, which already caps a read
     # B1: a cancel is verified by an order lookup; a refused cancel is resent no sooner than this
     cancel_retry_s: float = 1.0
     # M7: order reconcile cadence while the private socket is down (B3 uses it as a trigger)
@@ -189,6 +190,10 @@ class LiveParams:
         if min(self.reconcile_deadline_s, self.read_deadline_s, self.tick_stall_s,
                self.cancel_retry_s, self.private_down_reconcile_s, self.late_window_s) <= 0:
             raise ValueError("deadlines, stall, retry and window seconds must be > 0")
+        if self.tick_stall_s <= self.reconcile_deadline_s:
+            # a tick may legally spend reconcile_deadline_s reading the venue (B6); a stall
+            # limit below it cancels every quote after each fill-triggered reconcile
+            raise ValueError("tick_stall_s must exceed reconcile_deadline_s")
         if not 0.5 <= self.ack_quantile < 1.0 or not 0.5 <= self.toxicity_pull_pctile < 1.0:
             raise ValueError("ack_quantile and toxicity_pull_pctile must be in [0.5, 1)")
         if self.reject_latch_n < 1:

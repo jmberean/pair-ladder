@@ -29,6 +29,7 @@ from venues.pm_us.venue_checks import good_till_iso, parse_time
 T0 = 1796000000.0            # window start; the clock starts 100 s in
 SLUG = "cpc-btc-updown-5m-2026-11-29-1013z"
 K = 90000.0
+_K_MONEY = {"value": str(K), "currency": "USD"}  # the wire shape of priceToBeat (Dec 7)
 
 
 def iso(t: float) -> str:
@@ -40,7 +41,7 @@ def market(status="MARKET_STATUS_OPEN", resolved_up=None, *,
     m = {"slug": slug, "status": status, "orderPriceMinTickSize": tick, "minimumTradeQty": 0.01,
          "feeCoefficient": fee, "outcomes": ["Yes", "No"],
          "assetPriceTerms": {"marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
-                             "asset": {"symbol": "btc"}, "horizon": "5m", "priceToBeat": K,
+                             "asset": {"symbol": "btc"}, "horizon": "5m", "priceToBeat": _K_MONEY,
                              "windowStart": iso(start), "windowEnd": iso(end)}}
     if resolved_up is not None:
         m["status"] = "MARKET_STATUS_RESOLVED"

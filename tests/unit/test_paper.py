@@ -31,6 +31,7 @@ from venues.pm_us.venue_checks import GTD, good_till_iso
 T0 = 1796000000.0
 SLUG = "cpc-btc-updown-5m-2026-11-29-1013z"
 K = 90000.0
+_K_MONEY = {"value": str(K), "currency": "USD"}  # the wire shape of priceToBeat (Dec 7)
 OPEN = "MARKET_STATE_OPEN"
 BUY, SELL_LONG, SELL_SHORT, BUY_SHORT = ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_LONG",
                                          "ORDER_INTENT_SELL_SHORT", "ORDER_INTENT_BUY_SHORT")
@@ -56,7 +57,7 @@ def market(resolved_up=None, *, slug=SLUG, start=T0, end=T0 + 300) -> dict:
     m = {"slug": slug, "status": "MARKET_STATUS_OPEN", "orderPriceMinTickSize": 0.01,
          "minimumTradeQty": 0.01, "feeCoefficient": 0.11, "outcomes": ["Yes", "No"],
          "assetPriceTerms": {"marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
-                             "asset": {"symbol": "btc"}, "horizon": "5m", "priceToBeat": K,
+                             "asset": {"symbol": "btc"}, "horizon": "5m", "priceToBeat": _K_MONEY,
                              "windowStart": iso(start), "windowEnd": iso(end)}}
     if resolved_up is not None:
         m["status"] = "MARKET_STATUS_RESOLVED"

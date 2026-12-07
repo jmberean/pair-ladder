@@ -1529,6 +1529,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="short price convention of the paper venue, used only while "
                           "[us] short_price_convention is unverified")
     up_.add_argument("--no-browser", action="store_true", help="do not open the dashboard")
+    up_.add_argument("-v", "--verbose", action="store_true")
     cd = sub.add_parser("check-docs",
                         help="venue docs and notices check (plan 7.2); exit 1 on change")
     cd.add_argument("--env", default="live_us")
@@ -1649,7 +1650,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     a = ap.parse_args(argv)
-    logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING,
+    logging.basicConfig(level=logging.INFO if getattr(a, "verbose", False) else logging.WARNING,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = loader.load(a.env)
     return {"backfill": cmd_backfill, "census": cmd_census, "coverage": cmd_coverage,

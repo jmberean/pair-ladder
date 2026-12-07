@@ -157,10 +157,12 @@ gtd_s = 10.0
 gtd_refresh_s = 3.0
 require_gtd = true
 # In-loop venue reads have deadlines (audit B6): a slow venue holds quotes instead of
-# blocking the loop with quotes resting. A tick longer than tick_stall_s cancels all.
+# blocking the loop with quotes resting. A tick longer than tick_stall_s cancels all; it must
+# exceed reconcile_deadline_s (a fill-triggered reconcile legally takes ~1 s; at 1.0 every
+# fill pulled every quote in the Dec 7 paper run).
 reconcile_deadline_s = 3.0
 read_deadline_s = 1.5
-tick_stall_s = 1.0
+tick_stall_s = 4.0
 cancel_retry_s = 1.0           # a refused cancel is resent only after a lookup shows it open (B1)
 private_down_reconcile_s = 1.0 # order reconcile cadence while the private socket is down (M7)
 spot_cancel_first = true       # p_fair = mid shifted by the model's spot move since that book (B5)

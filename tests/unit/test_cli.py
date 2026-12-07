@@ -731,3 +731,16 @@ def test_cmd_us_paper_capture_ledger_manifest_and_isolated_kill_file(
     (paper_dir / "KILL").write_text("")
     assert cli.cmd_us_paper(_paper_args(), cfg) == 2
     assert "kill file" in capsys.readouterr().out
+
+
+def test_every_subcommand_parses_with_the_attributes_main_reads():
+    """main() reads `verbose` and `env` on every command; a subparser missing either crashed
+    `pl us-paper` at start (found in the pre-pilot paper run, Dec 7, 2026)."""
+    import argparse
+
+    ap = cli.build_parser()
+    sub = next(a for a in ap._actions if isinstance(a, argparse._SubParsersAction))
+    for name, parser in sub.choices.items():
+        dests = {a.dest for a in parser._actions}
+        assert "verbose" in dests, name
+        assert "env" in dests, name

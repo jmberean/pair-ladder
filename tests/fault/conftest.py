@@ -35,6 +35,7 @@ from venues.pm_us.venue_checks import parse_time
 
 ASSET, HORIZON, STEP = "btc", "5m", 300
 K = 90000.0
+_K_MONEY = {"value": str(K), "currency": "USD"}  # the wire shape of priceToBeat (Dec 7)
 BASE = 1795999800.0          # a 5 min window start (divisible by 300), Nov 29 2026, 10:10 UTC
 CROSS_BODY = '{"message":"order would cross (participateDontInitiate)"}'
 
@@ -66,7 +67,8 @@ def window_doc(slug: str, start: float, *, up: bool | None = None, tick: float =
     m = {"slug": slug, "status": "MARKET_STATUS_OPEN", "orderPriceMinTickSize": tick,
          "minimumTradeQty": 0.01, "feeCoefficient": fee, "outcomes": ["Yes", "No"],
          "assetPriceTerms": {"marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
-                             "asset": {"symbol": ASSET}, "horizon": HORIZON, "priceToBeat": K,
+                             "asset": {"symbol": ASSET}, "horizon": HORIZON,
+                             "priceToBeat": _K_MONEY,
                              "windowStart": iso(start), "windowEnd": iso(start + STEP)}}
     if up is not None:
         m["status"] = "MARKET_STATUS_RESOLVED"

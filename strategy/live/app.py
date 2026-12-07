@@ -488,9 +488,10 @@ class LiveApp:
         # docs: re-fetch at most every 2 s, stop after 60 s, then back off
         self._k_poll[w.slug] = (now + (2.0 if now - w.start < 60 else 10.0), n + 1)
         m = await self.c.market(w.slug)
-        k = (m.get("assetPriceTerms") or {}).get("priceToBeat")
-        if k not in (None, ""):
-            self.k[w.slug] = float(k)
+        # the venue sends a money object {"value": "46616.35", "currency": "USD"} (seen Dec 7)
+        k = _num((m.get("assetPriceTerms") or {}).get("priceToBeat"))
+        if k is not None:
+            self.k[w.slug] = k
             ko = self.k_ours.get(w.slug)
             self.log("k", slug=w.slug, k=float(k), k_ours=ko, after_s=round(now - w.start, 1),
                      diff_bp=None if ko is None else round((ko - float(k)) / float(k) * 1e4, 3))
@@ -2728,6 +2729,9 @@ def _delta_ms(a: float | None, b: float | None) -> float | None:
 
 
 def _num(v) -> float | None:
+    """A number, a numeric string, or a venue money object {"value": "46616.35", ...}."""
+    if isinstance(v, dict):
+        v = v.get("value")
     try:
         return None if v in (None, "") else float(v)
     except (TypeError, ValueError):
