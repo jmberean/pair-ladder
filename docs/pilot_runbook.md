@@ -53,9 +53,12 @@ against the access key ID and each request signature before it is written.
 4. **Probes (once per key, not per run).** `uv run pl us-probe --live` settles the short
    convention and the good-till-date expiry on the wire. A run repeats both checks at its
    first open window, so this is for an early warning, not a requirement.
-5. **Clock.** System Settings, Date & Time: "Set automatically" on. The app checks NTP
-   every minute and halts above 5 ms (kill switch 12). The manifest records the offset at
-   start.
+5. **Clock.** chrony keeps the Mac within about 1 ms of NTP (installed Dec 7, 2026 from
+   `ops/chrony/`: `sudo bash ops/chrony/install.sh`; it runs at boot as a launchd daemon, and
+   macOS's own "Set time and date automatically" is off so the two do not fight). Check with
+   `/opt/homebrew/opt/chrony/bin/chronyc tracking`: "System time" well under 0.005 s and a `*`
+   source. No `sntp` step is needed before a run. The app checks NTP every minute and halts
+   above 5 ms (kill switch 12). The manifest records the offset at start.
 6. **Config values to check in `config/live_us.toml` (edit by hand; the run never edits them):**
    - `[live] balance_reserves_resting` and `balance_reserves_classify`: keep
      `balance_reserves_resting = false` until confirmed; `balance_reserves_classify = true`

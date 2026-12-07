@@ -113,9 +113,11 @@ since the rate fix. Halts: K9 once (cancel-all bug, fixed), K11 once (short marg
 
 ## Operations
 
-- **2026-12-07 · Kill switch 12 (5 ms clock) needs a fresh clock.** The Mac drifts 5 to 7 ms;
-  `sudo sntp -sS time.apple.com` before a run brings it to ~1.5 ms. `sntp` readings carry
-  6 to 10 ms of error on their own.
+- **2026-12-07 · chrony now disciplines the clock** (`ops/chrony/`, launchd daemon at boot,
+  macOS network time off). First reading: 0.0002 ms from NTP, Apple's server within 1.4 ms.
+  Gotcha: macOS wipes `/var/run` at boot, so the daemon creates `/var/run/chrony` before
+  starting chronyd. Before this, the Mac drifted 5 to 7 ms and needed `sudo sntp -sS` before
+  each run (K12 halts at 5 ms; `sntp` readings carry 6 to 10 ms of error).
 - **2026-12-07 · After each run, `uv run python scripts/collect_run.py`** gathers the run's
   rows, ledger and report into `data/live_us/runs/<env>/<run>/`.
 - **2026-12-07 · The kill file stops a run cleanly** (`touch data/live_us/KILL`) and must be
