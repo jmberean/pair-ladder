@@ -8,7 +8,8 @@
 "Others' best" leaves out our own resting size, so we never improve on ourselves, and
 the clamps keep every quote post-only safe (never at or through the opposite touch).
 A resting quote is kept (queue position) unless fair moved more than theta x h since it
-was placed, it sits on the wrong side of r (within h/2), or it fell behind the touch.
+was placed or it sits on the wrong side of r (within h/2). With `chase_touch` it is also
+cancelled when it fell behind the touch (someone improved on it).
 """
 
 from __future__ import annotations
@@ -48,7 +49,10 @@ def reservation(p_fair: float, q: float, h: float, q_max: float) -> float:
 
 def no_quote_reason(p: LiveParams, *, now: float, start: float, end: float, p_fair: float,
                     mid: float | None, delta_c_per_bp: float, sigma_bp: float, h: float,
-                    nowcast_ok: bool) -> str | None:
+                    nowcast_ok: bool, resting: bool = False) -> str | None:
+    """Why not to quote now, or None. `resting`: we have quotes resting in this market, so
+    the moneyness band is widened by `band_hysteresis` on both edges (enter inside the band,
+    leave only beyond it plus the margin)."""
     left = end - now
     if now - start < p.min_seconds_after_open:
         return "too early in window"
@@ -57,13 +61,18 @@ def no_quote_reason(p: LiveParams, *, now: float, start: float, end: float, p_fa
     near_50 = p.late_zone_lo < p_fair < p.late_zone_hi
     if left < p.late_zone_s and near_50:
         return "late zone"
-    if not nowcast_ok and left < 120 and near_50:
-        return "nowcast off near 50c, last 120 s"
+    if not nowcast_ok and left < p.late_window_s and near_50:
+        return f"nowcast off near 50c, last {p.late_window_s:g} s"
     if mid is None:
         return "one-sided book"
-    if not p.min_abs_moneyness <= abs(mid - 0.5) <= p.max_abs_moneyness:
+    # Rounded: abs(0.70 - 0.5) is 0.19999999999999996 in floats, which put a 0.70 mid outside
+    # a 0.20 band edge while 0.30 was inside (Dec 7 live decision rows).
+    m = round(abs(mid - 0.5), 9)
+    margin = p.band_hysteresis if resting else 0.0
+    if not p.min_abs_moneyness - margin <= m <= p.max_abs_moneyness + margin:
         return "outside moneyness band"
-    if abs(delta_c_per_bp) / 100 * sigma_bp * math.sqrt(p.our_reaction_p95_s) >= 0.5 * h:
+    if (abs(delta_c_per_bp) / 100 * sigma_bp * math.sqrt(p.our_reaction_p95_s)
+            >= p.delta_latency_frac * h):
         return "delta/latency rule"
     return None
 
@@ -88,12 +97,18 @@ def target_quotes(p: LiveParams, p_fair: float, h: float, q: float, book: Book,
 
 def keep_resting(side: str, price: float, want: float | None, *, p_fair: float,
                  p_at_quote: float, r: float, h: float, theta: float,
-                 others_best: float | None, throttled: bool = False) -> bool:
+                 others_best: float | None, throttled: bool = False,
+                 chase_touch: bool = True) -> bool:
     """Keep a resting quote instead of cancel-replacing it (queue position matters).
 
     `throttled` (rate headroom low, kill switch 8) skips the requotes that are only price
     drift: a quote still on the safe side of r and behind no one stays, whatever its price.
-    It does not keep a quote that is no longer wanted at all."""
+    It does not keep a quote that is no longer wanted at all.
+
+    `chase_touch` False keeps a safe quote that someone improved on, resting behind the
+    touch (plan 7.4 allows "at or behind"). Dec 7 live run 2: another maker improved on 81
+    of our 82 quotes within milliseconds, so chasing the touch cancel-replaced every quote
+    after ~0.3 s and ran the account into 429s."""
     if want is None:
         return False
     if not throttled:
@@ -102,5 +117,9 @@ def keep_resting(side: str, price: float, want: float | None, *, p_fair: float,
         if abs(p_fair - p_at_quote) > theta * h:
             return False
     if side == "bid":
-        return price <= r - h / 2 + 1e-9 and others_best is not None and price >= others_best
-    return price >= r + h / 2 - 1e-9 and others_best is not None and price <= others_best
+        safe = price <= r - h / 2 + 1e-9
+        at_touch = others_best is not None and price >= others_best
+    else:
+        safe = price >= r + h / 2 - 1e-9
+        at_touch = others_best is not None and price <= others_best
+    return safe and (at_touch or not chase_touch)

@@ -35,6 +35,8 @@ from venues.pm_us.client import ApiError
 
 FILL_TYPES = ("EXECUTION_TYPE_FILL", "EXECUTION_TYPE_PARTIAL_FILL")
 GTD = "TIME_IN_FORCE_GOOD_TILL_DATE"
+FINAL_STATES = ("ORDER_STATE_EXPIRED", "ORDER_STATE_CANCELED", "ORDER_STATE_FILLED",
+                "ORDER_STATE_REJECTED")
 
 Sleep = Callable[[float], Awaitable[None]]
 
@@ -106,7 +108,7 @@ async def _cancel_quiet(client, oid: str, slug: str) -> str | None:
 
 
 async def check_good_till(client, slug: str, *, px: float = 0.01, qty: float = 1.0,
-                          ahead_s: float = 5.0, wait_s: float = 8.0,
+                          ahead_s: float = 5.0, wait_s: float = 8.0, settle_s: float = 3.0,
                           clock: Callable[[], float] | None = None,
                           sleep: Sleep | None = None) -> dict:
     """ok True when the venue accepts goodTillTime and expires the order by itself."""
@@ -143,10 +145,22 @@ async def check_good_till(client, slug: str, *, px: float = 0.01, qty: float = 1
         out["why"] = f"still open {wait_s:g} s after its good-till time"
         out["cancel_error"] = await _cancel_quiet(client, oid, slug)
         return out
-    try:
-        final = await client.order(oid)
-    except ApiError as e:
-        final = {"error": f"HTTP {e.status}"}
+    # The order lookup lags the book: on Dec 7 the venue expired the order 2 ms after its
+    # good-till time (private frame EXECUTION_TYPE_EXPIRED) while GET /v1/order 160 ms
+    # later still read ORDER_STATE_NEW, leavesQuantity 1. Re-read until a final state.
+    final: dict = {}
+    reads = 0
+    settle_until = clock() + settle_s
+    while True:
+        reads += 1
+        try:
+            final = await client.order(oid)
+        except ApiError as e:
+            final = {"error": f"HTTP {e.status}"}
+        if final.get("state") in FINAL_STATES or clock() >= settle_until:
+            break
+        await sleep(0.25)
+    out["state_reads"] = reads
     state = final.get("state")
     out.update(state=state, gone_after_gtt_s=round(gone_at - gtt, 3),
                cum_qty=_qty(final.get("cumQuantity")))

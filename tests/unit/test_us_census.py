@@ -208,3 +208,25 @@ def test_us_census_end_to_end(btc5m, params):
     assert set(out.side_qty) <= {"stream", "quote", "tick"}
     assert out.split["stream"].shares > 0 and set(out.markouts) == {5, 30}
     assert "markout 5 s" in us_census.format_extras(out)
+
+
+def test_us_census_drop_sources_unsides_tick_rule_fills(btc5m, params):
+    w1 = int(datetime(2026, 12, 6, 17, 25, tzinfo=UTC).timestamp())
+    markets = pl.DataFrame([_settled(w1, True, "a")])
+    rows = [(w1 * S + (10 + 10 * k) * S, "a", 0.40 + 0.01 * (k % 5), 3.0) for k in range(20)]
+    fills = _tns(rows)
+    prints = _prints([(t, t, s, p, q, k % 2 == 0, KNOWN, UNSPEC)
+                      for k, (t, s, p, q) in enumerate(rows) if k % 3 == 0])
+
+    def load_day(day):
+        if day == "2026-12-06":
+            return fills, prints, pl.DataFrame()
+        return fills.head(0), prints.head(0), pl.DataFrame()
+
+    prog = [us_census.FeeProgram(0, "api-taker-rebate-70pct")]
+    full = us_census.run(load_day, markets, btc5m, params, prog, w1, w1 + 300, (5,))
+    exact = us_census.run(load_day, markets, btc5m, params, prog, w1, w1 + 300, (5,),
+                          drop_sources=("tick",))
+    tick_qty = full.side_qty.get("tick", 0.0)
+    assert tick_qty > 0
+    assert exact.unsided_qty == pytest.approx(full.unsided_qty + tick_qty)

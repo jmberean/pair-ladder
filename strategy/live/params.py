@@ -6,7 +6,8 @@ Every key lives in config/live_us.toml [live]; `from_config` rejects unknown key
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
+from datetime import datetime
 
 from strategy.live.calendar import Schedule
 
@@ -25,6 +26,7 @@ class LiveParams:
     competitor_reaction_s: float = 0.01
     venue_taker_delay_s: float = 0.0
     theta: float = 0.5                  # requote when fair moves more than theta x h
+    chase_touch: bool = True            # cancel a resting quote someone improved on (7.4)
     size: float = 1.0                   # contracts per quote
     q_max: float = 10.0                 # contracts per market
     min_seconds_after_open: float = 3.0
@@ -34,6 +36,21 @@ class LiveParams:
     stop_quoting_s: float = 5.0         # no quotes at all in the last seconds
     min_abs_moneyness: float = 0.20     # census band (hypothesis under test)
     max_abs_moneyness: float = 0.40
+    # A market already quoted leaves the band only beyond it by this much (hysteresis): Dec 7
+    # live runs 3 and 4, 15 of 19 band exits were back to quoting within 10 s.
+    band_hysteresis: float = 0.0
+    # Whipsaw guards (Gemini review round 5; off at 0). After a fill, the filled side stays
+    # flat for `fill_pause_s`. Both sides stay flat for `jump_pause_s` after the venue mid moves
+    # `jump_pause_c` cents within `jump_window_ms`, or its range over `range_window_s` reaches
+    # `range_pause_c` cents.
+    fill_pause_s: float = 0.0
+    jump_pause_c: float = 0.0
+    jump_window_ms: float = 300.0
+    range_pause_c: float = 0.0
+    range_window_s: float = 10.0
+    jump_pause_s: float = 15.0
+    # No quote while delta x sigma x sqrt(reaction) reaches this share of h (plan 7.4: 0.5).
+    delta_latency_frac: float = 0.5
     # fair value (7.3)
     model_weight: float = 0.5           # logit blend: b1 on the model, 1 - b1 on mid
     vol_model: str = "ewma"             # "ewma" | "har5" (E6 5s HAR-RV on 1m/5m/30m/6h)
@@ -130,10 +147,49 @@ class LiveParams:
     gtd_s: float = 10.0
     gtd_refresh_s: float = 3.0
     gtd_check_ahead_s: float = 5.0      # expiry of the check's far bid
+    # pre-pilot audit (docs/results/pre_pilot_audit.md) ------------------------------------
+    # B6: no quote rests unless it is a dead-man order; in-loop reads have deadlines
+    require_gtd: bool = True            # quote only after good-till-date passed its wire check
+    reconcile_deadline_s: float = 3.0   # an in-loop reconcile past this is abandoned (quotes held)
+    read_deadline_s: float = 1.5        # K lookup, settlements, cancel verification
+    tick_stall_s: float = 4.0           # a tick longer than this logs a stall and cancels all;
+                                        # above reconcile_deadline_s, which already caps a read
+    # B1: a cancel is verified by an order lookup; a refused cancel is resent no sooner than this
+    cancel_retry_s: float = 1.0
+    # M7: order reconcile cadence while the private socket is down (B3 uses it as a trigger)
+    private_down_reconcile_s: float = 1.0
+    # Minimum gap between forced reconciles (cancel acks, private frames). 0 = every tick.
+    # Unknown creates, failed cancels and private frames showing a fill never wait.
+    force_reconcile_min_s: float = 0.0
+    # B5: propagate spot moves between book frames into p_fair (the backtest's plan_mid)
+    spot_cancel_first: bool = True
+    # M3: the late zone for staleness and nowcast rules starts this long before the end
+    late_window_s: float = 120.0
+    # M5: kill switch 6 "manual on repeat": this many genuine-reject pauses within the window latch
+    reject_latch_n: int = 3
+    reject_latch_window_s: float = 3600.0
+    # M6: kill switch 7 compares this quantile of create and cancel acks (plan: p99 vs baseline)
+    ack_quantile: float = 0.95
+    # 3.3: classify on the wire whether currentBalance holds back resting bids
+    balance_reserves_classify: bool = True
+    # P5 (E7): pull quotes while the 1 s Coinbase move is in its top decile. Off by default
+    toxicity_pull: bool = False
+    toxicity_pull_pctile: float = 0.9
+    toxicity_window_s: float = 1800.0   # rolling sample of |1 s spot move| for the percentile
+    toxicity_min_obs: int = 300         # samples before the rule may pull
+    # M4: the API taker rebate ends here (UTC); `pl us-live` refuses to start after it unless
+    # taker_rebate is set to 0 (or this date is moved after checking the fees page)
+    taker_rebate_end: str = "2027-01-01T05:00:00Z"
+    # A/B by window parity (audit section 4): odd windows (window start // horizon) use these
+    # overrides, even windows the base values. Only keys in AB_KEYS are allowed.
+    ab: tuple[tuple[str, object], ...] = ()
 
     def __post_init__(self) -> None:
         if self.vol_model not in ("ewma", "har5"):
             raise ValueError(f"unknown vol_model {self.vol_model!r}; expected 'ewma' or 'har5'")
+        if self.force_reconcile_min_s < 0.0:
+            raise ValueError(
+                f"force_reconcile_min_s must be >= 0, got {self.force_reconcile_min_s}")
         if self.min_requote_ms < 0.0:
             raise ValueError(f"min_requote_ms must be >= 0, got {self.min_requote_ms}")
         object.__setattr__(self, "macro_events", tuple(self.macro_events))
@@ -153,6 +209,26 @@ class LiveParams:
         if self.feed_reset_s < 0 or self.l_d_usd <= 0 or self.l_w_usd <= 0:
             raise ValueError("feed_reset_s must be >= 0; l_w_usd and l_d_usd must be > 0")
         Schedule.from_params(self)      # raises on a bad zone, time or macro event
+        if min(self.reconcile_deadline_s, self.read_deadline_s, self.tick_stall_s,
+               self.cancel_retry_s, self.private_down_reconcile_s, self.late_window_s) <= 0:
+            raise ValueError("deadlines, stall, retry and window seconds must be > 0")
+        if self.tick_stall_s <= self.reconcile_deadline_s:
+            # a tick may legally spend reconcile_deadline_s reading the venue (B6); a stall
+            # limit below it cancels every quote after each fill-triggered reconcile
+            raise ValueError("tick_stall_s must exceed reconcile_deadline_s")
+        if not 0.5 <= self.ack_quantile < 1.0 or not 0.5 <= self.toxicity_pull_pctile < 1.0:
+            raise ValueError("ack_quantile and toxicity_pull_pctile must be in [0.5, 1)")
+        if self.reject_latch_n < 1:
+            raise ValueError("reject_latch_n must be >= 1")
+        datetime.fromisoformat(self.taker_rebate_end.replace("Z", "+00:00"))
+        ab = self.ab.items() if isinstance(self.ab, dict) else self.ab
+        ab = tuple(sorted((str(k), v) for k, v in ab))
+        bad = [k for k, _ in ab if k not in AB_KEYS]
+        if bad:
+            raise ValueError(f"[live.ab] keys not allowed: {bad}; allowed: {sorted(AB_KEYS)}")
+        object.__setattr__(self, "ab", ab)
+        if ab:
+            replace(self, ab=(), **dict(ab))   # the B arm must validate too
 
     @classmethod
     def from_config(cls, cfg: dict) -> LiveParams:
@@ -167,3 +243,27 @@ class LiveParams:
     def tau_gap_s(self) -> float:
         gap = self.our_reaction_p95_s - (self.competitor_reaction_s + self.venue_taker_delay_s)
         return max(0.0, gap) + self.tau_floor_s
+
+    @property
+    def horizon_s(self) -> int:
+        """Window length in seconds from `horizon` ("5m" -> 300, "1h" -> 3600)."""
+        n, unit = int(self.horizon[:-1]), self.horizon[-1]
+        return n * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+
+    def arm(self, window_start: float) -> tuple[str, LiveParams]:
+        """The A/B arm of a window and its parameters: "B" (base plus `ab` overrides) on odd
+        windows when `ab` is set, else "A" (this object)."""
+        if self.ab and int(window_start) // self.horizon_s % 2 == 1:
+            return "B", replace(self, **dict(self.ab))
+        return "A", self
+
+    def rebate_active(self, now: float) -> bool:
+        """False once `taker_rebate_end` has passed (M4)."""
+        end = datetime.fromisoformat(self.taker_rebate_end.replace("Z", "+00:00"))
+        return now < end.timestamp()
+
+
+# Parameters an A/B arm may override: quoting behaviour only, never a limit or a switch.
+AB_KEYS = frozenset({"gtd_s", "gtd_refresh_s", "toxicity_pull", "toxicity_pull_pctile",
+                     "exit_min_qty", "exit_buffer", "c0", "theta", "spot_cancel_first",
+                     "min_requote_ms"})

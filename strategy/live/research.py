@@ -11,12 +11,13 @@ shadow fills it blocked.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 from strategy.live import kpi
 
 EPS = 1e-9
+TOUCH = "touch"   # anchor name of the shadow quotes at the best bid and ask (audit P4)
 
 
 def size_at(levels: Sequence[tuple[float, float]], px: float) -> float:
@@ -68,6 +69,11 @@ class ShadowOrder:
 class ShadowBook:
     """Hypothetical ladder: per anchor (fair, reservation), side and offset (ticks), one order.
 
+    The touch anchor (`touch=True`, on by default) is read from the book, not passed in: its
+    bid sits at the best bid and its ask at the best ask. Offset 0 is at the touch, the other
+    offsets lie behind it, as for the other anchors. A one-sided book gets no quote on the
+    empty side, and a touch quote whose side empties ends.
+
     A slot is requoted when its price moves; the old episode ends and keeps its fills. Each
     episode is priced for every size in `sizes` at once: the fill for size s is
     min(s, volume that traded beyond the queue ahead), so one queue model serves all sizes.
@@ -80,9 +86,12 @@ class ShadowBook:
         offsets: Sequence[int] = (1, 2, 3),
         latency_s: float = 0.15,
         tick: float = 0.01,
+        touch: bool = True,
     ) -> None:
         self.sizes = tuple(sorted({float(s) for s in sizes if s > 0}))
         self.offsets = tuple(offsets)
+        self.touch = touch
+        self.touch_offsets = tuple(sorted({0, *self.offsets}))
         self.latency_s, self.tick = latency_s, tick
         self.orders: dict[tuple, ShadowOrder] = {}
         self.fills: list[dict] = []
@@ -108,15 +117,18 @@ class ShadowBook:
                 continue
             for side in ("bid", "ask"):
                 for k in self.offsets:
-                    key = (anchor, side, k)
-                    px = quote_price(side, a, k, self.tick)
-                    cur = self.orders.get(key)
-                    if cur is not None and abs(cur.price - px) < EPS and cur.slug == slug:
-                        continue
-                    self._seq += 1
-                    self.orders[key] = ShadowOrder(
-                        key, f"sh{self._seq}", slug, side, px, end, now + self.latency_s, blocked
-                    )
+                    self._quote((anchor, side, k), side, quote_price(side, a, k, self.tick),
+                                slug, end, now, blocked)
+        if self.touch:
+            for side in ("bid", "ask"):
+                top = book.bid if side == "bid" else book.ask
+                for k in self.touch_offsets:
+                    key = (TOUCH, side, k)
+                    if top is None:  # nothing on this side: no touch quote, the old one ends
+                        self.orders.pop(key, None)
+                    else:
+                        self._quote(key, side, quote_price(side, top, k, self.tick),
+                                    slug, end, now, blocked)
         for o in self.orders.values():
             if now < o.active:
                 continue
@@ -128,6 +140,18 @@ class ShadowBook:
                 continue
             shown = size_at(book.bids if o.side == "bid" else book.asks, o.price)
             o.queue = shown if o.queue is None else min(o.queue, shown)
+
+    def _quote(
+        self, key: tuple, side: str, px: float, slug: str, end: float, now: float, blocked: str
+    ) -> None:
+        """Place the slot's order at `px`, unless the same price already rests for this window."""
+        cur = self.orders.get(key)
+        if cur is not None and abs(cur.price - px) < EPS and cur.slug == slug:
+            return
+        self._seq += 1
+        self.orders[key] = ShadowOrder(
+            key, f"sh{self._seq}", slug, side, px, end, now + self.latency_s, blocked
+        )
 
     def on_print(
         self, slug: str, price: float, qty: float, taker_buys_up: bool | None, t: float
@@ -181,17 +205,29 @@ class ShadowBook:
         self.fills.append(rec)
         self._pending.append(rec)
 
-    def mark(self, now: float, book) -> list[tuple[dict, str]]:
+    def mark(
+        self,
+        now: float,
+        book,
+        mid_at: Callable[[str, float], tuple[float, float] | None] | None = None,
+    ) -> list[tuple[dict, str]]:
         """Markouts at each horizon that has come due; returns (fill, horizon key) pairs."""
-        mid = None if book is None else book.mid
+        fallback = None if book is None else book.mid
         out: list[tuple[dict, str]] = []
-        if mid is None:
+        if mid_at is None and fallback is None:
             return out
         still = []
         for f in self._pending:
             for h in kpi.HORIZONS:
                 key = str(h)
                 if key not in f["marks"] and now - f["t"] >= h:
+                    if mid_at is not None:
+                        hit = mid_at(f["slug"], f["t"] + h)
+                        if hit is None or hit[0] is None:
+                            continue
+                        mid = hit[0]
+                    else:
+                        mid = fallback
                     f["marks"][key] = round(kpi.mark_c(f["side"], f["price"], mid), 3)
                     out.append((f, key))
             if len(f["marks"]) < len(kpi.HORIZONS) + 1:

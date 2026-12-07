@@ -4,11 +4,19 @@ from __future__ import annotations
 
 
 def usd_cash(balances: list[dict]) -> float:
-    """currentBalance of the USD balance. VERIFY whether resting bids reduce it; the guard
-    is conservative either way (it adds resting-order cost on top)."""
+    """Cash in the sense our models use: `currentBalance - marginRequirement` of the USD
+    balance.
+
+    Seen on the wire Dec 7, 2026 (live run 20261207T161708Z-8647): opening a short (BUY_SHORT
+    at Up price 0.21) credits the sale price to `currentBalance` (+0.21) and books a $1.00
+    `marginRequirement` (the short's maximum payout); `buyingPower` is the difference. Net, the
+    short cost 0.79, which is what our cash model, ledger and guard assume (buying Down at
+    1 - p). Using `currentBalance` alone made kill switch 11 see an unexplained +1.00.
+    Resting bids do not reduce `currentBalance` (settled Dec 7)."""
     for b in balances:
         if b.get("currency", "USD") == "USD":
-            return float(b["currentBalance"])
+            margin = b.get("marginRequirement") or 0
+            return float(b["currentBalance"]) - float(margin)
     raise ValueError("no USD balance in response")
 
 

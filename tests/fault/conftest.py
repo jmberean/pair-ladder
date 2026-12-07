@@ -17,7 +17,7 @@ import asyncio
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -30,10 +30,12 @@ from strategy.mvp_maker import EventLog
 from venues.pm_us.books import VenueBooks
 from venues.pm_us.client import ApiError, OrderStateUnknown
 from venues.pm_us.markets import SLUG_PREFIX, slug_for
+from venues.pm_us.orders import worst_case_cost
 from venues.pm_us.venue_checks import parse_time
 
 ASSET, HORIZON, STEP = "btc", "5m", 300
 K = 90000.0
+_K_MONEY = {"value": str(K), "currency": "USD"}  # the wire shape of priceToBeat (Dec 7)
 BASE = 1795999800.0          # a 5 min window start (divisible by 300), Nov 29 2026, 10:10 UTC
 CROSS_BODY = '{"message":"order would cross (participateDontInitiate)"}'
 
@@ -65,7 +67,8 @@ def window_doc(slug: str, start: float, *, up: bool | None = None, tick: float =
     m = {"slug": slug, "status": "MARKET_STATUS_OPEN", "orderPriceMinTickSize": tick,
          "minimumTradeQty": 0.01, "feeCoefficient": fee, "outcomes": ["Yes", "No"],
          "assetPriceTerms": {"marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
-                             "asset": {"symbol": ASSET}, "horizon": HORIZON, "priceToBeat": K,
+                             "asset": {"symbol": ASSET}, "horizon": HORIZON,
+                             "priceToBeat": _K_MONEY,
                              "windowStart": iso(start), "windowEnd": iso(start + STEP)}}
     if up is not None:
         m["status"] = "MARKET_STATUS_RESOLVED"
@@ -77,7 +80,7 @@ class FakeFeed:
     """Index and spot feed. Faults are set as attributes by the drills."""
 
     def __init__(self, clock):
-        self.clock, self.level = clock, K * (1 + 3e-4)
+        self.clock, self.level = clock, K * (1 + 7e-4)
         self.n_ret, self.var_ewma, self.books = 100, (0.7e-4) ** 2, {}
         self.stale_reason: str | None = None     # feed staleness to report (kill switch 1)
         self.shock_bp = 0.0                      # move over the shock window (spot shock)
@@ -136,9 +139,11 @@ class FakeVenue:
     `convention` is the price a short intent carries. `calls` is the ordered list of
     requests the app made, for the order-of-operations checks."""
 
-    def __init__(self, guard, clock, *, convention="yes", gtd_ok=True, post_only=True):
+    def __init__(self, guard, clock, *, convention="yes", gtd_ok=True, post_only=True,
+                 balance_reserves_resting=False):
         self.guard, self.clock = guard, clock
         self.convention, self.gtd_ok, self.post_only = convention, gtd_ok, post_only
+        self.balance_reserves_resting = balance_reserves_resting
         self.orders: list[dict] = []          # resting at the venue
         self.docs: dict[str, dict] = {}       # order documents by id
         self.attempts: list[dict] = []        # every create request, refused or failed too
@@ -158,7 +163,7 @@ class FakeVenue:
         self.reply_lost = False               # next create places the order, then times out
         self.hooks: dict[str, Callable[[], None]] = {}           # run once before a read
         self.rate_headroom: Callable[[], float] = lambda: 1.0
-        self.reads = {"open_orders": 0, "positions": 0, "balances": 0}
+        self.reads = {"open_orders": 0, "positions": 0, "balances": 0, "order": 0}
 
     # ---- helpers ----------------------------------------------------------------------
     def _hook(self, name: str) -> None:
@@ -211,7 +216,16 @@ class FakeVenue:
         self.reads["balances"] += 1
         self.calls.append("balances")
         self._hook("balances")
-        return [{"currency": "USD", "currentBalance": self.cash}]
+        bal = self.cash
+        if self.balance_reserves_resting:
+            bal -= sum(
+                worst_case_cost(
+                    o["intent"], float(o["price"]["value"]),
+                    float(o.get("leavesQuantity", o.get("quantity", 0))), self.convention,
+                )
+                for o in self.orders
+            )
+        return [{"currency": "USD", "currentBalance": bal}]
 
     async def positions(self):
         self.reads["positions"] += 1
@@ -228,6 +242,9 @@ class FakeVenue:
                 if not slugs or o["marketSlug"] in slugs]
 
     async def order(self, oid):
+        self.reads["order"] += 1
+        self.calls.append("order")
+        self._hook("order")
         self._expire()
         return dict(self.docs.get(oid, {}))
 
@@ -249,7 +266,10 @@ class FakeVenue:
         up = self._up(intent, float(req["price"]["value"]))
         sells_up = intent in ("ORDER_INTENT_SELL_LONG", "ORDER_INTENT_BUY_SHORT")
         crosses = up <= self.bid if sells_up else up >= self.ask
-        self.docs[oid] = {"id": oid, "state": "ORDER_STATE_NEW", "cumQuantity": "0"}
+        doc = {"id": oid, "state": "ORDER_STATE_NEW", "cumQuantity": "0", "tif": req["tif"]}
+        if "goodTillTime" in req:
+            doc["goodTillTime"] = req["goodTillTime"]
+        self.docs[oid] = doc
         if crosses and self.post_only and req["participateDontInitiate"]:
             raise ApiError(400, CROSS_BODY, "/v1/orders")
         o = {"id": oid, "marketSlug": req["marketSlug"], "intent": intent,
@@ -398,20 +418,31 @@ class Rig:
 
 def build(tmp_path: Path, clock: list, *, params: LiveParams | None = None,
           loss_cap: float = 10.0, convention: str = "unverified", probe=None,
-          probe_now: bool = True, **venue_kw) -> Rig:
-    """A rig with the venue checks already done (GTC quotes, shorts off), as in the unit
-    tests. `probe_now=False` leaves the app with no clock reading, as at a cold start."""
+          probe_now: bool = True, checks: bool = False, anchor=None,
+          environment: str = "live_us", **venue_kw) -> Rig:
+    """A rig with the venue checks already done (GTC quotes, shorts off) when `checks=False`.
+    `probe_now=False` leaves the app with no clock reading, as at a cold start."""
     caps = Caps(loss_cap, 5.0, 10.0, 4, (SLUG_PREFIX["btc"],), tmp_path / "KILL")
     guard = Guard(caps, convention)
     venue = FakeVenue(guard, clock, **venue_kw)
     books = VenueBooks()
     feed = FakeFeed(clock)
-    app = LiveApp(venue, guard, params or LiveParams(), convention, EventLog(tmp_path / "ev"),
-                  feed, books, FakeStream(), clock_probe=probe or (lambda: (0.0, 0.1)))
+    p = params or LiveParams()
+    if not checks:
+        p = replace(p, require_gtd=False)
+    app = LiveApp(venue, guard, p, convention, EventLog(tmp_path / "ev"),
+                  feed, books, FakeStream(), clock_probe=probe or (lambda: (0.0, 0.1)),
+                  anchor=anchor, environment=environment)
+
+    async def sleep(dt):
+        clock[0] += dt
+
+    app._sleep = sleep
     rig = Rig(clock, venue, books, app, guard, feed)
     if probe_now:
         rig.probe()
-    app.gtd_checked = app.conv_checked = True
+    if not checks:
+        app.gtd_checked = app.conv_checked = True
     return rig
 
 

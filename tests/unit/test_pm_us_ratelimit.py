@@ -68,7 +68,8 @@ def test_cancel_reserve_defaults_when_config_has_no_key():
 
 def test_live_config_loads_with_default_reserve():
     s = UsSettings.from_config(tomllib.loads(CONFIG.read_text()))
-    assert s.cancel_reserve == 0.4 and s.requests_per_second == 10.0
+    # Dec 7: Cloudflare 429 at ~5.7 req/s sustained
+    assert s.cancel_reserve == 0.4 and s.requests_per_second == 4.0
 
 
 def test_reserve_must_be_a_fraction_below_one():

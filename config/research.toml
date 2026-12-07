@@ -13,7 +13,7 @@ requests_per_second = 8.0
 max_concurrency = 4
 timeout_s = 30.0
 max_retries = 6
-user_agent = "pair-ladder-research/0.1"
+user_agent = "client/1.0"
 
 [products.btc-5m]
 asset = "btc"
@@ -127,7 +127,8 @@ lmax = ["https://public-data-api.london-digital.lmax.com/v1/orderbook/btc-usd", 
 # Binance is not used: its API answers HTTP 451 from the US (checked 2026-12-06).
 [signals]
 coinbase_ws = "wss://advanced-trade-ws.coinbase.com"
-coinbase_products = ["BTC-USD", "BIP-20DEC30-CDE"]
+coinbase_products = ["BTC-USD", "BIP-20DEC30-CDE", "ETH-USD", "SOL-USD", "XRP-USD"]  # alts added Dec 7: spot for the alt
+                                                     # lead-lag check and quote protection (Gemini round 5)
 kalshi_api = "https://api.elections.kalshi.com/trade-api/v2"
 kalshi_series = "KXBTC15M"
 # OFF: Kalshi's Developer Agreement (sections 3, 3.1, 3.5) limits API data to a member's
@@ -138,4 +139,4 @@ kalshi_discover_s = 20
 raw_flush_s = 15
 flush_s = 60
 stall_s = 30
-user_agent = "pair-ladder-research/0.1"
+user_agent = "client/1.0"

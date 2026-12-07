@@ -99,3 +99,20 @@ def worst_case_cost(intent: str, venue_px: float, qty: float, convention: str) -
         return qty * max(venue_px, 1.0 - venue_px)  # unverified: charge the worse reading
     p = up_price(intent, venue_px, convention)
     return qty * (p if intent == "ORDER_INTENT_BUY_LONG" else 1.0 - p)
+
+
+def reduce_excess_cost(intent: str, venue_px: float, qty: float, held: float,
+                       convention: str) -> float:
+    """Most a reducing order can add to the loss: the part of its size past `held` (the
+    position it can close) opens the other side. A SELL_LONG past the long opens a short at
+    Up price p, worth 1 - p per contract; a SELL_SHORT past the short opens a long, worth p.
+    Other intents: 0. With an unverified convention the SELL_SHORT price is read the worse
+    way, as worst_case_cost does. A stale position estimate (M1) is what makes `held` wrong."""
+    over = max(0.0, qty - held)
+    if intent == "ORDER_INTENT_SELL_LONG":
+        return over * (1.0 - venue_px)  # LONG intents are priced on Up already
+    if intent == "ORDER_INTENT_SELL_SHORT":
+        if convention not in ("yes", "no"):
+            return over * max(venue_px, 1.0 - venue_px)
+        return over * up_price(intent, venue_px, convention)
+    return 0.0

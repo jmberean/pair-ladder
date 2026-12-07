@@ -68,6 +68,32 @@ def test_keep_resting_rules():
                             **{**kw, "p_fair": 0.52})                      # fair moved > theta h
 
 
+def test_keep_resting_without_chase_keeps_a_safe_quote_behind_the_touch():
+    """Dec 7 live run 2: someone improved on 81 of 82 quotes; chasing churned into 429s."""
+    kw = dict(p_fair=0.50, p_at_quote=0.50, r=0.50, h=0.02, theta=0.5, chase_touch=False)
+    assert keep_resting("bid", 0.46, 0.48, others_best=0.47, **kw)        # behind: kept
+    assert keep_resting("ask", 0.54, 0.52, others_best=0.53, **kw)
+    assert keep_resting("bid", 0.46, 0.48, others_best=None, **kw)        # alone on the side
+    assert not keep_resting("bid", 0.495, 0.47, others_best=0.47, **kw)   # wrong side of r
+    assert not keep_resting("ask", 0.505, 0.53, others_best=0.53, **kw)
+    assert not keep_resting("bid", 0.46, 0.45, others_best=0.47,
+                            **{**kw, "p_fair": 0.52})                      # fair moved > theta h
+    assert not keep_resting("bid", 0.46, None, others_best=0.47, **kw)    # no longer wanted
+
+
+def test_live_config_does_not_chase_the_touch_and_requotes_less():
+    import tomllib
+    from pathlib import Path
+
+    from strategy.live.params import LiveParams
+    cfg = tomllib.loads((Path(__file__).parents[2] / "config" / "live_us.toml").read_text())
+    p = LiveParams.from_config(cfg)
+    assert p.chase_touch is False
+    assert p.theta >= 1.5
+    assert p.min_requote_ms >= 1500.0
+    assert LiveParams().chase_touch is True   # research default unchanged
+
+
 def test_no_quote_rules():
     base = dict(start=1000.0, end=1300.0, p_fair=0.75, mid=0.75, delta_c_per_bp=1.0,
                 sigma_bp=0.7, h=0.01, nowcast_ok=True)
@@ -80,6 +106,32 @@ def test_no_quote_rules():
     assert no_quote_reason(P, now=1200.0, **{**base, "p_fair": 0.5, "nowcast_ok": False}) \
         == "nowcast off near 50c, last 120 s"
 
+
+
+def test_band_edges_are_symmetric_in_floats():
+    """abs(0.70 - 0.5) is 0.19999999999999996: a 0.70 mid sat outside a 0.20 edge while 0.30
+    was inside (Dec 7 live decision rows)."""
+    from dataclasses import replace
+    p = replace(P, min_abs_moneyness=0.20, max_abs_moneyness=0.40)
+    base = dict(start=1000.0, end=1300.0, delta_c_per_bp=1.0, sigma_bp=0.7, h=0.01,
+                nowcast_ok=True)
+    for mid in (0.30, 0.70, 0.10, 0.90):
+        assert no_quote_reason(p, now=1100.0, p_fair=mid, mid=mid, **base) is None, mid
+
+
+def test_band_hysteresis_applies_only_while_resting():
+    from dataclasses import replace
+    p = replace(P, min_abs_moneyness=0.20, max_abs_moneyness=0.40, band_hysteresis=0.02)
+    base = dict(start=1000.0, end=1300.0, delta_c_per_bp=1.0, sigma_bp=0.7, h=0.01,
+                nowcast_ok=True)
+    for mid in (0.69, 0.31, 0.915, 0.085):     # just outside the band, inside the margin
+        assert no_quote_reason(p, now=1100.0, p_fair=mid, mid=mid, **base) \
+            == "outside moneyness band", mid
+        assert no_quote_reason(p, now=1100.0, p_fair=mid, mid=mid, resting=True, **base) \
+            is None, mid
+    for mid in (0.675, 0.93):                  # beyond the margin: leave even when resting
+        assert no_quote_reason(p, now=1100.0, p_fair=mid, mid=mid, resting=True, **base) \
+            == "outside moneyness band", mid
 
 # ---- exit manager --------------------------------------------------------------------------
 def test_exit_none_when_flat_or_bid_too_low():
@@ -180,7 +232,7 @@ def test_live_params_defaults_and_live_us_config():
     assert live.vol_model == "har5"
     assert live.use_kalman_nowcast is True
     assert live.sigma_cap_bp == 20.0
-    assert live.min_requote_ms == 200.0
+    assert live.min_requote_ms == 1500.0   # Dec 7 live run 2 churn
 
     with pytest.raises(ValueError, match="vol_model"):
         LiveParams(vol_model="garch")

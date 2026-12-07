@@ -1,11 +1,22 @@
 """Dashboard server: serves the page and state; buttons need the per-run token."""
 import asyncio
 import json
+import re
+import shutil
+import subprocess
 
 import pytest
 
+import strategy.live.ui as ui_module
 from metadata.monitor import ProductMonitor
-from strategy.live.ui import Dashboard, rule_change_view
+from strategy.live.app import LiveApp
+from strategy.live.ui import (
+    HALT_RESETS,
+    PORTFOLIO_SCRIPT,
+    Dashboard,
+    page_html,
+    rule_change_view,
+)
 
 
 class FakeApp:
@@ -62,14 +73,21 @@ def paused_app():
     return app, ev
 
 
-async def _req(port, method, path, token=None, body: bytes | None = None):
+async def _req(port, method, path, token=None, body: bytes | None = None, *,
+               host: str | None = None, origin: str | None = None):
+    """One request. Host defaults to 127.0.0.1:<port>; host="" sends no Host header at all."""
     r, w = await asyncio.open_connection("127.0.0.1", port)
-    hdr = f"X-Token: {token}\r\n" if token else ""
+    if host is None:
+        host = f"127.0.0.1:{port}"
+    hdr = f"Host: {host}\r\n" if host else ""
+    if origin is not None:
+        hdr += f"Origin: {origin}\r\n"
+    hdr += f"X-Token: {token}\r\n" if token else ""
     if body is not None:
         hdr += f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
     else:
         hdr += "Content-Length: 0\r\n"
-    w.write(f"{method} {path} HTTP/1.1\r\nHost: x\r\n{hdr}\r\n".encode() + (body or b""))
+    w.write(f"{method} {path} HTTP/1.1\r\n{hdr}\r\n".encode() + (body or b""))
     await w.drain()
     data = await r.read()
     w.close()
@@ -124,8 +142,13 @@ def test_page_has_banner_and_switch_hooks():
         assert code == 200
         html = page.decode()
         for needle in ('id="rulebanner"', 'id="reconbanner"', 'id="switches"',
-                       "/api/approve-rule", "/api/reset-recon", "textEl(", "esc("):
+                       "/api/approve-rule", "/api/reset-recon", "textEl(", "esc(",
+                       'id="halt-k11"', 'id="halt-ledger"', 'id="halt-k10"', 'id="halt-k14"',
+                       'id="halt-reject"', "k11_balance", "ledger_write", "k10_fill_busted",
+                       "k14_day_loss", "reject latch", "esc(String(r.slug"):
             assert needle in html, needle
+        for path in HALT_RESETS:
+            assert path in html, path
         assert "__TOKEN__" not in html
     serve(app, check)
 
@@ -348,3 +371,203 @@ def test_post_paths_are_token_guarded(path):
         code, out = await _req(port, "POST", path, ui.token)
         assert code in (200, 404, 409) and "ok" in json.loads(out)
     serve(app, check)
+
+
+class HaltApp(FakeApp):
+    """Every halt reset the LiveApp exposes, recording its calls; `fail` names one that refuses."""
+
+    def __init__(self, fail: str | None = None):
+        super().__init__()
+        self.calls, self.fail = [], fail
+
+    def _reset(self, name, approved_by, note):
+        if self.fail == name:
+            raise ValueError(f"{name}: nothing latched")
+        self.calls.append((name, approved_by, note))
+
+    def reset_balance_halt(self, approved_by="operator", note=""):
+        self._reset("reset_balance_halt", approved_by, note)
+
+    def reset_ledger_halt(self, approved_by="operator", note=""):
+        self._reset("reset_ledger_halt", approved_by, note)
+
+    def reset_bust_halt(self, approved_by="operator", note=""):
+        self._reset("reset_bust_halt", approved_by, note)
+
+    def reset_loss_halt(self, approved_by="operator", note=""):
+        self._reset("reset_loss_halt", approved_by, note)
+
+    def reset_reject_latch(self, approved_by="operator", note=""):
+        self._reset("reset_reject_latch", approved_by, note)
+
+
+def note_body(note):
+    return json.dumps({"note": note}).encode()
+
+
+def test_halt_reset_names_are_real_live_app_methods():
+    assert len(HALT_RESETS) == 5
+    for path, (method, _) in HALT_RESETS.items():
+        assert callable(getattr(LiveApp, method, None)), method
+        assert path.startswith("/api/reset-")
+
+
+@pytest.mark.parametrize("path", sorted(HALT_RESETS))
+def test_halt_reset_needs_token_and_a_note(path):
+    method, action = HALT_RESETS[path]
+    app = HaltApp()
+
+    async def check(ui, port):
+        code, _ = await _req(port, "POST", path, None, note_body("checked"))     # no token
+        assert code == 403 and app.calls == []
+        code, _ = await _req(port, "POST", path, "wrong", note_body("checked"))  # wrong token
+        assert code == 403 and app.calls == []
+        code, out = await _req(port, "POST", path, ui.token, b"{}")             # no note
+        assert code == 400 and "note" in json.loads(out)["error"] and app.calls == []
+        code, _ = await _req(port, "POST", path, ui.token, note_body("   "))    # blank note
+        assert code == 400 and app.calls == []
+        code, _ = await _req(port, "POST", path, ui.token, b"[1, 2]")           # not an object
+        assert code == 400 and app.calls == []
+        code, out = await _req(port, "POST", path, ui.token, note_body("balance checked"))
+        assert code == 200 and json.loads(out)["ok"]
+        assert app.calls == [(method, "dashboard", "balance checked")]
+        assert ("operator", {"action": action}) in app.logged
+    serve(app, check)
+
+
+@pytest.mark.parametrize("path", sorted(HALT_RESETS))
+def test_halt_reset_refusal_is_reported_as_an_error(path):
+    method, action = HALT_RESETS[path]
+    app = HaltApp(fail=method)
+
+    async def check(ui, port):
+        code, out = await _req(port, "POST", path, ui.token, note_body("checked"))
+        assert code == 409 and "nothing latched" in json.loads(out)["error"]
+        assert app.calls == [] and ("operator", {"action": action}) not in app.logged
+    serve(app, check)
+
+
+@pytest.mark.parametrize("path", sorted(HALT_RESETS))
+def test_halt_reset_without_the_app_method_answers_501(path):
+    method, _ = HALT_RESETS[path]
+    app = FakeApp()   # no halt resets in this build
+
+    async def check(ui, port):
+        code, out = await _req(port, "POST", path, ui.token, note_body("checked"))
+        assert code == 501 and method in json.loads(out)["error"]
+    serve(app, check)
+
+
+def test_bad_host_is_refused_on_every_route():
+    app = FakeApp()
+
+    async def check(ui, port):
+        for host in (f"evil.example:{port}", f"127.0.0.1:{port + 1}", "127.0.0.1",
+                     f"[::1]:{port}", ""):          # "" sends no Host header at all
+            code, page = await _req(port, "GET", "/", host=host)
+            assert code == 403 and ui.token.encode() not in page, host
+            code, _ = await _req(port, "GET", "/api/state", host=host)
+            assert code == 403, host
+            code, _ = await _req(port, "POST", "/api/stop", ui.token, host=host)
+            assert code == 403 and not app.stop_request, host
+        code, _ = await _req(port, "POST", "/api/reset-recon", ui.token, host="evil.example")
+        assert code == 403
+    serve(app, check)
+
+
+def test_good_host_names_work():
+    app = FakeApp()
+
+    async def check(ui, port):
+        for host in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            code, page = await _req(port, "GET", "/", host=host)
+            assert code == 200 and ui.token.encode() in page, host
+            code, body = await _req(port, "GET", "/api/state", host=host)
+            assert code == 200 and json.loads(body)["now"] == 1.0, host
+        code, _ = await _req(port, "POST", "/api/pause", ui.token, host=f"localhost:{port}")
+        assert code == 200 and app.manual_pause
+    serve(app, check)
+
+
+def test_bad_origin_is_refused_on_post():
+    app = FakeApp()
+
+    async def check(ui, port):
+        for origin in ("http://evil.example", f"https://127.0.0.1:{port}", "null",
+                       f"http://127.0.0.1:{port + 1}", ""):
+            code, _ = await _req(port, "POST", "/api/stop", ui.token, origin=origin)
+            assert code == 403 and not app.stop_request, origin
+        code, _ = await _req(port, "POST", "/api/stop", ui.token,
+                             origin=f"http://127.0.0.1:{port}")
+        assert code == 200 and app.stop_request
+    serve(app, check)
+
+
+def test_good_origin_and_no_origin_are_accepted_on_post():
+    app = FakeApp()
+
+    async def check(ui, port):
+        code, _ = await _req(port, "POST", "/api/pause", ui.token, origin=f"http://localhost:{port}")
+        assert code == 200 and app.manual_pause
+        code, _ = await _req(port, "POST", "/api/resume", ui.token)      # no Origin sent
+        assert code == 200 and not app.manual_pause
+    serve(app, check)
+
+
+def test_page_places_the_portfolio_panel_before_session_pnl():
+    app = FakeApp()
+
+    async def check(ui, port):
+        code, page = await _req(port, "GET", "/")
+        assert code == 200
+        html = page.decode()
+        for needle in ('id="portfolio"', "Portfolio (USD)", 'id="pf-balance"', 'id="pf-cash"',
+                       'id="pf-real"', 'id="pf-unreal"', 'id="pf-total"', 'id="pf-fills"',
+                       'id="pf-since"', 'fetch("/api/state"', 'id="pnl"'):
+            assert needle in html, needle
+        assert html.index('id="portfolio"') < html.index("Session P&amp;L")
+        assert ui.token in html and "__TOKEN__" not in html
+    serve(app, check)
+
+
+def test_portfolio_panel_script_is_valid_javascript(tmp_path):
+    if shutil.which("node") is None:
+        pytest.skip("node is not installed")
+    script = re.search(r"<script>(.*?)</script>", PORTFOLIO_SCRIPT, re.S).group(1)
+    f = tmp_path / "portfolio_panel.js"
+    f.write_text(script, encoding="utf-8")
+    out = subprocess.run(["node", "--check", str(f)], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+
+
+def test_page_without_the_session_pnl_anchor_is_served_without_the_panel(monkeypatch):
+    monkeypatch.setattr(ui_module, "PORTFOLIO_ANCHOR", "no such markup")
+    html = page_html("tok-123")
+    assert "tok-123" in html and 'id="portfolio"' not in html and "__TOKEN__" not in html
+
+
+def test_state_passes_the_portfolio_view_through():
+    class PortfolioApp(FakeApp):
+        def snapshot(self):
+            return {"now": 1.0, "stats": {}, "portfolio": {
+                "balance": 101.5, "realized": -4.0, "unrealized": 5.5, "total": 1.5,
+                "fills": 1, "since": "2026-12-06", "stale": True, "positions": {}}}
+
+    async def check(ui, port):
+        code, body = await _req(port, "GET", "/api/state")
+        assert code == 200
+        pf = json.loads(body)["portfolio"]
+        assert pf["total"] == 1.5 and pf["since"] == "2026-12-06" and pf["stale"] is True
+    serve(PortfolioApp(), check)
+
+
+def test_flatten_button_needs_the_token_and_sets_the_request():
+    async def check(ui, port):
+        app = ui.app
+        code, _ = await _req(port, "POST", "/api/flatten")          # no token
+        assert code == 403 and not getattr(app, "flatten_request", False)
+        code, body = await _req(port, "POST", "/api/flatten", ui.token)
+        assert code == 200 and app.flatten_request and json.loads(body)["ok"]
+        code, page = await _req(port, "GET", "/")
+        assert b'id="btnFlatten"' in page and b"/api/flatten" in page
+    serve(FakeApp(), check)

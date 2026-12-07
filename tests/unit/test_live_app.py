@@ -5,15 +5,18 @@ import threading
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from ledger.fees import us_taker_fee
+from ledger.store import Ledger
 from metadata.monitor import extract_rule_snapshot, snapshot_regime_id
 from risk.guard import Caps, Guard
-from strategy.live import calendar
-from strategy.live.app import LiveApp
+from strategy.live import calendar, kpi
+from strategy.live.app import Fill, LiveApp, Order
 from strategy.live.exits import net_fee_per_contract
 from strategy.live.params import LiveParams
 from strategy.live.quoter import Want
@@ -26,6 +29,7 @@ from venues.pm_us.venue_checks import good_till_iso, parse_time
 T0 = 1796000000.0            # window start; the clock starts 100 s in
 SLUG = "cpc-btc-updown-5m-2026-11-29-1013z"
 K = 90000.0
+_K_MONEY = {"value": str(K), "currency": "USD"}  # the wire shape of priceToBeat (Dec 7)
 
 
 def iso(t: float) -> str:
@@ -37,7 +41,7 @@ def market(status="MARKET_STATUS_OPEN", resolved_up=None, *,
     m = {"slug": slug, "status": status, "orderPriceMinTickSize": tick, "minimumTradeQty": 0.01,
          "feeCoefficient": fee, "outcomes": ["Yes", "No"],
          "assetPriceTerms": {"marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
-                             "asset": {"symbol": "btc"}, "horizon": "5m", "priceToBeat": K,
+                             "asset": {"symbol": "btc"}, "horizon": "5m", "priceToBeat": _K_MONEY,
                              "windowStart": iso(start), "windowEnd": iso(end)}}
     if resolved_up is not None:
         m["status"] = "MARKET_STATUS_RESOLVED"
@@ -216,6 +220,8 @@ def make_app(tmp_path, clock, config_conv="unverified", checks=False, params=Non
     app._sleep = sleep
     if not checks:                     # the older tests: no checks, GTC, shorts off
         app.gtd_checked = app.conv_checked = True
+        app.p = replace(app.p, require_gtd=False)
+        app.base_p = app.p
     return venue, books, app
 
 
@@ -284,7 +290,9 @@ def test_fill_is_booked_and_window_pnl_settles(env):
     buy = app.fills[0]
     assert buy.side == "bid" and not buy.exit and buy.price <= 0.74
     assert app.stats["fills"] >= 1
-    clock[0] += 5.5
+    clock[0] = buy.t + 5.0
+    frame(books, clock, bid=0.76, ask=0.77)
+    clock[0] += 0.5
     frame(books, clock, bid=0.76, ask=0.77)
     run(app, clock)
     assert buy.markout_c == pytest.approx(100 * (0.765 - buy.price))
@@ -355,11 +363,20 @@ def test_checks_settle_convention_and_gtd_then_quote_both_sides(checked, conv):
 
 
 def test_gtd_rejected_falls_back_to_gtc(checked):
-    clock, venue, books, app = checked(convention="yes", gtd_ok=False)
+    clock, venue, books, app = checked(convention="yes", gtd_ok=False,
+                                       params=LiveParams(require_gtd=False))
     quote_after_checks(clock, books, app)
     assert not app.gtd_on and app.conv == "yes"
     assert venue.orders and all(o["tif"] == "TIME_IN_FORCE_GOOD_TILL_CANCEL"
                                 for o in venue.orders)
+
+
+def test_gtd_rejected_blocks_quoting_when_required(checked):
+    clock, venue, books, app = checked(convention="yes", gtd_ok=False)
+    quote_after_checks(clock, books, app)
+    assert app.gtd_checked and not app.gtd_on and app.conv == "yes"
+    assert app.decision.reason == "dead-man not verified"
+    assert venue.orders == []
 
 
 def test_post_only_ignored_stops_the_run(checked):
@@ -374,6 +391,10 @@ def test_quotes_are_refreshed_before_they_expire(checked):
     quote_after_checks(clock, books, app)
     first = {o["id"] for o in venue.orders}
     clock[0] += app.p.gtd_s - app.p.gtd_refresh_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders == []
+    clock[0] += 0.1
     frame(books, clock)
     run(app, clock)
     assert venue.orders and first.isdisjoint(o["id"] for o in venue.orders)
@@ -405,6 +426,9 @@ def test_short_fill_reduces_with_sell_short(checked):
     frame(books, clock)
     run(app, clock)
     assert app.q[SLUG] == -1.0 and app.fills[-1].side == "ask"
+    clock[0] += 0.1
+    frame(books, clock)
+    run(app, clock)
     intents = {o["intent"] for o in venue.orders}
     assert "ORDER_INTENT_SELL_SHORT" in intents       # the bid now buys the short back
 
@@ -487,6 +511,7 @@ def test_rule_change_kill_switch_cancels_pauses_and_approves(env):
 
 def test_reconcile_cadence_respects_intervals_and_queries_positions_on_fill(env):
     clock, venue, books, app = env
+    app.feed.level = K * (1 + 7e-4)
     frame(books, clock)
     run(app, clock)
     assert venue.open_orders_calls == 1
@@ -552,10 +577,17 @@ def test_min_requote_ms_throttles_placements_without_delaying_cancels(tmp_path, 
     assert venue.orders == []
     assert app.stats["canceled"] == 1
     assert app.stats["placed"] == 1
+
+    # 50 ms later (still < 200 ms cooldown): B1 reconciles the cancel, cooldown still defers place.
+    clock[0] += 0.05
+    frame(books, clock, bid=0.80, ask=0.81)
+    run(app, clock)
+    assert venue.orders == []
+    assert app.stats["placed"] == 1
     assert app.stats["throttled"] >= 1
 
     # Once 200 ms have elapsed since the prior placement, the new quote places cleanly.
-    clock[0] += 0.20
+    clock[0] += 0.15
     frame(books, clock, bid=0.80, ask=0.81)
     run(app, clock)
     assert len(venue.orders) == 1
@@ -654,6 +686,7 @@ def _acks(app, ms, times):
 
 def test_ack_latency_widens_then_cancels_and_recovers(env):
     clock, venue, books, app = env
+    app.feed.level = K * (1 + 7e-4)
     frame(books, clock)
     run(app, clock)
     assert venue.orders
@@ -955,3 +988,754 @@ def test_snapshot_shapes_for_the_dashboard(env):
     assert isinstance(snap["breakers"], list)
     json.dumps(snap, default=str)
 
+
+# ---- M3..M14, P3, P5 audit features --------------------------------------------------------
+
+def test_late_window_s_controls_spot_staleness_and_no_quote_reason(tmp_path, monkeypatch):
+    clock = [T0 + 210.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    params = LiveParams(late_window_s=60.0, next_window_lead_s=30.0, c0=0.05,
+                        spot_stale_s=0.5, spot_stale_late_s=0.2)
+    venue, books, app = make_app(tmp_path, clock, params=params)
+    app.feed.level = K
+    spot_limits: list[float] = []
+    spot_age = [0.0]
+
+    def staleness(now, idx_max, spot_max):
+        spot_limits.append(spot_max)
+        return f"spot {spot_age[0]:.1f}s stale" if spot_age[0] > spot_max else None
+
+    app.feed.staleness = staleness
+    app.feed.last_resid_bp = lambda n: [1.5, 0.1, 0.1]   # nowcast_ok=False, < kill_nowcast_bp
+    frame(books, clock, bid=0.70, ask=0.72)
+    run(app, clock)
+    assert spot_limits[-1] == pytest.approx(0.5)
+    assert app.decision.reason is None and venue.orders
+
+    # Inside late_window_s=60s: nowcast_ok=False triggers no_quote_reason and spot_stale_late_s.
+    clock[0] = T0 + 250.0                                # 50s left < 60s
+    frame(books, clock, bid=0.70, ask=0.72)
+    run(app, clock)
+    assert spot_limits[-1] == pytest.approx(0.2)
+    assert app.decision.reason == "nowcast off near 50c, last 60 s"
+    assert venue.orders == []
+
+    # Spot age 0.3s is fine outside late_window_s (0.5s) and stale inside it (0.2s).
+    spot_age[0] = 0.3
+    app.feed.last_resid_bp = lambda n: [0.1, -0.1, 0.1]
+    frame(books, clock, bid=0.70, ask=0.72)
+    run(app, clock)
+    assert app.decision.reason == "spot 0.3s stale" and app.switches.active("k1_feed")
+
+
+def test_fee_coefficient_logged_on_window_event_and_window_row(tmp_path, monkeypatch):
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    venue, books, app = make_app(tmp_path, clock)
+    venue.market_doc = market(fee=0.0695)
+    frame(books, clock)
+    run(app, clock)
+    win_ev = next(e for e in app.recent if e["kind"] == "window")
+    assert win_ev["fee_coefficient"] == pytest.approx(0.0695)
+    clock[0] = T0 + 330.0
+    venue.market_doc = market(resolved_up=True, fee=0.0695)
+    app.settle_due[SLUG] = clock[0] - 1
+    asyncio.run(app._settlements(clock[0]))
+    assert app._windows_out[-1]["fee_coefficient"] == pytest.approx(0.0695)
+
+
+def test_reset_reject_latch_clears_latch_logs_and_raises_when_unlatched(tmp_path, monkeypatch):
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    params = LiveParams(reject_min_orders=2, reject_pause_s=10.0, reject_latch_n=3,
+                        reject_latch_window_s=3600.0)
+    venue, books, app = make_app(tmp_path, clock, params=params)
+    with pytest.raises(ValueError, match="no reject latch"):
+        app.reset_reject_latch()
+
+    frame(books, clock)
+    run(app, clock)
+    real_create = venue.create
+
+    async def boom(req):
+        raise ApiError(500, '{"message":"internal"}', "/v1/orders")
+
+    venue.create = boom
+    for _ in range(3):
+        for _ in range(2):
+            asyncio.run(app._place(app.window, Want("bid", 0.5, 1.0), 0.5))
+        clock[0] += app.p.reject_pause_s + 1.0
+    assert app.risk.reject_latched
+
+    clock[0] += 20.0
+    frame(books, clock)
+    run(app, clock)
+    assert "reject latch" in (app.decision.reason or "") and venue.orders == []
+
+    app.reset_reject_latch(approved_by="op", note="venue healthy")
+    assert not app.risk.reject_latched
+    assert any(
+        e.get("kind") == "kill_switch" and e.get("name") == "k6_reject"
+        and e.get("state") == "released" and e.get("approved_by") == "op"
+        and e.get("note") == "venue healthy"
+        for e in app.recent
+    )
+    with pytest.raises(ValueError, match="no reject latch"):
+        app.reset_reject_latch()
+
+    venue.create = real_create
+    clock[0] += app.p.reject_pause_s + 1.0
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders
+
+
+def test_cancel_acks_feed_ack_series_and_ack_ratio_uses_ack_quantile(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    oid = venue.orders[0]["id"]
+    n_before = len(app.ack_ms)
+    clock[0] += 0.25
+    asyncio.run(app._cancel(oid, "test"))
+    assert len(app.ack_ms) == n_before + 1
+    assert len(app.ack_t) == n_before + 1
+    assert app.ack_t[-1] == clock[0]
+    assert len(app.cancel_ms) >= 1
+
+    now = clock[0]
+    app.ack_ms.clear()
+    app.ack_t.clear()
+    _acks(app, 20.0, [now - 120 - i for i in range(20)])
+    for i, ms in enumerate([20.0] * 9 + [120.0]):
+        app.ack_ms.append(ms)
+        app.ack_t.append(now - 5 - i)
+
+    app.p = replace(app.p, ack_quantile=0.5)
+    ratio50, cur50, base50 = app._ack_ratio(now)
+    assert (ratio50, cur50, base50) == pytest.approx((1.0, 20.0, 20.0))
+
+    app.p = replace(app.p, ack_quantile=0.95)
+    ratio95, cur95, base95 = app._ack_ratio(now)
+    assert cur95 == pytest.approx(kpi.pctl([20.0] * 9 + [120.0], 0.95))
+    assert base95 == pytest.approx(20.0)
+    assert ratio95 == pytest.approx(cur95 / 20.0)
+    frame(books, clock)
+    run(app, clock)
+    assert app.switches.active("k7_ack_widen")
+
+
+def test_ack_series_uses_wire_time_not_limiter_wait(env):
+    """Kill switch 7 judges the venue: a call that waited in our rate limiter records only the
+    wire time the client reported (Dec 7 live: 253 ms p95 timed, ~68 ms on the wire)."""
+    from venues.pm_us.client import WIRE_MS
+
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    oid = venue.orders[0]["id"]
+    real_cancel = venue.cancel
+
+    async def slow_cancel(o, slug):
+        await asyncio.sleep(0.05)      # our limiter wait
+        WIRE_MS.set(3.0)               # what the venue took
+        await real_cancel(o, slug)
+
+    venue.cancel = slow_cancel
+    asyncio.run(app._cancel(oid, "test"))
+    assert app.ack_ms[-1] == pytest.approx(3.0)
+    assert app.cancel_ms[-1] == pytest.approx(3.0)
+
+
+def test_private_down_uses_fast_reconcile_cadence(env):
+    clock, venue, books, app = env
+
+    class FakePrivate:
+        def __init__(self):
+            self.live = True
+
+    priv = FakePrivate()
+    app.private = priv
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == 1
+
+    # While private.live is True, 1.1 s (< reconcile_orders_s=5.0) does not reconcile.
+    clock[0] += 1.1
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == 1
+
+    # Once private.live is False, private_down_reconcile_s (1.0 s) applies immediately.
+    priv.live = False
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == 2
+
+    clock[0] += 0.5
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == 2
+
+    clock[0] += 0.6
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == 3
+
+    priv.live = True
+    clock[0] += 1.5
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == 3
+
+    clock[0] += 3.6
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == 4
+
+
+def test_on_private_frame_parses_nested_shapes_and_ignores_garbage(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    oid = venue.orders[0]["id"]
+    app._force_reconcile = False
+
+    # Malformed JSON, non-object JSON, and untracked orders are safely ignored.
+    app.on_private_frame(clock[0], "{not json")
+    app.on_private_frame(clock[0], "123")
+    app.on_private_frame(clock[0], json.dumps({"order": {"id": "other", "cumQuantity": "1"}}))
+    assert app._force_reconcile is False and app._priv_seen == {}
+
+    app.on_private_frame(clock[0] + 0.1, json.dumps(
+        {"data": {"order": {"id": oid, "cumQuantity": "0.5"}}}))
+    assert app._force_reconcile is True
+    assert app._priv_seen[oid][-1] == (clock[0] + 0.1, 0.5)
+
+    app._force_reconcile = False
+    app.on_private_frame(clock[0] + 0.2, json.dumps(
+        {"events": [{"orderId": oid, "cum_quantity": "0.75"}]}))
+    assert app._force_reconcile is True
+    assert app._priv_seen[oid][-1] == (clock[0] + 0.2, 0.75)
+
+    app._force_reconcile = False
+    t_fill = clock[0] + 0.3
+    app.on_private_frame(t_fill, json.dumps({"payload": {"order_id": oid, "cumQuantity": 1.0}}))
+    assert app._force_reconcile is True
+    assert app._priv_seen[oid][-1] == (t_fill, 1.0)
+
+    # _force_reconcile runs reconcile on the very next tick and uses the private timestamp.
+    venue.fill(oid)
+    clock[0] = t_fill + 0.05
+    frame(books, clock)
+    run(app, clock)
+    assert app.fills[-1].t_src == "private" and app.fills[-1].t == pytest.approx(t_fill)
+
+
+def test_taker_fee_delta_and_bust_reversals(tmp_path, monkeypatch):
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    caps = Caps(10.0, 5.0, 10.0, 4, ("cpc-btc-updown-",), tmp_path / "KILL")
+    guard = Guard(caps, "unverified")
+    venue = FakeVenue(guard, clock)
+    books = VenueBooks()
+    ledger = Ledger(tmp_path / "ledger")
+    app = LiveApp(venue, guard, LiveParams(require_gtd=False), "unverified",
+                  EventLog(tmp_path / "ev"), FakeFeed(clock), books, FakeStream(),
+                  clock_probe=lambda: (0.0, 0.1), ledger=ledger)
+    app.gtd_checked = app.conv_checked = True
+
+    async def sleep(dt):
+        clock[0] += dt
+
+    app._sleep = sleep
+    asyncio.run(app.clock_check(clock[0]))
+    frame(books, clock)
+    run(app, clock)
+    app.cashm.check(clock[0], venue.cash, 0.0)
+
+    # M12: cumulative order-level rounding across partial exit fills (0.017375 * q at px=0.50).
+    o = Order("ex1", SLUG, "ask", 0.50, 2.0, 2.0, clock[0], 0.50,
+              exit=True, intent="ORDER_INTENT_SELL_LONG")
+    d1 = app._taker_fee_delta(o, 0.0, 1.0)
+    d2 = app._taker_fee_delta(o, 1.0, 2.0)
+    assert d1 == Decimal("0.02") and d2 == Decimal("0.01")
+    assert d1 + d2 == us_taker_fee(f"{app.p.api_taker_theta}", "2", "0.50")
+
+    app._on_fill(o, 1.0, clock[0])
+    o.leaves = 1.0
+    app._on_fill(o, 1.0, clock[0])
+    o.leaves = 0.0
+    rebate_rate = Decimal(f"{app.p.taker_rebate}")
+    assert app.cashm.fee_slack == pytest.approx(0.03 * app.p.taker_rebate)
+    assert app._ledger_rebates == Decimal("0.03") * rebate_rate
+
+    # M11: busting reverses cash, net taker fee, cashm.fee_slack, and _ledger_rebates.
+    app._on_bust(o, 1.0, clock[0])
+    o.leaves = 1.0
+    assert app.cashm.fee_slack == pytest.approx(0.02 * app.p.taker_rebate)
+    assert app._ledger_rebates == Decimal("0.02") * rebate_rate
+
+    app._on_bust(o, 1.0, clock[0])
+    o.leaves = 2.0
+    assert app.cashm.fee_slack == pytest.approx(0.0)
+    assert app._ledger_rebates == Decimal("0")
+    assert app.cashm.expected(0.0) == pytest.approx(venue.cash)
+    assert app.switches.active("k10_fill_busted")
+
+    # Whole-fill bust also writes a bust row to the ledger.
+    o2 = Order("ex2", SLUG, "ask", 0.50, 2.0, 2.0, clock[0], 0.50,
+               exit=True, intent="ORDER_INTENT_SELL_LONG")
+    app._on_fill(o2, 2.0, clock[0])
+    o2.leaves = 0.0
+    app._on_bust(o2, 2.0, clock[0])
+    assert any(r["type"] == "bust" and r["venue_fill_id"] == "ex2:2" for r in ledger.rows())
+    assert app.cashm.fee_slack == pytest.approx(0.0)
+    assert app._ledger_rebates == Decimal("0")
+
+
+def test_kpis_and_window_row_filter_ghost_and_estimated_fills(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+
+    f_priv = Fill(clock[0], SLUG, "bid", 0.40, 1.0, 0.41, fid="o1:1", t_src="private",
+                  marks={"1": 2.0, "5": 4.0, "30": 6.0, "60": 8.0}, cash=-0.40)
+    f_est = Fill(clock[0], SLUG, "bid", 0.50, 2.0, 0.51, fid="o2:2", t_src="estimated",
+                 marks={"1": -50.0, "5": -40.0, "30": 3.0, "60": 5.0}, cash=-1.00)
+    f_ghost = Fill(clock[0], SLUG, "bid", 0.90, 5.0, 0.91, fid="ghost:s:1", t_src="ghost",
+                   marks={"1": -90.0, "5": -80.0, "30": -70.0, "60": -60.0}, cash=-4.50)
+    app.window_fills[SLUG] = [f_priv, f_est, f_ghost]
+    app._all_fills = [f_priv, f_est, f_ghost]
+    app._win_time[SLUG]["quoting"] = 60.0
+    app._quote_s = 60.0
+
+    clock[0] = T0 + 330.0
+    venue.market_doc = market(resolved_up=True)
+    app.settle_due[SLUG] = clock[0] - 1
+    asyncio.run(app._settlements(clock[0]))
+
+    wrow = app._windows_out[-1]
+    assert wrow["markout_c"]["1"] == pytest.approx(2.0)
+    assert wrow["markout_c"]["5"] == pytest.approx(4.0)
+    assert wrow["markout_c"]["30"] == pytest.approx((1.0 * 6.0 + 2.0 * 3.0) / 3.0)
+    assert wrow["markout_c"]["60"] == pytest.approx((1.0 * 8.0 + 2.0 * 5.0) / 3.0)
+    assert wrow["markout_c"]["settle"] == pytest.approx((1.0 * 60.0 + 2.0 * 50.0) / 3.0)
+
+    k = app._kpis(clock[0])
+    assert k["n_fills"] == 2
+    assert k["contracts"] == pytest.approx(3.0)
+    assert k["fill_rate"]["per_quote_minute"] == pytest.approx(2.0)
+    assert k["net_c_per_contract"] == pytest.approx(100.0 * (0.60 + 1.00) / 3.0)
+
+
+def test_ab_arm_switches_by_window_parity_and_logs_ab_arm(tmp_path, monkeypatch):
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    params = LiveParams(gtd_s=10.0, gtd_refresh_s=3.0,
+                        ab=(("gtd_s", 30.0), ("gtd_refresh_s", 5.0)))
+    assert params.arm(T0)[0] == "A" and params.arm(T0 + 300)[0] == "B"
+
+    venue, books, app = make_app(tmp_path, clock, params=params)
+    frame(books, clock, slug=SLUG)
+    run(app, clock)
+    assert app._arm == "A" and app.p.gtd_s == 10.0 and app.p.gtd_refresh_s == 3.0
+    assert any(e["kind"] == "window" and e["slug"] == SLUG and e["ab_arm"] == "A"
+               for e in app.recent)
+
+    slug2 = slug_for("btc", "5m", T0 + 300)
+    clock[0] = T0 + 350.0
+    venue.market_doc = market(slug=slug2, start=T0 + 300, end=T0 + 600)
+    frame(books, clock, slug=slug2)
+    run(app, clock)
+    assert app._arm == "B" and app.p.gtd_s == 30.0 and app.p.gtd_refresh_s == 5.0
+    assert app.risk.p is app.p and app.tox.p is app.p
+    assert any(e["kind"] == "window" and e["slug"] == slug2 and e["ab_arm"] == "B"
+               for e in app.recent)
+
+    slug3 = slug_for("btc", "5m", T0 + 600)
+    clock[0] = T0 + 650.0
+    venue.market_doc = market(slug=slug3, start=T0 + 600, end=T0 + 900)
+    frame(books, clock, slug=slug3)
+    run(app, clock)
+    assert app._arm == "A" and app.p.gtd_s == 10.0 and app.p.gtd_refresh_s == 3.0
+    assert any(e["kind"] == "window" and e["slug"] == slug3 and e["ab_arm"] == "A"
+               for e in app.recent)
+
+
+def test_toxicity_pull_observes_in_tick_and_blocks_quoting(tmp_path, monkeypatch):
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    params = LiveParams(toxicity_pull=True, toxicity_min_obs=10, toxicity_pull_pctile=0.9)
+    venue, books, app = make_app(tmp_path, clock, params=params)
+    move = [0.5]
+    app.feed.spot_move_bp = lambda t, w: move[0]
+
+    for _ in range(10):
+        clock[0] += 1.0
+        frame(books, clock)
+        run(app, clock)
+    assert len(app.tox._moves) == 10
+    assert app.decision.reason is None and venue.orders
+
+    move[0] = 5.0
+    clock[0] += 1.0
+    frame(books, clock)
+    run(app, clock)
+    assert (app.decision.reason or "").startswith("toxicity pull")
+    assert venue.orders == []
+
+    move[0] = 0.5
+    clock[0] += 1.0
+    frame(books, clock)
+    run(app, clock)
+    assert app.decision.reason is None and venue.orders
+
+
+
+# ---- forced reconciles are spaced (Dec 7 live run 2: 7-9 requests per quote cycle) -------------
+def _spaced(tmp_path, monkeypatch, gap=1.0):
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    venue, books, app = make_app(tmp_path, clock,
+                                 params=LiveParams(force_reconcile_min_s=gap))
+    app.feed.level = K * (1 + 7e-4)
+    frame(books, clock)
+    run(app, clock)                     # first tick: reconcile and a quote
+    assert len(venue.orders) == 1
+    return clock, venue, books, app
+
+
+def test_routine_forced_reconcile_waits_for_the_gap_and_skips_positions(tmp_path, monkeypatch):
+    clock, venue, books, app = _spaced(tmp_path, monkeypatch)
+    oid = venue.orders[0]["id"]
+    oo, pos = venue.open_orders_calls, venue.positions_calls
+    # a private frame about our order with no fill (NEW, CANCELED): routine
+    app.on_private_frame(clock[0], json.dumps({"order": {"id": oid, "cumQuantity": "0"}}))
+    assert app._force_reconcile and not app._urgent_reconcile
+    clock[0] += 0.3
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == oo          # inside the 1 s gap: no read
+    clock[0] += 0.8
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == oo + 1      # gap passed: one read of open orders
+    assert venue.positions_calls == pos           # positions stay on their own cadence
+
+
+def test_private_fill_frame_reconciles_at_once_with_positions(tmp_path, monkeypatch):
+    clock, venue, books, app = _spaced(tmp_path, monkeypatch)
+    oid = venue.orders[0]["id"]
+    oo, pos = venue.open_orders_calls, venue.positions_calls
+    venue.fill(oid)
+    t_fill = clock[0] + 0.05
+    app.on_private_frame(t_fill, json.dumps({"order": {"id": oid, "cumQuantity": "1"}}))
+    assert app._urgent_reconcile
+    clock[0] = t_fill + 0.05                      # well inside the gap
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == oo + 1 and venue.positions_calls == pos + 1
+    assert app.stats["fills"] == 1 and app.q[SLUG] == 1.0
+    assert app.fills[-1].t_src == "private" and app.fills[-1].t == pytest.approx(t_fill)
+    assert not app._urgent_reconcile
+
+
+def test_failed_cancel_reconciles_at_once(tmp_path, monkeypatch):
+    clock, venue, books, app = _spaced(tmp_path, monkeypatch)
+    oid = venue.orders[0]["id"]
+
+    async def broken_cancel(o, slug):
+        raise ApiError(404, "order not found", "/v1/order/cancel")
+    venue.cancel = broken_cancel
+    asyncio.run(app._cancel(oid, "test"))
+    assert app._urgent_reconcile
+    oo = venue.open_orders_calls
+    clock[0] += 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert venue.open_orders_calls == oo + 1
+
+
+def test_urgent_flag_survives_a_failed_reconcile(tmp_path, monkeypatch):
+    clock, venue, books, app = _spaced(tmp_path, monkeypatch)
+    app._urgent_reconcile = True
+
+    async def down(slugs):
+        raise ApiError(429, "Error 1015: You are being rate limited", "/v1/orders/open")
+    real = venue.open_orders
+    venue.open_orders = down
+    clock[0] += 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app._urgent_reconcile                  # still owed
+    venue.open_orders = real
+    clock[0] += 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert not app._urgent_reconcile
+
+
+def test_live_config_spaces_forced_reconciles_and_caps_requests():
+    import tomllib
+    cfg = tomllib.loads((Path(__file__).parents[2] / "config" / "live_us.toml").read_text())
+    assert LiveParams.from_config(cfg).force_reconcile_min_s >= 1.0
+    assert cfg["us"]["requests_per_second"] <= 5.0
+
+
+# ---- cancel-all lists a just-filled order (Dec 7 live run 3, order E6831VF055PA) ----
+def _run3(tmp_path, monkeypatch, frame_before_reconcile=True):
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    venue, books, app = make_app(tmp_path, clock, params=LiveParams(force_reconcile_min_s=1.0))
+    app.feed.level = K * (1 + 7e-4)
+    frame(books, clock)
+    run(app, clock)
+    oid = venue.orders[0]["id"]
+    venue.fill(oid)                          # filled at the venue ...
+    real_cancel_all = venue.cancel_all
+
+    async def lists_the_filled_order(slugs=None):
+        await real_cancel_all(slugs)
+        return [oid]                         # ... yet the cancel-all reply lists it
+    venue.cancel_all = lists_the_filled_order
+
+    async def lookup_404(o):
+        raise ApiError(404, '{"message":"not found"}', f"/v1/order/{o}")
+    venue.order = lookup_404                 # and the lookup 404s right after the cancel
+    t_fill = clock[0] + 0.01
+    asyncio.run(app._cancel_all(SLUG, "k3_nowcast: test"))
+    fill_frame = json.dumps({"orderSubscriptionUpdate": {"execution": {
+        "type": "EXECUTION_TYPE_FILL", "order": {"id": oid, "cumQuantity": 1}}}})
+    return clock, venue, books, app, oid, t_fill, fill_frame
+
+
+def test_cancel_all_reply_does_not_drop_a_filled_order_and_the_trailing_frame_books_it(
+        tmp_path, monkeypatch):
+    clock, venue, books, app, oid, t_fill, fill_frame = _run3(tmp_path, monkeypatch)
+    assert oid in app.orders and app.orders[oid].cancel_acked is not None   # still tracked
+    app.on_private_frame(t_fill + 0.015, fill_frame)                        # 15 ms later
+    assert app._urgent_reconcile
+    clock[0] += 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.stats["fills"] == 1 and app.q[SLUG] == 1.0
+    assert app.fills[-1].t_src == "private"
+    assert app.stats["mismatches"] == 0
+    assert _switch_state(app, "k9_reconciliation")["state"] != "latched"
+
+
+def test_a_fill_reported_after_the_order_was_dropped_is_still_booked(tmp_path, monkeypatch):
+    clock, venue, books, app, oid, t_fill, fill_frame = _run3(tmp_path, monkeypatch)
+    # the venue's positions lag the fill, so the routine reconcile sees nothing amiss
+    real_positions = venue.positions
+
+    async def lagging_positions():
+        return {}
+    venue.positions = lagging_positions
+    clock[0] += 1.1                          # routine reconcile before the frame: 404, dropped
+    frame(books, clock)
+    run(app, clock)
+    assert oid not in app.orders and oid in app._dropped
+    venue.positions = real_positions
+    app.on_private_frame(clock[0], fill_frame)   # the fill report trails the drop
+    assert app._urgent_reconcile
+    clock[0] += 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.stats["fills"] == 1 and app.q[SLUG] == 1.0
+    assert app.fills[-1].t_src == "private"
+    assert app.stats["mismatches"] == 0
+
+
+def test_k9_ghost_covers_dropped_orders_so_a_late_report_is_not_booked_twice(
+        tmp_path, monkeypatch):
+    clock, venue, books, app, oid, t_fill, fill_frame = _run3(tmp_path, monkeypatch)
+    clock[0] += 1.1                          # positions show the fill first: K9 ghost
+    frame(books, clock)
+    run(app, clock)
+    assert app.stats["mismatches"] == 1 and app.q[SLUG] == 1.0
+    assert oid not in app._dropped
+    app.on_private_frame(clock[0], fill_frame)   # the trailing report is now ignored
+    clock[0] += 1.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.stats["fills"] == 1 and app.q[SLUG] == 1.0
+
+
+# ---- operator flatten (dashboard FLATTEN, --flatten-on-stop) ------------------------------------
+def _long_one(tmp_path, monkeypatch, conv="unverified"):
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    venue, books, app = make_app(tmp_path, clock, config_conv=conv)
+    app.feed.level = K * (1 + 7e-4)
+    frame(books, clock)
+    run(app, clock)
+    venue.fill(venue.orders[0]["id"])        # our bid fills: long 1 Up
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.q[SLUG] == 1.0
+    return clock, venue, books, app
+
+
+def test_flatten_closes_a_long_at_the_bid_with_one_taker_order_and_pauses(tmp_path, monkeypatch):
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    n = len(venue.created)
+    app.flatten_request = True
+    clock[0] += 0.1
+    frame(books, clock)
+    run(app, clock)
+    sent = venue.created[n:]
+    assert len(sent) == 1
+    req = sent[0]
+    assert req["intent"] == "ORDER_INTENT_SELL_LONG" and req["price"]["value"] == "0.74"
+    assert req["participateDontInitiate"] is False and float(req["quantity"]) == 1.0
+    assert venue.pos == 0.0
+    assert app.manual_pause is True
+    assert app.flatten_result["ok"] is True and app.flatten_result["side"] == "ask"
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.q.get(SLUG, 0.0) == 0.0 and app.stats["mismatches"] == 0
+    assert len(venue.created) == n + 1          # paused: no new quotes
+
+
+def test_flatten_closes_a_short_at_the_ask(tmp_path, monkeypatch):
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    venue, books, app = make_app(tmp_path, clock, config_conv="yes")
+    app.feed.level = K * (1 + 7e-4)
+    frame(books, clock)
+    run(app, clock)
+    venue.pos, app.q[SLUG] = -1.0, -1.0      # short 1 Up (long 1 Down), books agree
+    n = len(venue.created)
+    asyncio.run(app._flatten(app.window, "test"))
+    req = venue.created[-1]
+    assert len(venue.created) == n + 1
+    assert req["intent"] == "ORDER_INTENT_SELL_SHORT" and req["participateDontInitiate"] is False
+    assert app.flatten_result["side"] == "bid" and app.flatten_result["price"] == 0.75
+    assert venue.pos == 0.0
+
+
+def test_flatten_refuses_on_k9_freeze_stale_book_and_does_nothing_when_flat(
+        tmp_path, monkeypatch):
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    n = len(venue.created)
+    app.recon_mismatch = {"since": clock[0], "reason": "test"}
+    r = asyncio.run(app._flatten(app.window, "test"))
+    assert not r["ok"] and "K9" in r["refused"] and len(venue.created) == n
+    app.recon_mismatch = None
+    clock[0] += 30.0                             # no book frame for 30 s
+    r = asyncio.run(app._flatten(app.window, "test"))
+    assert not r["ok"] and r["refused"].startswith("book not usable") and len(venue.created) == n
+    venue.pos, app.q[SLUG] = 0.0, 0.0
+    frame(books, clock)
+    r = asyncio.run(app._flatten(app.window, "test"))
+    assert r["ok"] and r["result"] == "already flat" and len(venue.created) == n
+
+
+@pytest.mark.parametrize("reason,flag,expect", [
+    ("interrupted (Ctrl-C)", True, True),
+    ("stop requested (dashboard)", True, True),
+    ("duration reached", True, True),
+    ("kill file: data/live_us/KILL present", True, False),
+    ("crash: RuntimeError", True, False),
+    ("venue check failed: post-only far bid filled", True, False),
+    ("interrupted (Ctrl-C)", False, False),
+])
+def test_flatten_on_stop_only_on_orderly_stops_and_only_when_asked(
+        tmp_path, monkeypatch, reason, flag, expect):
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    app.flatten_on_stop, app.exit_reason = flag, reason
+    n = len(venue.created)
+    asyncio.run(app._shutdown([], None))
+    sells = [r for r in venue.created[n:] if r["intent"] == "ORDER_INTENT_SELL_LONG"]
+    assert bool(sells) is expect
+    assert venue.orders == []                    # nothing left resting either way
+
+
+def test_a_booked_fill_on_a_dropped_order_is_not_reported_again_as_late(tmp_path, monkeypatch):
+    """Paper smoke run 20261207T160030Z-6669: the dropped record kept its old leaves, so every
+    booked fill came back as a `late_fill` (deduplicated, but logged and re-read)."""
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    venue, books, app = make_app(tmp_path, clock)
+    app.feed.level = K * (1 + 7e-4)
+    frame(books, clock)
+    run(app, clock)
+    logged = []
+    real_log = app.log
+
+    def spy(kind, **kw):
+        logged.append(kind)
+        return real_log(kind, **kw)
+    app.log = spy
+    oid = venue.orders[0]["id"]
+    venue.fill(oid)
+    app.on_private_frame(clock[0], json.dumps({"order": {"id": oid, "cumQuantity": "1"}}))
+    clock[0] += 0.1
+    frame(books, clock)
+    run(app, clock)                              # booked via the lookup, order dropped
+    assert app.stats["fills"] == 1 and oid in app._dropped
+    assert app._dropped[oid][0].leaves == 0.0
+    clock[0] += 1.1
+    frame(books, clock)
+    run(app, clock)
+    assert "late_fill" not in logged and app.stats["fills"] == 1
+
+
+def test_a_halt_does_not_cancel_a_fresh_flatten_order(tmp_path, monkeypatch):
+    """Live run 4: FLATTEN under a K11 halt; the halt's cancel-all ran every tick. A flatten
+    order that does not fill at once must get exit_cancel_after_s before the halt cancels it."""
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    venue.bid = 0.70                             # our sell at the book's 0.74 will rest
+    app.switches.latch("k11_balance", clock[0], "test")
+    asyncio.run(app._flatten(app.window, "test"))
+    exit_ids = [o.id for o in app.orders.values() if o.exit]
+    assert len(exit_ids) == 1 and len(venue.orders) == 1
+    clock[0] += 0.2
+    frame(books, clock)
+    run(app, clock)
+    assert [o["id"] for o in venue.orders] == exit_ids   # still resting under the halt
+    clock[0] += app.p.exit_cancel_after_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders == []                    # then the halt cancels it
+
+
+def test_fill_pause_keeps_the_filled_side_flat(env):
+    """Whipsaw guard (Gemini round 5): after a bid fill no bid is quoted for fill_pause_s."""
+    clock, venue, books, app = env
+    app.p = replace(app.p, fill_pause_s=15.0)
+    frame(books, clock)
+    run(app, clock)
+    oid = venue.orders[0]["id"]
+    venue.fill(oid)
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.fills and app.fills[0].side == "bid"
+    assert "bid blocked: filled" in (app.decision.reason or "")
+    assert not any(o["intent"] == "ORDER_INTENT_BUY_LONG" for o in venue.orders)
+    clock[0] += 16.0
+    frame(books, clock)
+    run(app, clock)
+    assert "bid blocked" not in (app.decision.reason or "")
+
+
+def test_venue_jump_pauses_both_sides(env):
+    clock, venue, books, app = env
+    app.p = replace(app.p, jump_pause_c=2.0, jump_window_ms=300.0, jump_pause_s=15.0)
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders
+    clock[0] += 0.2
+    frame(books, clock, bid=0.71, ask=0.72)            # 3c jump within 300 ms
+    run(app, clock)
+    assert app.decision.reason.startswith("venue jump pause")
+    assert venue.orders == []
+    clock[0] += 16.0
+    frame(books, clock, bid=0.71, ask=0.72)
+    run(app, clock)
+    assert not (app.decision.reason or "").startswith("venue jump pause")

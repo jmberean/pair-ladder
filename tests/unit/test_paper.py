@@ -31,6 +31,7 @@ from venues.pm_us.venue_checks import GTD, good_till_iso
 T0 = 1796000000.0
 SLUG = "cpc-btc-updown-5m-2026-11-29-1013z"
 K = 90000.0
+_K_MONEY = {"value": str(K), "currency": "USD"}  # the wire shape of priceToBeat (Dec 7)
 OPEN = "MARKET_STATE_OPEN"
 BUY, SELL_LONG, SELL_SHORT, BUY_SHORT = ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_LONG",
                                          "ORDER_INTENT_SELL_SHORT", "ORDER_INTENT_BUY_SHORT")
@@ -56,7 +57,7 @@ def market(resolved_up=None, *, slug=SLUG, start=T0, end=T0 + 300) -> dict:
     m = {"slug": slug, "status": "MARKET_STATUS_OPEN", "orderPriceMinTickSize": 0.01,
          "minimumTradeQty": 0.01, "feeCoefficient": 0.11, "outcomes": ["Yes", "No"],
          "assetPriceTerms": {"marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
-                             "asset": {"symbol": "btc"}, "horizon": "5m", "priceToBeat": K,
+                             "asset": {"symbol": "btc"}, "horizon": "5m", "priceToBeat": _K_MONEY,
                              "windowStart": iso(start), "windowEnd": iso(end)}}
     if resolved_up is not None:
         m["status"] = "MARKET_STATUS_RESOLVED"
@@ -151,6 +152,18 @@ def open_ids(paper: PaperClient) -> list[str]:
 
 def state_of(paper: PaperClient, oid: str) -> str:
     return run(paper.order(oid))["state"]
+
+
+def test_order_ids_are_unique_across_sessions():
+    """The paper ledger persists across runs; ids restarting at paper-1 collided with earlier
+    runs' fills and left them unbooked (Dec 7)."""
+    ids = []
+    for _ in range(2):
+        clock = Clock()
+        paper, _ = make(clock)
+        book(paper, clock, [(0.50, 300)], [(0.51, 100)])
+        ids.append(run(paper.create(req(px=0.50, qty=1)))["id"])
+    assert ids[0] != ids[1]
 
 
 # ---- queue position and fills -------------------------------------------------------------
@@ -549,7 +562,7 @@ class FakeStream:
 
 
 def _us_paper_args(**kw) -> argparse.Namespace:
-    base = {"env": "live_us", "duration": None, "ui_port": 8765, "latency_ms": 150.0,
+    base = {"env": "live_us", "duration": None, "ui_port": 8766, "latency_ms": 150.0,
             "start_cash": 10.0, "venue_convention": "yes", "no_browser": True}
     return argparse.Namespace(**{**base, **kw})
 
@@ -582,10 +595,36 @@ def test_us_paper_refuses_to_start_with_the_kill_file_present(monkeypatch, capsy
 
     monkeypatch.setattr(auth, "load_signer", lambda cfg: pytest.fail("no key read on kill"))
     cfg = copy.deepcopy(loader.load("live_us"))
+    cfg["data_root"] = str(tmp_path)
+    cfg["guard"]["kill_file"] = str(tmp_path / "KILL")
+    paper_kill = tmp_path / "paper" / "KILL"
+    paper_kill.parent.mkdir(parents=True)
+    paper_kill.write_text("")
+    assert cli.cmd_us_paper(_us_paper_args(), cfg) == 2
+    assert "kill file" in capsys.readouterr().out
+
+
+def test_us_paper_ignores_live_kill_file(monkeypatch, capsys, tmp_path):
+    import copy
+
+    import cli
+    from config import loader
+    from venues.pm_us import auth
+
+    called: list[bool] = []
+
+    def no_key(cfg):
+        called.append(True)
+        raise auth.CredentialError("sentinel after kill check")
+
+    monkeypatch.setattr(auth, "load_signer", no_key)
+    cfg = copy.deepcopy(loader.load("live_us"))
+    cfg["data_root"] = str(tmp_path)
     (tmp_path / "KILL").write_text("")
     cfg["guard"]["kill_file"] = str(tmp_path / "KILL")
     assert cli.cmd_us_paper(_us_paper_args(), cfg) == 2
-    assert "kill file" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert called and "kill file" not in out and "read key" in out
 
 
 def test_live_app_runs_its_checks_quotes_and_books_a_fill_on_the_paper_venue(

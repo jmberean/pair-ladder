@@ -161,7 +161,7 @@ def test_every_attempt_is_recorded_with_its_outcome_and_transport_errors_too():
     assert "reset by peer" in records[0]["error"]
 
 
-def test_create_500_is_an_api_error_and_non_json_2xx_create_is_unknown(monkeypatch):
+def test_create_500_and_non_json_2xx_create_are_unknown_and_a_4xx_is_an_api_error(monkeypatch):
     async def run_case(status: int, body: str, ctype: str) -> Exception:
         def handler(request):
             return httpx.Response(status, text=body, headers={"content-type": ctype})
@@ -176,9 +176,10 @@ def test_create_500_is_an_api_error_and_non_json_2xx_create_is_unknown(monkeypat
         finally:
             await c._http.aclose()
 
-    # a 500 is an ApiError (the fault suite's contract): a placed-but-untracked order is then
-    # caught by the orphan check, which freezes quoting (kill switch 9)
-    assert isinstance(asyncio.run(run_case(500, "boom", "text/plain")), ApiError)
+    # a 500 on a create may have placed the order (audit B4): an unknown state, reconciled
+    # before anything else is sent, never a definite refusal
+    assert isinstance(asyncio.run(run_case(500, "boom", "text/plain")), OrderStateUnknown)
+    assert isinstance(asyncio.run(run_case(422, "bad", "text/plain")), ApiError)
     assert isinstance(asyncio.run(run_case(200, "<html>", "text/html")), OrderStateUnknown)
 
 
@@ -288,10 +289,32 @@ def test_manifest_has_identity_effective_params_caps_and_start_state(tmp_path, c
     assert "secret_service" not in json.dumps(man)
     assert man["params"]["asset"] == "btc" and "postonly_reject_re" in man["params"]
     assert man["guard_caps"]["max_loss_usd"] == 10.0
+    assert man["environment"] == "live_us"
     assert man["convention"] == "unverified"
     assert man["start"]["cash"] == venue.cash
     assert man["start"]["positions_read"] is True       # the first reconciliation rewrote it
     assert "positions_net_up" in man["start"] and "open_orders" in man["start"]
+
+
+def test_manifest_records_paper_environment_when_passed(tmp_path, clocked):
+    from risk.guard import Caps, Guard
+    from strategy.live.app import LiveApp
+    from strategy.live.params import LiveParams
+    from tests.unit.test_live_app import FakeFeed, FakeStream, FakeVenue
+    from venues.pm_us.books import VenueBooks
+
+    paper_dir = tmp_path / "paper"
+    cap = DurableLog(paper_dir, "RUN-P", scrubber=Scrubber())
+    guard = Guard(Caps(10.0, 5.0, 10.0, 4, ("cpc-btc-updown-",), tmp_path / "KILL"), "unverified")
+    venue = FakeVenue(guard, clocked)
+    app = LiveApp(venue, guard, LiveParams(require_gtd=False), "unverified", cap,
+                  FakeFeed(clocked), VenueBooks(), FakeStream(),
+                  clock_probe=lambda: (0.0, 0.1), capture=cap, environment="paper")
+    stop_after(app, 2)
+    asyncio.run(app.run(duration_s=None))
+    cap.close()
+    man = json.loads((paper_dir / "manifest_RUN-P.json").read_text())
+    assert man["environment"] == "paper"
 
 
 def test_a_crash_writes_the_summary_and_cancels_everything(tmp_path, clocked):
@@ -661,7 +684,7 @@ def _write_run(data_root: Path, run_id: str = "RUN-R") -> Path:
                 "time_to_fill_s": 0.5,
                 "cancel_race": False,
             },
-            {"kind": "mark", "id": "o-1:1", "h": "5", "cents": 1.5, "mid": 0.415},
+            {"kind": "mark", "id": "o-1:1", "h": "5", "cents": 1.5, "mid": 0.415, "lag_s": 0.0},
             {"kind": "mark", "id": "o-1:1", "h": "settle", "cents": 60.0, "mid": 1.0},
         ],
     )
@@ -775,7 +798,8 @@ def test_pilot_report_renders_every_section_from_a_synthetic_run(tmp_path, capsy
     _write_run(data_root)
     rep = _load_report()
     out_json = tmp_path / "r.json"
-    assert rep.main(["--run", "RUN-R", "--data-root", str(data_root), "--json", str(out_json)]) == 0
+    live = str(data_root / "live")
+    assert rep.main(["--run", "RUN-R", "--root", live, "--json", str(out_json)]) == 0
     text = capsys.readouterr().out
     for section in (
         "RUN RUN-R",
@@ -818,7 +842,7 @@ def test_pilot_report_output_contains_no_credential_text(tmp_path, capsys):
     for p in live.rglob("*.json*"):
         assert KEY_ID not in p.read_text()
     rep = _load_report()
-    rep.main(["--run", "RUN-R", "--data-root", str(data_root)])
+    rep.main(["--run", "RUN-R", "--root", str(data_root / "live")])
     out = capsys.readouterr().out
     assert KEY_ID not in out and "X-PM-" not in out
 
@@ -848,7 +872,10 @@ def test_a_window_is_recorded_end_to_end(tmp_path, clocked):
     clock[0] += app.p.reconcile_orders_s + 0.1
     frame(books, clock)
     step()
-    clock[0] += 5.5
+    reconcile_t = clock[0]
+    clock[0] = app.fills[0].t + 5.0           # B3: exact-horizon frame at t_fill + 5
+    frame(books, clock, bid=0.76, ask=0.77)
+    clock[0] = reconcile_t + 5.5
     frame(books, clock, bid=0.76, ask=0.77)
     step()
     clock[0] = T0 + 330                       # window over, settled Up
@@ -872,6 +899,7 @@ def test_a_window_is_recorded_end_to_end(tmp_path, clocked):
     mine = [m for m in marks if m["id"] == fr["fid"]]
     assert {m["h"] for m in mine} >= {"1", "5", "settle"}
     five = next(m for m in mine if m["h"] == "5")
+    assert five["at_h"] is True
     assert five["cents"] == pytest.approx(100 * (0.765 - fr["price"]), abs=0.01)   # bid: mid - px
     decisions = _records(live, "decisions")
     assert decisions and all("quoting" in d for d in decisions)
@@ -882,7 +910,8 @@ def test_a_window_is_recorded_end_to_end(tmp_path, clocked):
     window = next(r for r in kpi_rows if r["kind"] == "window")
     assert window["fills"] == 2 and window["up_won"] is True
     assert window["bought"] == 1.0 and window["sold"] == 1.0
-    assert window["quote_s"] > 0 and window["markout_c"]["5"] is not None
+    # M14: estimated-time fills omit 1s/5s marks from KPIs (still written in raw fills above).
+    assert window["quote_s"] > 0 and window["markout_c"]["5"] is None
     # settlement markouts: bought 0.66 with Up winning (+34c), sold 0.74 (-26c): qty-weighted 4c
     assert window["markout_c"]["settle"] == pytest.approx(4.0, abs=0.01)
     assert window["loss_max_usd"] is not None and window["loss_cap_share_max"] is not None

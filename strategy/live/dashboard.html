@@ -112,11 +112,17 @@
   <div id="clock" class="clock"></div>
   <button class="ghost" id="btnPause">Pause</button>
   <button class="ghost" id="btnCancel">Cancel all</button>
+  <button class="ghost" id="btnFlatten" title="Cancel all, pause, and close this window's position at the touch">Flatten</button>
   <button class="stop" id="btnStop">■ Stop</button>
 </header>
 <main>
   <section class="banner" id="rulebanner" hidden aria-live="assertive"></section>
   <section class="banner recon" id="reconbanner" hidden aria-live="assertive"></section>
+  <section class="banner recon" id="halt-k11" hidden aria-live="assertive"></section>
+  <section class="banner recon" id="halt-ledger" hidden aria-live="assertive"></section>
+  <section class="banner recon" id="halt-k10" hidden aria-live="assertive"></section>
+  <section class="banner recon" id="halt-k14" hidden aria-live="assertive"></section>
+  <section class="banner recon" id="halt-reject" hidden aria-live="assertive"></section>
   <section class="panel c3"><div class="label">Session P&amp;L</div><div id="pnl" class="big">—</div>
     <div class="sub" id="pnlsub">cash change + position at mid</div></section>
   <section class="panel c2"><div class="label">Position (Up)</div><div id="pos" class="big">—</div>
@@ -185,6 +191,10 @@ $("btnStop").onclick = async () => {
   await post("/api/stop"); $("btnStop").disabled = true; $("btnStop").textContent = "stopping…";
 };
 $("btnCancel").onclick = () => post("/api/cancel");
+$("btnFlatten").onclick = async () => {
+  if (!confirm("FLATTEN? Cancels every order, pauses quoting, and closes this window's position with one taker order at the touch.")) return;
+  await post("/api/flatten");
+};
 $("btnPause").onclick = () => post(last && last.manual_pause ? "/api/resume" : "/api/pause");
 
 function sign(el, v) { el.classList.toggle("pos", v > 0); el.classList.toggle("neg", v < 0); }
@@ -204,6 +214,11 @@ function render(s) {
   $("why").textContent = s.reason ? "▸ " + s.reason : (quoting ? "▸ all checks pass" : "");
   $("clock").textContent = tm(s.now) + " UTC · up " + Math.floor(s.uptime_s / 60) + "m";
   $("btnPause").textContent = s.manual_pause ? "Resume" : "Pause";
+  if (s.flatten) {
+    const f = s.flatten;
+    $("btnFlatten").title = "last flatten " + tm(f.t) + ": " +
+      (f.refused ? "refused, " + f.refused : (f.result || (f.ok ? "ok" : "failed")));
+  }
 
   $("pnl").textContent = usd(s.pnl); sign($("pnl"), s.pnl || 0);
   $("pos").textContent = fmt(s.position, 2);
@@ -234,20 +249,20 @@ function render(s) {
   $("lat").textContent = fmt(s.ack_ms_p50, 0) + " ms · " + fmt(s.lag_ms_p95, 0) + " ms";
   $("conv").textContent = s.convention;
   $("exch").innerHTML = Object.entries(s.exchanges || {}).map(([n, e]) =>
-    `<span class="dot"><i class="${e.ok ? "ok" : ""}"></i>${n}</span>`).join("");
+    `<span class="dot"><i class="${e.ok ? "ok" : ""}"></i>${esc(n)}</span>`).join("");
 
   $("fills").innerHTML = (s.fills || []).slice().reverse().slice(0, 12).map(f =>
     `<tr><td>${tm(f.t)}</td><td class="${f.side === "bid" ? "pos" : "neg"}">${f.exit ? "exit " : ""}${f.side === "bid" ? "BUY" : "SELL"}</td>
      <td>${fmt(f.price)}</td><td>${fmt(f.qty, 2)}</td><td class="${(f.markout_c || 0) >= 0 ? "pos" : "neg"}">${f.markout_c === null ? "…" : fmt(f.markout_c, 2) + "c"}</td></tr>`).join("");
   $("results").innerHTML = (s.results || []).slice().reverse().map(r =>
-    `<tr><td>${r.slug.slice(-6)}</td><td>${r.up_won ? "UP" : "DOWN"}</td><td>${r.fills}</td>
+    `<tr><td>${esc(String(r.slug ?? "").slice(-6))}</td><td>${r.up_won ? "UP" : "DOWN"}</td><td>${esc(r.fills)}</td>
      <td class="${r.pnl >= 0 ? "pos" : "neg"}">${usd(r.pnl)}</td></tr>`).join("");
-  $("stats").innerHTML = Object.entries(s.stats).map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join("");
+  $("stats").innerHTML = Object.entries(s.stats).map(([k, v]) => `<div>${esc(k)}</div><div>${esc(v)}</div>`).join("");
   $("feed").innerHTML = (s.events || []).slice().reverse().map(e => {
     const rest = Object.entries(e).filter(([k]) => k !== "t" && k !== "kind")
       .map(([k, v]) => `${k}=${typeof v === "number" ? +v.toFixed(4) : show(v)}`).join(" ");
     return `<div>${tm(e.t)} <span class="k">${esc(e.kind)}</span> ${esc(rest)}</div>`; }).join("");
-  renderRuleBanner(s); renderReconBanner(s); renderSwitches(s);
+  renderRuleBanner(s); renderReconBanner(s); HALTS.forEach(h => renderHalt(h, s)); renderSwitches(s);
   draw(s);
 }
 
@@ -334,6 +349,65 @@ function renderReconBanner(s) {
   };
   const row = document.createElement("div"); row.className = "row";
   row.append(btn);
+  box.append(row, msg);
+}
+
+// The latched kill switch `name` from the snapshot's kill_switches list, as {detail}, or null.
+function latched(s, name) {
+  const sw = (s.kill_switches || []).find(x => x.name === name && x.state === "latched");
+  return sw ? { detail: show(sw.detail ?? "") } : null;
+}
+// The repeated-reject latch (kill switch 6) shows as breakers[0] with a "reject latch" detail.
+function rejectLatch(s) {
+  const b = (s.breakers || [])[0];
+  return b && typeof b.detail === "string" && b.detail.startsWith("reject latch") ? { detail: b.detail } : null;
+}
+// Latched halts that need a reviewed reset with a note. The server refuses an empty note.
+const HALTS = [
+  { box: "halt-k11", path: "/api/reset-balance", find: s => latched(s, "k11_balance"),
+    title: "Balance check halted (kill switch 11)",
+    hint: "Check the account balance on the venue first: the venue balance becomes the new anchor." },
+  { box: "halt-ledger", path: "/api/reset-ledger", find: s => latched(s, "ledger_write"),
+    title: "Ledger write failed: quoting halted",
+    hint: "Reset retries the failed ledger writes and clears the halt only once all of them are in." },
+  { box: "halt-k10", path: "/api/reset-bust", find: s => latched(s, "k10_fill_busted"),
+    title: "Fill busted: quoting halted (kill switch 10)",
+    hint: "Check the busted fill against the ledger and the venue before clearing." },
+  { box: "halt-k14", path: "/api/reset-loss", find: s => latched(s, "k14_day_loss"),
+    title: "Daily loss limit reached (kill switch 14)",
+    hint: "Reset measures the day's loss again from the current cash. It also clears at 17:00 ET." },
+  { box: "halt-reject", path: "/api/reset-reject", find: rejectLatch,
+    title: "Repeated order rejects: quoting halted (kill switch 6)",
+    hint: "Check the venue's reject reasons before clearing." },
+];
+const haltKeys = {};
+// Built like the reconciliation banner: rebuilt only when its detail changes, so the note field
+// and any error message survive the 500 ms polls.
+function renderHalt(h, s) {
+  const box = $(h.box), hit = h.find(s);
+  box.hidden = !hit;
+  if (!hit) { haltKeys[h.box] = null; return; }
+  const key = JSON.stringify(hit.detail);
+  if (key === haltKeys[h.box]) return;
+  haltKeys[h.box] = key;
+  box.replaceChildren(textEl("h2", "", h.title));
+  if (hit.detail) box.append(textEl("div", "sub", hit.detail));
+  box.append(textEl("div", "sub", h.hint));
+  const note = document.createElement("input");
+  note.placeholder = "note (required): what you checked"; note.maxLength = 200;
+  const msg = textEl("div", "msg", "");
+  const btn = textEl("button", "reset", "Clear halt");
+  btn.onclick = async () => {
+    const text = note.value.trim();
+    if (!text) { msg.textContent = "not cleared: write a note first"; return; }
+    if (!confirm(`Clear this halt?\n\n${h.title}\n\nCheck the venue first.`)) return;
+    btn.disabled = true;
+    const out = await post(h.path, { note: text });
+    if (out.ok) { msg.textContent = "cleared"; }
+    else { msg.textContent = "not cleared: " + (out.error || "error"); btn.disabled = false; }
+  };
+  const row = document.createElement("div"); row.className = "row";
+  row.append(note, btn);
   box.append(row, msg);
 }
 

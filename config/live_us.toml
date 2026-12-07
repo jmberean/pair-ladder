@@ -14,18 +14,19 @@ gateway_base = "https://gateway.polymarket.us"  # public market data
 ws_base = "wss://api.polymarket.us"
 # Docs disagree: 25 req/s shared (rate-limits page) or 20 req/s per key (changelog).
 # Stay well under both.
-requests_per_second = 10.0
+requests_per_second = 4.0  # was 10. Dec 7 live run 2: Cloudflare 429 (Error 1015) at ~5.7 req/s
+                           # sustained (~345 in 60 s); the edge limit is below the docs' 20-25
 max_concurrency = 4
 timeout_s = 10.0
 max_retries = 3            # GETs and cancels only; creates and modifies are never retried
-user_agent = "pair-ladder/0.1 (research)"
+user_agent = "client/1.0"
 # Price sent with BUY_SHORT/SELL_SHORT: "yes" (Up price) or "no" (1 - Up price).
 # The docs contradict each other (overviews: always the YES price; v1 "Buy NO" example: the
 # NO price). While "unverified", `pl us-live` checks it on the wire at its first open
 # window (post-only BUY_SHORT at 0.97 and 0.03; venues/pm_us/venue_checks.py) and uses
 # the answer for that run; `pl us-probe` runs the same check. Set it here once a check has
 # settled it, so later runs skip the check.
-short_price_convention = "unverified"
+short_price_convention = "yes"   # settled on the wire Dec 7, 2026 run 20261207T151029Z-99286: BUY_SHORT 0.97 rested, 0.03 rejected (top 0.91/0.92)
 
 [us.keychain]
 account = "pair-ladder"
@@ -39,7 +40,8 @@ max_loss_usd = 10.0            # worst-case loss over positions plus resting ord
 max_order_contracts = 5.0
 max_position_contracts = 10.0  # absolute net position per market
 max_open_orders = 4
-allowed_slug_prefixes = ["cpc-btc-updown-"]
+allowed_slug_prefixes = ["cpc-btc-updown-", "cpceth-eth-updown-", "cpcsol-sol-updown-", "cpcxrp-xrp-updown-"]
+# alts added Dec 7, 2026 (user approved an ETH/SOL/XRP 5m test, paper first, same $10 cap)
 kill_file = "data/live_us/KILL"   # if this file exists, cancel all and stop
 
 [probe]
@@ -91,7 +93,7 @@ clock_server = "time.apple.com"
 
 # Daily Time & Sales (`pl us-tns`): every fill, no side. Public; see recorder/tns.py.
 [tns]
-user_agent = "pair-ladder/0.1 (research)"
+user_agent = "client/1.0"
 
 # Polymarket US census (`pl us-census`). Buckets, bootstrap and the E2 rule come from
 # config/research.toml [census]. Fee programs that market metadata does not show are
@@ -114,12 +116,17 @@ c0 = 0.005                    # base half-spread (0.5c)
 c1 = 1.5                      # latency-term multiplier
 c2 = 0.0                      # toxicity weight: 0 until a signal passes E7
 our_reaction_p95_s = 0.15     # spot event to cancel ack, New York (E4)
-theta = 0.5                   # requote when fair moves more than theta x h
+theta = 1.5                   # requote when fair moves more than theta x h. Was 0.5: Dec 7 live
+                              # run 2, fair moved ~1c per 0.7 s (p90 3c) with h ~3c, so quotes
+                              # lived ~0.3 s and the account hit 429s on /v1/orders/open
+chase_touch = false           # keep a safe quote someone improved on (81 of 82 were, Dec 7 run 2)
 size = 1.0                    # contracts per quote
 q_max = 10.0                  # contracts per market (guard: 10)
 late_zone_s = 15.0            # no quotes in the last 15 s with p in 0.2..0.8
 min_abs_moneyness = 0.20      # census band 0.20..0.40 from 50c (hypothesis under test)
 max_abs_moneyness = 0.40
+band_hysteresis = 0.02        # resting quotes stay until 0.18..0.42 (Dec 7: 15 of 19 band exits
+                              # re-entered within 10 s; 1/3 of all cancels were band exits)
 # Logit blend, model vs mid. Fitted Dec 6 (`pl fit-blend`, 4,006 windows, Nov 21 to Dec 5;
 # docs/results/blend_fit_btc5m.md): inside the quoting band the model adds nothing out of
 # sample (b1 not reliably above 0), so by plan 7.3 quotes centre on mid and the model
@@ -129,7 +136,8 @@ model_weight = 0.0
 vol_model = "har5"
 sigma_cap_bp = 20.0
 use_kalman_nowcast = true
-min_requote_ms = 200.0
+force_reconcile_min_s = 1.0   # forced reconciles at most once a second (Dec 7 run 2: 7-9 requests per quote cycle)
+min_requote_ms = 1500.0       # was 200; per-side placement cooldown (Dec 7 run 2 churn)
 d_max_usd_per_bp = 1.0
 v_max_usd = 5.0
 l_w_usd = 5.0                 # worst-case loss per window: blocks the adding side; kill switch 14 stops the window
@@ -140,18 +148,40 @@ losing_windows = 6            # in a row: pause 1 h
 spot_shock_sigma = 4.0        # 5 s move above 4 sigma: cancel all
 api_taker_theta = 0.0695
 taker_rebate = 0.70           # API taker rebate, to Dec 31, 2026
+taker_rebate_end = "2027-01-01T05:00:00Z"   # `pl us-live` refuses to start after this with a rebate set (M4)
+ack_quantile = 0.95           # #7 compares this quantile of create and cancel acks (M6)
+reject_latch_n = 3            # #6: this many reject-rate pauses within an hour latch (M5)
+reject_latch_window_s = 3600.0
+late_window_s = 120.0         # late zone for staleness and nowcast rules (M3)
+# Toxicity pull (audit P5, E7 cb_spot_vol_1s): pull quotes while the 1 s Coinbase move is in
+# its top decile. Off: the pilot is volume-starved; test it as an A/B arm first.
+toxicity_pull = false
+toxicity_pull_pctile = 0.9
 # Dead-man quotes (plan 7.7): every quote is good-till-date this far ahead and replaced
 # gtd_refresh_s before it lapses, so a crash leaves nothing resting for long. Checked on
-# the wire at the first open window of each run; if the check fails, quotes are GTC.
+# the wire at the first open window of each run. With require_gtd (audit B6) nothing is
+# quoted until that check passes: quotes never fall back to good-till-cancel.
 gtd_s = 10.0
 gtd_refresh_s = 3.0
+require_gtd = true
+# In-loop venue reads have deadlines (audit B6): a slow venue holds quotes instead of
+# blocking the loop with quotes resting. A tick longer than tick_stall_s cancels all; it must
+# exceed reconcile_deadline_s (a fill-triggered reconcile legally takes ~1 s; at 1.0 every
+# fill pulled every quote in the Dec 7 paper run).
+reconcile_deadline_s = 3.0
+read_deadline_s = 1.5
+tick_stall_s = 4.0
+cancel_retry_s = 1.0           # a refused cancel is resent only after a lookup shows it open (B1)
+private_down_reconcile_s = 1.0 # order reconcile cadence while the private socket is down (M7)
+spot_cancel_first = true       # p_fair = mid shifted by the model's spot move since that book (B5)
 
 # Exits (plan 7.5). A taker exit must beat the hold value by the fee plus exit_buffer, on a
 # position of at least exit_min_qty, from a venue book no older than exit_book_max_age_s
 # behind the fair value's input. Starting values, untuned: re-measure f_exit (target 10% or
 # less) on the backtester before trusting them.
 exit_buffer = 0.01             # price units beyond the fee (1c)
-exit_min_qty = 3.0             # no aggressive exit below this many contracts (forced still fires)
+exit_min_qty = 5.0             # no aggressive exit below this many contracts (forced still fires).
+                               # 5 per the $10 exit sweep (audit P6): f_exit 0%, best net
 exit_fee_unrebated = false     # true: threshold on the full taker fee, not the rebated one
 exit_book_max_age_s = 0.5
 
@@ -179,6 +209,7 @@ clock_server = "time.apple.com"
 balance_tol_usd = 0.02         # #11: unexplained cash tolerance (plus the rebate uncertainty)
 balance_lag_s = 180.0          # a flow not yet on the venue's balance may lag this long
 balance_reserves_resting = false   # VERIFY: does currentBalance hold back resting bids?
+balance_reserves_classify = true   # settle it on the first quiet reconcile with a resting bid (audit 3.3)
 # Post-only crossing rejects are counted apart from genuine errors (their own breaker).
 # The regex matches the venue's reject text; VERIFY it on the wire (none recorded yet).
 postonly_reject_re = "cross|participat|post.?only"
@@ -188,13 +219,56 @@ postonly_reject_pause_s = 60.0
 # Calendar blackouts (plan 7.6, 7.7). Maintenance is Thursday 06:00 to 08:00 New York time;
 # quoting stops and everything is cancelled maintenance_lead_s before it. macro_events are
 # ISO datetimes of the 8:30 ET releases (CPI, NFP) and 2:00 PM ET FOMC decisions: quoting
-# stops macro_blackout_s either side of each. Naive values are New York time. Empty until the
-# dates are entered. A missing next window pauses the product next_window_lead_s before the end.
+# stops macro_blackout_s either side of each. Naive values are New York time. A missing next
+# window pauses the product next_window_lead_s before the end.
 calendar_tz = "America/New_York"
 maintenance_weekday = 3
 maintenance_start = "06:00"
 maintenance_end = "08:00"
 maintenance_lead_s = 600.0
-macro_events = []
+# Entered Dec 6, 2026 from federalreserve.gov/monetarypolicy/fomccalendars.htm and the BLS
+# release calendars (bls.gov/schedule); recheck monthly (dates move, e.g. in a funding lapse).
+macro_events = [
+  "2026-12-09T14:00",   # FOMC decision
+  "2026-12-10T08:30",   # CPI (Nov)
+  "2027-01-08T08:30",   # Employment Situation (Dec)
+  "2027-01-13T08:30",   # CPI (Dec)
+  "2027-01-27T14:00",   # FOMC decision
+  "2027-02-05T08:30",   # Employment Situation (Jan)
+  "2027-02-11T08:30",   # CPI (Jan)
+]
 macro_blackout_s = 120.0
 next_window_lead_s = 60.0
+
+# A/B by window parity (audit section 4): odd windows use these overrides, even windows the
+# values above, so one pilot gives a paired comparison. Allowed keys: strategy/live/params.py
+# AB_KEYS. Arm B tests P3: longer dead-man orders keep queue priority (refreshes every 25 s
+# instead of every 7 s); the dead-man exposure rises from about 10 s to 30 s, inside the guard.
+[live.ab]
+gtd_s = 30.0
+gtd_refresh_s = 5.0
+
+# Alt coins (`pl us-live|us-paper --asset eth|sol|xrp`): [live] with these on top. Gemini review
+# round 5's minimum design for thin 2c books (docs/results/gemini_review_assessment_20261207.md):
+# join the touch (h = 1 tick: c0 0.5c, no latency term), the coin's Coinbase spot as the feed
+# (strategy/live/spot_feed.py), out of the last 60 s, hard same-side pause after a fill, both
+# sides off after a venue jump or wide range, smaller inventory. Starting guesses, untuned.
+[live_alt]
+horizon = "5m"
+c0 = 0.005
+c1 = 0.0                      # h = h_min = 1 tick: joins the touch on a 2c book
+delta_latency_frac = 1.0      # no quote while delta x sigma x sqrt(0.15 s) reaches h (BTC: h/2)
+q_max = 5.0
+stop_quoting_s = 60.0         # no quotes in the last 60 s (no coin index proxy for the average)
+k_match_bp = 1.0e9            # K is the venue's; our Coinbase-based K has a basis to the CF index
+index_stale_s = 3.0           # Coinbase prints every second while the socket is alive
+spot_stale_s = 3.0            # heartbeats every 1 s refresh the spot side
+spot_stale_late_s = 3.0
+fill_pause_s = 15.0           # the filled side stays flat 15 s
+jump_pause_c = 6.0            # both sides off 15 s after a 6c venue jump within 300 ms ...
+jump_window_ms = 300.0
+range_pause_c = 40.0          # ... or a 40c range over 10 s. Both are the p99 of in-band alt
+                              # books (Dec 6 to 7): a 2c/300 ms jump is 15% of frames and the
+                              # median 10 s range is ~10c, so Gemini's 2c and 8c paused ~always
+range_window_s = 10.0
+jump_pause_s = 15.0

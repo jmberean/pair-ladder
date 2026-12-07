@@ -1,12 +1,14 @@
 # ruff: noqa: E501  (the render section prints long report lines by design)
 """Report on one live run (docs/pilot_runbook.md): rebuilt from the run's files.
 
-    uv run python scripts/pilot_report.py                  # the latest run
+    uv run python scripts/pilot_report.py                  # the latest live run
     uv run python scripts/pilot_report.py --run <run_id> [--json out.json]
+    uv run python scripts/pilot_report.py --root data/live_us/paper   # a paper run
 
-Reads data/live_us/live/ (manifest, summary, events, raw venue and private frames, fills,
-shadow quotes, decisions, KPI rows, model, competition, hot path) and the ledger
-(data/live_us/ledger/live_us.jsonl). KPIs are recomputed here with strategy/live/kpi.py, the
+--root is the run directory: data/live_us/live (default) or data/live_us/paper. It reads the
+manifest, summary, events, raw venue and private frames, fills, shadow quotes, decisions, KPI
+rows, model, competition and hot path there, and the ledger the manifest names
+(<root>/../ledger/<environment>.jsonl). KPIs are recomputed here with strategy/live/kpi.py, the
 same functions the app uses, with window-clustered 95% intervals. Gates are printed beside the
 plan's thresholds: pass or fail only when the sample is large enough; insufficient-n below it.
 """
@@ -41,6 +43,7 @@ STREAMS = (
     "hot",
 )
 DEFAULT_DATA = ROOT / "data" / "live_us"
+DEFAULT_ROOT = DEFAULT_DATA / "live"
 
 
 # ---- loading ------------------------------------------------------------------------------
@@ -65,8 +68,9 @@ def latest_run(live: Path) -> str:
     return runs[-1]
 
 
-def load_run(data_root: Path, run_id: str | None) -> dict:
-    live = data_root / "live"
+def load_run(root: Path, run_id: str | None) -> dict:
+    """One run from its directory `root` (data/live_us/live or data/live_us/paper)."""
+    live = root
     run_id = run_id or latest_run(live)
     manifest_path = live / f"manifest_{run_id}.json"
     if not manifest_path.exists():
@@ -84,7 +88,9 @@ def load_run(data_root: Path, run_id: str | None) -> dict:
         name = path.name.split("_")[0]
         if f"raw/{name}" in streams:
             streams[f"raw/{name}"] += [r for r in _jsonl(path) if r.get("run") == run_id]
-    ledger_path = data_root / "ledger" / "live_us.jsonl"
+    # the ledger file is named by the environment the run wrote (live_us, or paper)
+    env = man.get("environment") or "live_us"
+    ledger_path = live.parent / "ledger" / f"{env}.jsonl"
     ledger = _jsonl(ledger_path) if ledger_path.exists() else []
     return {
         "run_id": run_id,
@@ -94,6 +100,8 @@ def load_run(data_root: Path, run_id: str | None) -> dict:
         "ledger": ledger,
         "params": man.get("params", {}),
         "live": live,
+        "root": str(live),
+        "environment": env,
     }
 
 
@@ -102,17 +110,30 @@ def _ev(run: dict, kind: str) -> list[dict]:
     return [r for r in run["streams"]["events"] if r.get("kind") == kind]
 
 
-def fills_of(run: dict) -> list[dict]:
-    """Fill rows with their markouts (mark rows joined by fill id)."""
-    marks: dict[str, dict[str, float]] = defaultdict(dict)
+def fills_of(run: dict, dropped: Counter | None = None) -> list[dict]:
+    """Fill rows with their timely markouts (mark rows joined by fill id).
+
+    A mark taken late (kpi.mark_timely: its lag past the horizon, or a book frame older than 1 s
+    at t + h) would be measured from a different time than its horizon names, so it is dropped
+    and counted in `dropped` by horizon (audit B3). Ghost fills keep their marks here; valid_marks
+    takes them out of every table."""
+    marks: dict[str, dict[str, dict]] = defaultdict(dict)
     for r in run["streams"]["fills"]:
         if r.get("kind") == "mark":
-            marks[r["id"]][r["h"]] = r["cents"]
+            marks[r["id"]][r["h"]] = r
     out = []
     for r in run["streams"]["fills"]:
         if r.get("kind") != "fill":
             continue
-        out.append({**r, "marks": marks.get(r["fid"], {})})
+        kept: dict[str, float] = {}
+        for h, m in marks.get(r["fid"], {}).items():
+            if kpi.is_ghost(r) or kpi.mark_timely(
+                h, m.get("lag_s"), at_h=m.get("at_h"), mid_age_s=m.get("mid_age_s")
+            ):
+                kept[h] = m["cents"]
+            elif dropped is not None:
+                dropped[h] += 1
+        out.append({**r, "marks": kept})
     return out
 
 
@@ -168,7 +189,10 @@ def _ci(d: dict, nd: int = 3) -> str:
 def build(run: dict) -> dict:
     p = run["params"]
     man = run["manifest"]
-    fills = fills_of(run)
+    dropped: Counter = Counter()
+    every = fills_of(run, dropped)
+    ghosts = [f for f in every if kpi.is_ghost(f)]  # kill switch 9: outside every KPI (M14)
+    fills = [f for f in every if not kpi.is_ghost(f)]
     wins = windows_of(run)
     attempts = (
         len(_ev(run, "placed")) + len(_ev(run, "rejected")) + len(_ev(run, "postonly_reject"))
@@ -198,6 +222,8 @@ def build(run: dict) -> dict:
             "exit": f.get("exit"),
             "marks": f["marks"],
             "t_to_close": f.get("t_to_close"),
+            "t_src": f.get("t_src"),
+            "ghost": f.get("ghost"),
         }
         for f in fills
     ]
@@ -205,7 +231,23 @@ def build(run: dict) -> dict:
     mk_side = kpi.markout_table(mdict, by=lambda f: f["side"])
     mk_ttc = kpi.markout_table(mdict, by=lambda f: kpi.ttc_bucket(f["t_to_close"]))
     fx = kpi.exit_share(mdict)
-    net_c = kpi.per_contract_cents(wins)
+    # estimated-time fills: their 1 s and 5 s marks, shown apart and not comparable (audit B3)
+    est_rows = [m for m in mdict if m["t_src"] == "estimated"]
+    mk_est = kpi.markout_table(est_rows, marks=kpi.estimated_marks)
+    # per-contract P&L with the ghosts taken out of each window (M14)
+    wins_x = kpi.windows_ex_ghosts(wins, every)
+    net_c = kpi.per_contract_cents(wins_x)
+    ghost = {
+        "n": len(ghosts),
+        "contracts": round(sum(f["qty"] for f in ghosts), 3),
+        "windows": len({f["slug"] for f in ghosts}),
+        # the ghosts' P&L at their assumed price, inside the app's window net (not in KPIs)
+        "pnl_in_app_net_usd": round(
+            sum(float(w.get("net_usd", 0.0)) for w in wins)
+            - sum(float(w.get("net_usd", 0.0)) for w in wins_x),
+            4,
+        ),
+    }
     # calibration: window close probability against the outcome
     pairs = [
         (w["slug"], w["p_close"], 1 if w["up_won"] else 0)
@@ -397,6 +439,8 @@ def build(run: dict) -> dict:
     )
     return {
         "run_id": run["run_id"],
+        "environment": run["environment"],
+        "root": run["root"],
         "manifest": man,
         "summary": run["summary"],
         "identity": man.get("identity", {}),
@@ -426,6 +470,10 @@ def build(run: dict) -> dict:
         },
         "no_quote_s": {k: round(v, 1) for k, v in sorted(qt.items()) if k != "quoting"},
         "markout_c": mk,
+        "markout_estimated_c": mk_est,
+        "estimated_fills": {"n": len(est_rows)},
+        "ghost_fills": ghost,
+        "marks_dropped_late": dict(sorted(dropped.items())),
         "markout_side": mk_side,
         "markout_ttc": mk_ttc,
         "f_exit": fx,
@@ -525,57 +573,29 @@ def verify_items(run: dict, rx) -> dict:
         with contextlib.suppress(Exception):
             walk(json.loads(r.get("raw", "")))
     out["fee_fields_seen"] = {k: v for k, v in list(fee_keys.items())[:20]}
-    # balance reserves resting bids: snapshots with and without resting worst-case cost
-    snaps, opens = [], []
-    for r in venue:
-        if r.get("path") == "/v1/account/balances" and r.get("resp") and r.get("status") == 200:
-            with contextlib.suppress(Exception):
-                b = json.loads(r["resp"]).get("balances") or []
-                cur = next(
-                    (
-                        float(x.get("currentBalance", x.get("current_balance", 0)))
-                        for x in b
-                        if x.get("currency", "USD") == "USD"
-                    ),
-                    None,
-                )
-                if cur is not None:
-                    snaps.append((r["send_t"], cur))
-        if r.get("path") == "/v1/orders/open" and r.get("resp") and r.get("status") == 200:
-            with contextlib.suppress(Exception):
-                oo = json.loads(r["resp"]).get("orders") or []
-                res = 0.0
-                for o in oo:
-                    px = float(o["price"]["value"])
-                    qty = float(o.get("leavesQuantity", o.get("quantity", 0)))
-                    if o.get("intent") == "ORDER_INTENT_BUY_LONG":
-                        res += px * qty
-                    elif o.get("intent") == "ORDER_INTENT_BUY_SHORT":
-                        res += (1 - px) * qty
-                opens.append((r["send_t"], res))
-    reserve_ev = noreserve_ev = 0
-    if snaps and opens and len(snaps) > 1:
-        base = snaps[0][1]
-        for t, cur in snaps[1:]:
-            near = min(opens, key=lambda x: abs(x[0] - t), default=None)
-            if near is None or abs(near[0] - t) > 5 or near[1] <= 0.5:
-                continue
-            if abs(cur - base) < 0.005:
-                noreserve_ev += 1
-            elif abs(cur - (base - near[1])) < 0.02:
-                reserve_ev += 1
-    out["balance_reserves_resting"] = {
-        "snapshots": len(snaps),
-        "reserve_evidence": reserve_ev,
-        "no_reserve_evidence": noreserve_ev,
-        "verdict": (
-            "reserves"
-            if reserve_ev and not noreserve_ev
-            else "does not reserve"
-            if noreserve_ev and not reserve_ev
-            else "inconclusive"
-        ),
-    }
+    # does the venue's cash balance hold back resting bids? Settled once by the app's K11
+    # classifier (audit 3.3), which logs balance_reserves_classified. Comparing balance snapshots
+    # here was wrong: fills and settlements between two reads move the balance too (M13).
+    classed = _ev(run, "balance_reserves_classified")
+    if classed:
+        c = classed[-1]
+        out["balance_reserves_resting"] = {
+            "verdict": "reserves" if c.get("reserves") else "does not reserve",
+            "reserves": bool(c.get("reserves")),
+            "diff": c.get("diff"),
+            "reserved": c.get("reserved"),
+            "t": c.get("t"),
+            "events": len(classed),
+        }
+    else:
+        out["balance_reserves_resting"] = {
+            "verdict": "not settled",
+            "reserves": None,
+            "diff": None,
+            "reserved": None,
+            "t": None,
+            "events": 0,
+        }
     # good-till-date expiry and the short convention, from the venue checks
     checks = _ev(run, "venue_check")
     out["venue_checks"] = [
@@ -592,21 +612,16 @@ def verify_items(run: dict, rx) -> dict:
     out["orders_expired_seen"] = sum(
         1 for r in _ev(run, "order_gone") if "EXPIRED" in str(r.get("state"))
     )
-    # netPositionDecimal sign for held shorts
+    # netPositionDecimal sign: only short positions (negative) are checked (M13). Long and flat
+    # positions are not evidence about the sign convention, so they are not counted.
     signs = Counter()
     for r in venue:
         if r.get("path") == "/v1/portfolio/positions" and r.get("resp"):
             with contextlib.suppress(Exception):
                 for pos in (json.loads(r["resp"]).get("positions") or {}).values():
                     net = pos.get("netPositionDecimal")
-                    if net not in (None, ""):
-                        signs[
-                            "negative"
-                            if float(net) < 0
-                            else "positive"
-                            if float(net) > 0
-                            else "zero"
-                        ] += 1
+                    if net not in (None, "") and float(net) < 0:
+                        signs["negative"] += 1
     out["net_position_sign_seen"] = dict(signs)
     return out
 
@@ -827,8 +842,9 @@ def render(r: dict) -> str:
     w = L.append
     m = r["manifest"]
     w(
-        f"RUN {r['run_id']}  convention={r['convention']}  exit={(r['summary'] or {}).get('exit_reason', 'NO SUMMARY (run did not stop cleanly)')}"
+        f"RUN {r['run_id']}  environment {r['environment']}  convention={r['convention']}  exit={(r['summary'] or {}).get('exit_reason', 'NO SUMMARY (run did not stop cleanly)')}"
     )
+    w(f"root: {r['root']}")
     ident = r["identity"]
     w(
         f"code: commit {ident.get('git_commit')} dirty={ident.get('git_dirty')} "
@@ -850,6 +866,12 @@ def render(r: dict) -> str:
         f"fills {o['fills']}  contracts {o['contracts']}  fills per quote-minute "
         f"{_f(r['fill_rate']['per_quote_minute'])}  windows quoted {r['fill_rate']['windows_quoted']}"
         f"  with a fill {r['fill_rate']['windows_with_fill']}  quoting uptime {_f(r['uptime'])}"
+    )
+    g = r["ghost_fills"]
+    w(
+        f"ghost fills (kill switch 9: venue fill we did not see, assumed price and time; in no "
+        f"markout or per-contract KPI): {g['n']} fills, {g['contracts']} contracts, {g['windows']} "
+        f"windows; P&L inside the app's window net {g['pnl_in_app_net_usd']} USD"
     )
     w(
         f"windows settled {r['windows']}  queue at quote (p50) {_f(r['queue']['at_quote_p50'])}  "
@@ -890,6 +912,18 @@ def render(r: dict) -> str:
     w("\n== MARKOUTS (cents per contract, window-clustered 95% interval; + is favourable)")
     for hk, v in r["markout_c"].items():
         w(f"  {hk:>6}: {_ci(v)}  fills {v.get('n_fills')}")
+    w(
+        f"  marks dropped as late (lag past the horizon, or book older than 1 s at t+h): "
+        f"{r['marks_dropped_late'] or 'none'}"
+    )
+    est = r["estimated_fills"]["n"]
+    w(
+        f"  estimated-time fills: {est} (time is the midpoint of a reconcile interval). Their 1 s "
+        f"and 5 s marks are NOT in the table above and NOT comparable with it:"
+    )
+    for hk in ("1", "5"):
+        v = r["markout_estimated_c"].get(hk, {})
+        w(f"    {hk} s, estimated-time fills only: {_ci(v)}  fills {v.get('n_fills')}")
     for side, v in r["markout_side"].items():
         w(f"  side {side}: 5 s {_ci(v.get('5', {}))}")
     for b_, v in r["markout_ttc"].items():
@@ -916,7 +950,16 @@ def render(r: dict) -> str:
     w(f"  post-only reject text: {v['postonly_reject_texts'] or 'none seen'}")
     w(f"  post-only regex: {v['postonly_regex']}")
     w(f"  fee and rebate fields seen: {v['fee_fields_seen'] or 'none'}")
-    w(f"  balance reserves resting bids: {v['balance_reserves_resting']}")
+    br = v["balance_reserves_resting"]
+    w(
+        f"  balance reserves resting bids: {br['verdict']}"
+        + (
+            ""
+            if br["verdict"] == "not settled"
+            else f" (diff {br['diff']} USD, reserved {br['reserved']} USD; "
+            f"{br['events']} classification event(s))"
+        )
+    )
     w(
         f"  good-till-date expiry and convention checks: {v['venue_checks'] or 'no venue checks ran'}"
     )
@@ -995,10 +1038,14 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("--run", help="run id (default: the latest manifest)")
-    ap.add_argument("--data-root", default=str(DEFAULT_DATA), help="data/live_us by default")
+    ap.add_argument(
+        "--root",
+        default=str(DEFAULT_ROOT),
+        help="run directory: data/live_us/live (default) or data/live_us/paper",
+    )
     ap.add_argument("--json", help="write the report as JSON")
     a = ap.parse_args(argv)
-    run = load_run(Path(a.data_root), a.run)
+    run = load_run(Path(a.root), a.run)
     rep = build(run)
     print(render(rep))
     if a.json:

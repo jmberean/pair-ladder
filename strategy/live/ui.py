@@ -6,13 +6,24 @@ POST /api/stop          stop: cancel every order and end the run
 POST /api/pause         stop quoting (resting quotes are cancelled), keep running
 POST /api/resume        quote again
 POST /api/cancel        cancel all resting orders now
+POST /api/flatten       cancel all, pause, and close the window's position at the touch
 POST /api/approve-rule  approve the latched rule pause (kill switch 4) by adopting the live
                         rules. JSON body: {"regime_id": "<the live regime shown on the page>",
                         "note": "..."}; refused if the live rules are no longer that regime.
 POST /api/reset-recon   clear the reconciliation freeze (kill switch 9), if the app has one
+POST /api/reset-balance clear the balance halt (kill switch 11)
+POST /api/reset-ledger  retry the failed ledger writes and clear the ledger halt
+POST /api/reset-bust    review a busted fill and clear kill switch 10
+POST /api/reset-loss    clear the daily loss halt (kill switch 14)
+POST /api/reset-reject  clear the repeated-reject latch (kill switch 6); 501 until the app has it
+                        The four halt resets take a JSON body {"note": "..."}, required and
+                        non-empty, and answer 409 with the app's ValueError when nothing is latched.
 
-Bound to 127.0.0.1 only. Every POST must carry the per-run token embedded in the page
-(header X-Token), so another site open in the browser cannot press the buttons.
+Bound to 127.0.0.1 only. Every request's Host must be 127.0.0.1:<port> or localhost:<port>, else
+403: a DNS-rebinding page reaches this server under its own name, so it can read neither the page
+nor the token. A POST that carries an Origin must come from one of those same addresses. Every
+POST must carry the per-run token embedded in the page (header X-Token), so another site open in
+the browser cannot press the buttons.
 """
 
 from __future__ import annotations
@@ -30,8 +41,66 @@ from metadata.monitor import extract_rule_snapshot, snapshot_regime_id
 log = logging.getLogger(__name__)
 PAGE = Path(__file__).with_name("dashboard.html")
 MAX_BODY = 65536
+
+# The Portfolio panel is a full-width strip served above the page's first row. Its markup and
+# script live here, not in dashboard.html, so that page is unchanged. The script polls
+# /api/state for the snapshot's `portfolio` view (balance, P&L, fills, since).
+PORTFOLIO_ANCHOR = '<section class="panel c3"><div class="label">Session P&amp;L</div>'
+PORTFOLIO_PANEL = """<section class="panel c12" id="portfolio">
+  <div class="label">Portfolio (USD)</div>
+  <div style="display:flex; gap:28px; align-items:flex-end; flex-wrap:wrap; margin-top:6px">
+    <div><div class="sub">balance</div><div id="pf-balance" class="big">—</div></div>
+    <div><div class="sub">cash</div><div id="pf-cash" class="mid">—</div></div>
+    <div><div class="sub">realized</div><div id="pf-real" class="mid">—</div></div>
+    <div><div class="sub">unrealized</div><div id="pf-unreal" class="mid">—</div></div>
+    <div><div class="sub">total P&amp;L</div><div id="pf-total" class="big">—</div></div>
+    <div><div class="sub">fills</div><div id="pf-fills" class="mid">—</div></div>
+    <div><div class="sub">since</div><div id="pf-since" class="mid">—</div></div>
+  </div>
+  <div class="sub"><span id="pf-stale"></span></div></section>
+"""
+PORTFOLIO_SCRIPT = """<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const money = (v, signed) => v === null || v === undefined ? "—" :
+    (v < 0 ? "−$" : (signed ? "+$" : "$")) + Math.abs(v).toLocaleString("en-US",
+      { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const tone = (el, v) => { el.classList.toggle("pos", v > 0); el.classList.toggle("neg", v < 0); };
+  function render(p) {
+    if (!p) return;
+    if (p.error) { $("pf-stale").textContent = "error: " + p.error; return; }
+    $("pf-balance").textContent = money(p.balance, false);
+    $("pf-cash").textContent = money(p.cash, false);
+    $("pf-stale").textContent = p.stale ? "stale mark: a position has no live book" : "";
+    $("pf-real").textContent = money(p.realized, true);
+    $("pf-unreal").textContent = money(p.unrealized, true);
+    $("pf-total").textContent = money(p.total, true);
+    $("pf-fills").textContent = p.fills === null || p.fills === undefined ? "—" : String(p.fills);
+    $("pf-since").textContent = p.since || "—";
+    tone($("pf-real"), p.realized); tone($("pf-unreal"), p.unrealized);
+    tone($("pf-total"), p.total);
+  }
+  async function poll() {
+    try {
+      const r = await fetch("/api/state", { cache: "no-store" });
+      render((await r.json()).portfolio);
+    } catch (e) { /* the page's own poll reports an offline server */ }
+    setTimeout(poll, 2000);
+  }
+  poll();
+})();
+</script>
+"""
 REASONS = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found",
-           409: "Conflict", 500: "Internal Server Error"}
+           409: "Conflict", 500: "Internal Server Error", 501: "Not Implemented"}
+# Latched halts the operator clears from the page: path -> (LiveApp method, operator log action).
+HALT_RESETS = {
+    "/api/reset-balance": ("reset_balance_halt", "reset_balance"),   # kill switch 11
+    "/api/reset-ledger": ("reset_ledger_halt", "reset_ledger"),      # ledger_write
+    "/api/reset-bust": ("reset_bust_halt", "reset_bust"),            # kill switch 10
+    "/api/reset-loss": ("reset_loss_halt", "reset_loss"),            # kill switch 14, daily
+    "/api/reset-reject": ("reset_reject_latch", "reset_reject"),     # kill switch 6, repeat latch
+}
 
 
 def _regime(market: dict | None, venue: str) -> str | None:
@@ -71,6 +140,18 @@ def rule_change_view(app: Any) -> dict | None:
     return None
 
 
+def page_html(token: str) -> str:
+    """The page with this run's token, the Portfolio strip above the Session P&L panel, and its
+    script before </body>. A page without the anchor is served without the panel (logged)."""
+    html = PAGE.read_text().replace("__TOKEN__", token)
+    if PORTFOLIO_ANCHOR in html:
+        html = html.replace(PORTFOLIO_ANCHOR, PORTFOLIO_PANEL + PORTFOLIO_ANCHOR, 1)
+        html = html.replace("</body>", PORTFOLIO_SCRIPT + "</body>", 1)
+    else:
+        log.warning("dashboard.html has no Session P&L panel; the Portfolio panel is not shown")
+    return html
+
+
 def _parse_body(raw: bytes) -> dict | None:
     """A JSON object, an empty dict for an empty body, or None if the body is not an object."""
     if not raw.strip():
@@ -90,6 +171,8 @@ class Dashboard:
 
     async def start(self) -> None:
         self.server = await asyncio.start_server(self._handle, self.host, self.port)
+        # The port given is cli.py's --ui-port; 0 asks the OS, so read back the port bound.
+        self.port = self.server.sockets[0].getsockname()[1]
 
     async def close(self) -> None:
         if self.server:
@@ -118,6 +201,9 @@ class Dashboard:
         elif path == "/api/cancel":
             a.cancel_request = True
             a.log("operator", action="cancel_all")
+        elif path == "/api/flatten":
+            a.flatten_request = True
+            a.log("operator", action="flatten")
         else:
             return {"ok": False, "error": "unknown action"}
         return {"ok": True}
@@ -164,12 +250,49 @@ class Dashboard:
         self.app.log("operator", action="reset_recon")
         return 200, {"ok": True}
 
+    def reset_halt(self, path: str, raw: bytes) -> tuple[int, dict]:
+        """Clear a latched halt, as reset_recon does, with a required note. The app method raises
+        ValueError when nothing is latched (409); a build without the method answers 501."""
+        method, action = HALT_RESETS[path]
+        reset = getattr(self.app, method, None)
+        if reset is None:
+            return 501, {"ok": False, "error": f"{method}() is not in this build"}
+        body = _parse_body(raw)
+        if body is None:
+            return 400, {"ok": False, "error": "body must be a JSON object"}
+        note = str(body.get("note") or "").strip()[:200]
+        if not note:
+            return 400, {"ok": False, "error": "a note is required: say what you checked"}
+        try:
+            reset(approved_by="dashboard", note=note)
+        except ValueError as e:
+            return 409, {"ok": False, "error": str(e)}
+        self.app.log("operator", action=action)
+        return 200, {"ok": True}
+
     def post(self, path: str, raw: bytes) -> tuple[int, dict]:
         if path == "/api/approve-rule":
             return self.approve_rule(raw)
         if path == "/api/reset-recon":
             return self.reset_recon()
+        if path in HALT_RESETS:
+            return self.reset_halt(path, raw)
         return 200, self.act(path)
+
+    def refusal(self, method: str, headers: dict[str, str]) -> str | None:
+        """Why a request is refused before any route runs, or None.
+
+        The Host must name this server's loopback address: a DNS-rebinding page reaches it under
+        its own name, and a request without a Host is refused too. A POST from another site
+        carries that site's Origin, so an Origin, when sent, must be one of ours.
+        """
+        hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
+        origins = {f"http://{h}" for h in hosts}
+        if headers.get("host") not in hosts:
+            return "host not allowed"
+        if method == "POST" and "origin" in headers and headers["origin"] not in origins:
+            return "origin not allowed"
+        return None
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -180,9 +303,13 @@ class Dashboard:
             headers = {k.strip().lower(): v.strip() for k, v in
                        (ln.split(":", 1) for ln in lines[1:] if ":" in ln)}
             n = min(int(headers.get("content-length", 0) or 0), MAX_BODY)
-            raw = await reader.readexactly(n) if n else b""
-            if method == "GET" and path in ("/", "/index.html"):
-                body = PAGE.read_text().replace("__TOKEN__", self.token).encode()
+            # Bounded in time too: a refused request with a body that never arrives must not hang.
+            raw = await asyncio.wait_for(reader.readexactly(n), 5) if n else b""
+            if why := self.refusal(method, headers):
+                await self._send(writer, 403, "application/json",
+                                 json.dumps({"ok": False, "error": why}).encode())
+            elif method == "GET" and path in ("/", "/index.html"):
+                body = page_html(self.token).encode()
                 await self._send(writer, 200, "text/html; charset=utf-8", body)
             elif method == "GET" and path == "/api/state":
                 body = json.dumps(self.state(), default=str).encode()

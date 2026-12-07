@@ -66,7 +66,7 @@ def main() -> None:
         pl.col("window_start").is_between(start, end - 1) & pl.col("up_won").is_not_null())
 
     lo, hi = (start - 60) // 3600 * 3600, (int(mk["window_end"].max()) // 3600 + 1) * 3600
-    with httpx.Client(timeout=20, headers={"User-Agent": "pair-ladder/0.1 (research)"}) as c:
+    with httpx.Client(timeout=20, headers={"User-Agent": "client/1.0"}) as c:
         series = pl.concat([hour(c, h) for h in range(lo, hi, 3600)]).unique("t").sort("t")
     s = series.rename({"t": "t", "close": "v", "ticks": "n"})
 

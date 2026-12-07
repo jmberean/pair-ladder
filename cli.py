@@ -37,6 +37,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import signal
 import sys
 import time
 from dataclasses import dataclass
@@ -47,7 +48,7 @@ from typing import TYPE_CHECKING
 from config import loader
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
     from metadata.monitor import DocPageMonitor, NoticesDiff, PageDiff
 
@@ -559,6 +560,134 @@ def cmd_check_docs(a: argparse.Namespace, cfg: dict) -> int:
     return rep.exit_code
 
 
+def _rebate_expired(p) -> bool:
+    """Refuse to start once `taker_rebate_end` has passed while `taker_rebate` is still > 0 (M4)."""
+    if p.taker_rebate > 0 and not p.rebate_active(time.time()):
+        print(
+            f"taker_rebate ({p.taker_rebate:g}) is still set past taker_rebate_end "
+            f"({p.taker_rebate_end}); set taker_rebate = 0 or update taker_rebate_end"
+        )
+        return True
+    return False
+
+
+def _open_day_anchor(run_dir: Path):
+    """Load and validate the persistent day anchor; fail closed on AnchorError (B2)."""
+    from ledger.export import trading_day
+    from risk.anchor import AnchorError, DayAnchor
+
+    anchor = DayAnchor(run_dir / "day_anchor.json")
+    try:
+        anchor.get(trading_day(time.time()))
+    except AnchorError as e:
+        print(f"day anchor error ({anchor.path}): {e}")
+        return None
+    return anchor
+
+
+def _run_info(cfg: dict, run_dir: Path, guard, *, environment: str | None = None) -> dict:
+    """Build manifest metadata for live or paper runs without leaking secrets."""
+    import dataclasses
+
+    from strategy.live.capture import run_identity
+    from venues.pm_us.sanitize import redact_config
+
+    info = {
+        "identity": run_identity(Path(__file__).resolve().parent),
+        "config": redact_config(cfg),
+        "data_root": str(run_dir),
+        "guard": dataclasses.asdict(guard.caps),
+    }
+    if environment is not None:
+        info["environment"] = environment
+    return info
+
+
+@contextlib.contextmanager
+def _sigterm_stop(app) -> Iterator[None]:
+    """Install a SIGTERM handler that triggers LiveApp's clean shutdown path (M17)."""
+    loop = asyncio.get_running_loop()
+
+    def on_sigterm() -> None:
+        app.exit_reason = app.exit_reason or "terminated (SIGTERM)"
+        app.stop_request = True
+
+    with contextlib.suppress(NotImplementedError, RuntimeError):
+        loop.add_signal_handler(signal.SIGTERM, on_sigterm)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(NotImplementedError, RuntimeError):
+            loop.remove_signal_handler(signal.SIGTERM)
+
+
+async def _serve_app(
+    app, port: int, *, run_id: str, run_dir: Path, no_browser: bool, duration: float | None
+) -> dict:
+    """Run the dashboard and LiveApp event loop under clean SIGTERM handling."""
+    import webbrowser
+
+    from strategy.live.ui import Dashboard
+
+    ui = Dashboard(app, port=port)
+    with _sigterm_stop(app):
+        try:
+            await ui.start()
+            url = f"http://127.0.0.1:{port}/"
+            print(f"run {run_id}: records under {run_dir}", flush=True)
+            print(f"dashboard: {url}", flush=True)
+            if not no_browser:
+                webbrowser.open(url)
+            return await app.run(duration)
+        finally:
+            await ui.close()
+
+
+def _run_capture(go, capture, run_dir: Path, run_id: str, anchor, report_flag: str) -> int:
+    """Run `go()` under DurableLog capture, failing closed on AnchorError."""
+    from risk.anchor import AnchorError
+
+    rc = 0
+    try:
+        with contextlib.suppress(KeyboardInterrupt):
+            result = asyncio.run(go())
+            print(json.dumps(result, indent=2, default=str))
+    except AnchorError as e:
+        print(f"day anchor error ({anchor.path}): {e}")
+        rc = 2
+    finally:
+        capture.close()
+        print(f"summary: {run_dir / f'summary_{run_id}.json'}")
+        print(f"report: uv run python scripts/pilot_report.py {report_flag}")
+    return rc if rc else (0 if capture.failed is None else 1)
+
+
+def _asset_params(cfg: dict, asset: str):
+    """LiveParams for `asset`: [live] as is for BTC; for an alt coin, [live] with [live_alt]
+    on top and asset set. None (with a message) if the guard does not allow the coin's slugs."""
+    from strategy.live.params import LiveParams
+    from venues.pm_us.markets import SLUG_PREFIX
+
+    if asset == "btc":
+        return LiveParams.from_config(cfg)
+    prefix = SLUG_PREFIX[asset]
+    if prefix not in cfg["guard"]["allowed_slug_prefixes"]:
+        print(f"[guard] allowed_slug_prefixes does not include {prefix!r}: add it to quote "
+              f"{asset.upper()}")
+        return None
+    live = {**cfg.get("live", {}), **cfg.get("live_alt", {}), "asset": asset}
+    return LiveParams.from_config({**cfg, "live": live})
+
+
+def _spot_feed(rcfg: dict, p):
+    """The coin's Coinbase spot as the app's index feed (strategy/live/spot_feed.py)."""
+    from strategy.live.spot_feed import SpotFeed
+
+    ws = rcfg.get("signals", {}).get("coinbase_ws", "wss://advanced-trade-ws.coinbase.com")
+    return SpotFeed(f"{p.asset.upper()}-USD", ws_url=ws, ret_s=p.sigma_return_s,
+                    halflife_s=p.sigma_halflife_s)
+
+
 def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
     """The plan's live maker on BTC 5m under the $10 guard, with a local dashboard.
 
@@ -566,18 +695,12 @@ def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
     I/O and private-socket frames, decisions, fills with features, shadow quotes, competitor
     and model streams, rolling and per-window KPIs, and a summary at stop (docs/pilot_runbook.md).
     """
-    import dataclasses
-    import json
-    import webbrowser
-
     from recorder.store import Store
     from strategy.live.app import LiveApp
-    from strategy.live.capture import CaptureError, DurableLog, new_run_id, run_identity
+    from strategy.live.capture import CaptureError, DurableLog, new_run_id
     from strategy.live.index_feed import IndexFeed
-    from strategy.live.params import LiveParams
-    from strategy.live.ui import Dashboard
     from venues.pm_us.books import VenueBooks
-    from venues.pm_us.sanitize import Scrubber, redact_config
+    from venues.pm_us.sanitize import Scrubber
     from venues.pm_us.ws import MarketStream, PrivateFeed
 
     if not a.live:
@@ -588,12 +711,17 @@ def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
     if kill.exists():
         print(f"kill file {kill} exists: remove it to start")
         return 2
+    p = _asset_params(cfg, getattr(a, "asset", "btc"))
+    if p is None or _rebate_expired(p):
+        return 2
+    live_dir = Path(cfg["data_root"]) / "live"
+    anchor = _open_day_anchor(live_dir)
+    if anchor is None:
+        return 2
     if not doc_preflight(cfg, skip=a.skip_doc_check):
         return 2
     rcfg = loader.load("research")
-    p = LiveParams.from_config(cfg)
     run_id = new_run_id()
-    live_dir = Path(cfg["data_root"]) / "live"
     scrub = Scrubber()
     capture = DurableLog(live_dir, run_id, scrubber=scrub)
     holder: dict = {}
@@ -622,65 +750,55 @@ def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
                               lambda t, ev: capture("ws", ws=ev))
         private = PrivateFeed(cfg["us"]["ws_base"], client.signer, private_frame,
                               lambda t, ev: capture("private_ws", ws=ev))
-        feed = IndexFeed(rcfg, Store(rcfg["data"]["root"], "btc-usd-live", venue="index"),
-                         nowcast_ms=20, ret_s=p.sigma_return_s, halflife_s=p.sigma_halflife_s)
-        run_info = {"identity": run_identity(Path(__file__).resolve().parent),
-                    "config": redact_config(cfg), "data_root": str(live_dir),
-                    "guard": dataclasses.asdict(guard.caps)}
+        feed = (IndexFeed(rcfg, Store(rcfg["data"]["root"], "btc-usd-live", venue="index"),
+                          nowcast_ms=20, ret_s=p.sigma_return_s, halflife_s=p.sigma_halflife_s)
+                if p.asset == "btc" else _spot_feed(rcfg, p))
+        run_info = _run_info(cfg, live_dir, guard)
         async with client:
             from ledger.store import Ledger
             ledger = Ledger(Path(cfg["data_root"]) / "ledger")
             app = LiveApp(client, guard, p, cfg["us"]["short_price_convention"], capture,
                           feed, books, stream, ledger=ledger, capture=capture, private=private,
-                          run_info=run_info)
+                          run_info=run_info, anchor=anchor)
+            app.flatten_on_stop = bool(getattr(a, "flatten_on_stop", False))
             holder["app"] = app
-            ui = Dashboard(app, port=a.ui_port)
-            await ui.start()
-            url = f"http://127.0.0.1:{a.ui_port}/"
-            print(f"run {run_id}: records under {live_dir}", flush=True)
-            print(f"dashboard: {url}", flush=True)
-            if not a.no_browser:
-                webbrowser.open(url)
-            try:
-                return await app.run(a.duration)
-            finally:
-                await ui.close()
+            return await _serve_app(
+                app, a.ui_port, run_id=run_id, run_dir=live_dir,
+                no_browser=a.no_browser, duration=a.duration,
+            )
 
     books = VenueBooks()
-    try:
-        with contextlib.suppress(KeyboardInterrupt):
-            result = asyncio.run(go())
-            print(json.dumps(result, indent=2, default=str))
-    finally:
-        capture.close()
-        print(f"summary: {live_dir / f'summary_{run_id}.json'}")
-        print(f"report: uv run python scripts/pilot_report.py --run {run_id}")
-    return 0 if capture.failed is None else 1
+    return _run_capture(go, capture, live_dir, run_id, anchor, f"--run {run_id}")
 
 
 def cmd_us_paper(a: argparse.Namespace, cfg: dict) -> int:
     """Shadow trading: the plan's live app on PaperClient. No order reaches the venue; the
     Keychain key goes to the markets stream only (PaperClient holds no credentials)."""
-    import json
-    import webbrowser
+    import dataclasses
 
     from recorder.store import Store
     from risk.guard import Caps, Guard
     from strategy.live.app import LiveApp
+    from strategy.live.capture import CaptureError, DurableLog, new_run_id
     from strategy.live.index_feed import IndexFeed
-    from strategy.live.params import LiveParams
-    from strategy.live.ui import Dashboard
-    from strategy.mvp_maker import EventLog
     from venues.pm_us.auth import CredentialError, load_signer
     from venues.pm_us.client import UsClient, UsSettings
     from venues.pm_us.paper import PaperBooks, PaperClient
+    from venues.pm_us.sanitize import Scrubber
     from venues.pm_us.ws import MarketStream
 
     conv = cfg["us"]["short_price_convention"]
     truth = conv if conv in ("yes", "no") else a.venue_convention
-    kill = Path(cfg["guard"]["kill_file"])
-    if kill.exists():
-        print(f"kill file {kill} exists: remove it to start")
+    paper_dir = Path(cfg["data_root"]) / "paper"
+    paper_kill = paper_dir / "KILL"
+    if paper_kill.exists():
+        print(f"kill file {paper_kill} exists: remove it to start")
+        return 2
+    p = _asset_params(cfg, getattr(a, "asset", "btc"))
+    if p is None or _rebate_expired(p):
+        return 2
+    anchor = _open_day_anchor(paper_dir)
+    if anchor is None:
         return 2
     try:
         signer = load_signer(cfg)
@@ -689,42 +807,60 @@ def cmd_us_paper(a: argparse.Namespace, cfg: dict) -> int:
               f"pl us-record uses); it cannot start without it. {e}")
         return 2
     rcfg = loader.load("research")
-    p = LiveParams.from_config(cfg)
-    guard = Guard(Caps.from_config(cfg), conv)
-    events = EventLog(Path(cfg["data_root"]) / "paper")
+    caps = dataclasses.replace(Caps.from_config(cfg), kill_file=paper_kill)
+    guard = Guard(caps, conv)
+    run_id = new_run_id()
+    scrub = Scrubber()
+    if key_id := getattr(signer, "key_id", None):
+        scrub.add(key_id)
+    capture = DurableLog(paper_dir, run_id, scrubber=scrub)
+    holder: dict = {}
     source = "config" if conv in ("yes", "no") else "--venue-convention"
     print(f"paper run, no orders reach Polymarket US: venue short convention {truth} "
           f"({source}), round trip {a.latency_ms:g} ms, start cash ${a.start_cash:.2f}",
           flush=True)
 
+    def private_frame(t: float, msg: dict) -> None:
+        raw = json.dumps(msg, default=str)
+        with contextlib.suppress(CaptureError):
+            capture.write("raw/private", {"kind": "frame", "raw": raw}, sync=True, t=t)
+        if (app := holder.get("app")) is not None:
+            app.on_private_frame(t, raw)
+
     async def go() -> dict:
         paper = PaperClient(UsClient(UsSettings.from_config(cfg)), guard.check,
                             convention=truth, latency_ms=a.latency_ms, start_cash=a.start_cash,
-                            theta=p.api_taker_theta, rebate=p.taker_rebate, events=events)
+                            theta=p.api_taker_theta, rebate=p.taker_rebate, events=capture)
+        paper._listeners.append(private_frame)
         books = PaperBooks(paper)
-        stream = MarketStream(cfg["us"]["ws_base"], signer, books.on_frame,
-                              lambda t, ev: events("ws", ws=ev))
-        feed = IndexFeed(rcfg, Store(rcfg["data"]["root"], "btc-usd-paper", venue="index"),
-                         nowcast_ms=20, ret_s=p.sigma_return_s, halflife_s=p.sigma_halflife_s)
+
+        def market_frame(recv_ms: int, msg: dict) -> None:
+            books.on_frame(recv_ms, msg)
+            if (app := holder.get("app")) is not None:
+                app.on_market_frame(recv_ms, msg)
+
+        stream = MarketStream(cfg["us"]["ws_base"], signer, market_frame,
+                              lambda t, ev: capture("ws", ws=ev))
+        feed = (IndexFeed(rcfg, Store(rcfg["data"]["root"], "btc-usd-paper", venue="index"),
+                          nowcast_ms=20, ret_s=p.sigma_return_s, halflife_s=p.sigma_halflife_s)
+                if p.asset == "btc" else _spot_feed(rcfg, p))
+        run_info = _run_info(cfg, paper_dir, guard, environment="paper")
         async with paper:
             from ledger.store import Ledger
             # shadow fills never reach the live ledger
             ledger = Ledger(Path(cfg["data_root"]) / "ledger", environment="paper")
-            app = LiveApp(paper, guard, p, conv, events, feed, books, stream, ledger=ledger)
-            ui = Dashboard(app, port=a.ui_port)
-            await ui.start()
-            url = f"http://127.0.0.1:{a.ui_port}/"
-            print(f"dashboard: {url}", flush=True)
-            if not a.no_browser:
-                webbrowser.open(url)
-            try:
-                return await app.run(a.duration)
-            finally:
-                await ui.close()
+            app = LiveApp(paper, guard, p, conv, capture, feed, books, stream, ledger=ledger,
+                          capture=capture, run_info=run_info, anchor=anchor, environment="paper")
+            app.flatten_on_stop = bool(getattr(a, "flatten_on_stop", False))
+            holder["app"] = app
+            return await _serve_app(
+                app, a.ui_port, run_id=run_id, run_dir=paper_dir,
+                no_browser=a.no_browser, duration=a.duration,
+            )
 
-    with contextlib.suppress(KeyboardInterrupt):
-        print(json.dumps(asyncio.run(go()), indent=2, default=str))
-    return 0
+    return _run_capture(
+        go, capture, paper_dir, run_id, anchor, f"--root {paper_dir} --run {run_id}"
+    )
 
 
 def cmd_us_record(a: argparse.Namespace, cfg: dict) -> int:
@@ -861,7 +997,9 @@ def cmd_us_census(a: argparse.Namespace, cfg: dict) -> int:
     horizons = tuple(int(h) for h in cfg["census_us"]["markout_s"])
     out = us_census.run(day_loader(root, a.product), load_markets(root, a.product), prod,
                         params, us_census.fee_programs(cfg), _ts(a.start), _ts(a.end),
-                        horizons)
+                        horizons, drop_sources=("tick",) if a.sides == "exact" else ())
+    if a.sides == "exact":
+        print("sides: stream and quote rule only; tick-rule sides dropped (counted unsided)")
     note = (" - Polymarket US; sides partly INFERRED, see side sources below"
             if out.side_qty.get("stream", 0) < sum(out.side_qty.values()) else
             " - Polymarket US")
@@ -1405,6 +1543,12 @@ def build_parser() -> argparse.ArgumentParser:
     ul.add_argument("--duration", type=float, help="seconds to run (default: until stopped)")
     ul.add_argument("--ui-port", type=int, default=8765)
     ul.add_argument("--no-browser", action="store_true", help="do not open the dashboard")
+    ul.add_argument("--flatten-on-stop", action="store_true",
+                    help="at Ctrl-C, dashboard STOP or --duration, close the window's position "
+                         "at the touch before the final cancel (never on a crash, a failed "
+                         "check or the kill file)")
+    ul.add_argument("--asset", choices=("btc", "eth", "sol", "xrp"), default="btc",
+                    help="coin to quote; eth/sol/xrp use [live_alt] and the coin's Coinbase spot")
     ul.add_argument("--skip-doc-check", action="store_true",
                     help="start without the venue docs and notices pre-flight (plan 7.2)")
     ul.add_argument("-v", "--verbose", action="store_true")
@@ -1412,7 +1556,9 @@ def build_parser() -> argparse.ArgumentParser:
                                           "Polymarket US")
     up_.add_argument("--env", default="live_us")
     up_.add_argument("--duration", type=float, help="seconds to run (default: until stopped)")
-    up_.add_argument("--ui-port", type=int, default=8765)
+    up_.add_argument("--ui-port", type=int, default=8766)
+    up_.add_argument("--asset", choices=("btc", "eth", "sol", "xrp"), default="btc",
+                     help="coin to quote; eth/sol/xrp use [live_alt] and the coin's Coinbase spot")
     up_.add_argument("--latency-ms", type=float, default=150.0,
                      help="simulated round trip of every order request (default 150, E4 p95)")
     up_.add_argument("--start-cash", type=float, default=10.0,
@@ -1421,6 +1567,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="short price convention of the paper venue, used only while "
                           "[us] short_price_convention is unverified")
     up_.add_argument("--no-browser", action="store_true", help="do not open the dashboard")
+    up_.add_argument("--flatten-on-stop", action="store_true",
+                     help="as for us-live: close the window's position at an orderly stop")
+    up_.add_argument("-v", "--verbose", action="store_true")
     cd = sub.add_parser("check-docs",
                         help="venue docs and notices check (plan 7.2); exit 1 on change")
     cd.add_argument("--env", default="live_us")
@@ -1463,6 +1612,8 @@ def build_parser() -> argparse.ArgumentParser:
     uc_.add_argument("--start", required=True, help="UTC ISO time, inclusive (window start)")
     uc_.add_argument("--end", required=True, help="UTC ISO time, exclusive (window start)")
     uc_.add_argument("--json", help="also write the shared census result as JSON here")
+    uc_.add_argument("--sides", choices=("all", "exact"), default="all",
+                     help="exact: drop tick-rule sides (stream and quote rule only)")
     uc_.add_argument("-v", "--verbose", action="store_true")
     ue = sub.add_parser("us-e3", help="back-of-queue phantom maker on recorded books (E3)")
     ue.add_argument("--env", default="live_us")
@@ -1541,7 +1692,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     a = ap.parse_args(argv)
-    logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING,
+    logging.basicConfig(level=logging.INFO if getattr(a, "verbose", False) else logging.WARNING,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = loader.load(a.env)
     return {"backfill": cmd_backfill, "census": cmd_census, "coverage": cmd_coverage,

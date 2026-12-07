@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import argparse
+import asyncio
+import copy
 import json
+import signal
+import time
 from pathlib import Path
 
 import numpy as np
@@ -480,3 +485,262 @@ def test_parse_check_docs_and_us_live_doc_check_flags():
     assert a.skip_doc_check is False
     a = p.parse_args(["us-live", "--live", "--skip-doc-check"])
     assert a.skip_doc_check is True
+
+
+def _live_cfg(tmp_path: Path) -> dict:
+    from config import loader
+
+    cfg = copy.deepcopy(loader.load("live_us"))
+    cfg["data_root"] = str(tmp_path)
+    cfg["guard"]["kill_file"] = str(tmp_path / "KILL")
+    return cfg
+
+
+def _live_args(**kw) -> argparse.Namespace:
+    base = {
+        "env": "live_us",
+        "live": True,
+        "duration": 0.0,
+        "ui_port": 8765,
+        "no_browser": True,
+        "skip_doc_check": True,
+        "verbose": False,
+    }
+    return argparse.Namespace(**{**base, **kw})
+
+
+def _paper_args(**kw) -> argparse.Namespace:
+    base = {
+        "env": "live_us",
+        "duration": 0.0,
+        "ui_port": 8766,
+        "latency_ms": 0.0,
+        "start_cash": 10.0,
+        "venue_convention": "yes",
+        "no_browser": True,
+    }
+    return argparse.Namespace(**{**base, **kw})
+
+
+def test_us_live_and_us_paper_default_ui_ports():
+    p = cli.build_parser()
+    assert p.parse_args(["us-live", "--live"]).ui_port == 8765
+    assert p.parse_args(["us-paper"]).ui_port == 8766
+
+
+def test_cmd_us_live_and_paper_refuse_expired_taker_rebate(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    cfg = _live_cfg(tmp_path)
+    cfg["live"]["taker_rebate"] = 0.70
+    cfg["live"]["taker_rebate_end"] = "2020-01-01T00:00:00Z"
+
+    monkeypatch.setattr(cli, "_us_client", lambda *a, **kw: pytest.fail("client opened"))
+    monkeypatch.setattr("venues.pm_us.auth.load_signer", lambda *a: pytest.fail("key loaded"))
+
+    assert cli.cmd_us_live(_live_args(), cfg) == 2
+    out_live = capsys.readouterr().out
+    assert "taker_rebate" in out_live and "taker_rebate_end" in out_live
+
+    assert cli.cmd_us_paper(_paper_args(), cfg) == 2
+    out_paper = capsys.readouterr().out
+    assert "taker_rebate" in out_paper and "taker_rebate_end" in out_paper
+
+
+def test_cmd_us_live_and_paper_refuse_corrupt_day_anchor(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    cfg = _live_cfg(tmp_path)
+    monkeypatch.setattr(cli, "_us_client", lambda *a, **kw: pytest.fail("client opened"))
+    monkeypatch.setattr("venues.pm_us.auth.load_signer", lambda *a: pytest.fail("key loaded"))
+
+    live_dir = tmp_path / "live"
+    live_dir.mkdir(parents=True)
+    (live_dir / "day_anchor.json").write_text("{not valid json")
+    assert cli.cmd_us_live(_live_args(), cfg) == 2
+    assert "anchor" in capsys.readouterr().out.lower()
+
+    paper_dir = tmp_path / "paper"
+    paper_dir.mkdir(parents=True)
+    (paper_dir / "day_anchor.json").write_text("{not valid json")
+    assert cli.cmd_us_paper(_paper_args(), cfg) == 2
+    assert "anchor" in capsys.readouterr().out.lower()
+
+
+def test_run_capture_catches_runtime_anchor_error_and_closes_capture(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    from risk.anchor import AnchorError, DayAnchor
+    from strategy.live.capture import DurableLog
+
+    paper_dir = tmp_path / "paper"
+    cap = DurableLog(paper_dir, "RUN-AE")
+    anchor = DayAnchor(paper_dir / "day_anchor.json")
+
+    async def boom():
+        raise AnchorError("corrupt anchor mid-run")
+
+    rc = cli._run_capture(
+        boom, cap, paper_dir, "RUN-AE", anchor, f"--root {paper_dir} --run RUN-AE"
+    )
+    assert rc == 2
+    assert cap._closed is True
+    out = capsys.readouterr().out
+    assert "anchor" in out.lower()
+
+
+def test_sigterm_stop_sets_exit_reason_and_cleans_up():
+    class FakeApp:
+        exit_reason: str | None = None
+        stop_request = False
+
+    app = FakeApp()
+    seen: list[tuple[signal.Signals, object]] = []
+    removed: list[signal.Signals] = []
+
+    class FakeLoop:
+        def add_signal_handler(self, sig, cb):
+            seen.append((sig, cb))
+
+        def remove_signal_handler(self, sig):
+            removed.append(sig)
+
+    async def run() -> None:
+        loop = FakeLoop()
+        orig = asyncio.get_running_loop
+        asyncio.get_running_loop = lambda: loop  # type: ignore[assignment]
+        try:
+            with cli._sigterm_stop(app):
+                assert len(seen) == 1 and seen[0][0] == signal.SIGTERM
+                seen[0][1]()  # type: ignore[operator]
+                assert app.exit_reason == "terminated (SIGTERM)"
+                assert app.stop_request is True
+        finally:
+            asyncio.get_running_loop = orig
+        assert removed == [signal.SIGTERM]
+
+    asyncio.run(run())
+
+
+def test_cmd_us_paper_capture_ledger_manifest_and_isolated_kill_file(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    class FakeSigner:
+        key_id = "TESTKEYID-SECRET-123"
+
+    class FakeUsClient:
+        signer = None
+
+        def __init__(self, settings, *a, **kw):
+            self.s = settings
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def markets(self, **params):
+            return []
+
+    class FakeMarketStream:
+        def __init__(self, *a, **kw):
+            self.stats = None
+
+        async def add(self, kind, slugs):
+            return None
+
+        async def run(self):
+            await asyncio.sleep(3600)
+
+    class FakeIndexFeed:
+        def __init__(self, *a, **kw):
+            self.books = {}
+            self.var_ewma = None
+            self.n_ret = 0
+
+        def configure(self, **kw):
+            pass
+
+        def i_hat(self):
+            return None
+
+        def s_e_bp(self):
+            return None
+
+        def sigma(self, lo, hi):
+            return 0.0
+
+        def last_resid_bp(self, n):
+            return []
+
+        async def run(self):
+            await asyncio.sleep(3600)
+
+    class FakeDashboard:
+        def __init__(self, app, port=8766):
+            self.app = app
+            self.port = port
+
+        async def start(self):
+            assert self.port == 8766
+            assert len(self.app.c._listeners) == 1
+            self.app.c._emit(time.time(), {"order": {"id": "p-1"}, "key": FakeSigner.key_id})
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr("venues.pm_us.auth.load_signer", lambda cfg: FakeSigner())
+    monkeypatch.setattr("venues.pm_us.client.UsClient", FakeUsClient)
+    monkeypatch.setattr("venues.pm_us.ws.MarketStream", FakeMarketStream)
+    monkeypatch.setattr("strategy.live.index_feed.IndexFeed", FakeIndexFeed)
+    monkeypatch.setattr("strategy.live.ui.Dashboard", FakeDashboard)
+    monkeypatch.setattr("strategy.live.app.ntp_offset", lambda *a, **kw: (0.0, 0.1))
+
+    cfg = _live_cfg(tmp_path)
+    # Live's kill file must NOT block us-paper.
+    (tmp_path / "KILL").write_text("")
+
+    rc = cli.cmd_us_paper(_paper_args(duration=0.0), cfg)
+    assert rc == 0
+
+    paper_dir = tmp_path / "paper"
+    manifests = list(paper_dir.glob("manifest_*.json"))
+    summaries = list(paper_dir.glob("summary_*.json"))
+    events = list(paper_dir.glob("events_*.jsonl"))
+    priv_frames = list((paper_dir / "raw").glob("private_*.jsonl"))
+    assert len(manifests) == 1
+    assert len(summaries) == 1
+    assert len(events) >= 1
+    assert len(priv_frames) == 1
+    assert FakeSigner.key_id not in priv_frames[0].read_text()
+
+    man = json.loads(manifests[0].read_text())
+    assert man["environment"] == "paper"
+    assert man["data_root"] == str(paper_dir)
+    assert FakeSigner.key_id not in manifests[0].read_text()
+
+    ledger_file = tmp_path / "ledger" / "paper.jsonl"
+    assert ledger_file.exists()
+    assert not (tmp_path / "ledger" / "live_us.jsonl").exists()
+
+    out = capsys.readouterr().out
+    assert f"--root {paper_dir} --run " in out
+
+    # Paper's own kill file DOES block us-paper.
+    (paper_dir / "KILL").write_text("")
+    assert cli.cmd_us_paper(_paper_args(), cfg) == 2
+    assert "kill file" in capsys.readouterr().out
+
+
+def test_every_subcommand_parses_with_the_attributes_main_reads():
+    """main() reads `verbose` and `env` on every command; a subparser missing either crashed
+    `pl us-paper` at start (found in the pre-pilot paper run, Dec 7, 2026)."""
+    import argparse
+
+    ap = cli.build_parser()
+    sub = next(a for a in ap._actions if isinstance(a, argparse._SubParsersAction))
+    for name, parser in sub.choices.items():
+        dests = {a.dest for a in parser._actions}
+        assert "verbose" in dests, name
+        assert "env" in dests, name

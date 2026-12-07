@@ -129,13 +129,13 @@ def test_k9_an_unknown_create_the_venue_placed_is_an_orphan_and_is_swept(rig):
 
 
 @pytest.mark.parametrize("reply, expected", [
-    ("400", ApiError), ("429", ApiError), ("500", ApiError),
+    ("400", ApiError), ("429", ApiError), ("500", OrderStateUnknown),
     ("502", OrderStateUnknown), ("503", OrderStateUnknown), ("504", OrderStateUnknown),
     ("timeout", OrderStateUnknown),
 ])
 async def test_the_client_sends_a_create_once_and_classifies_each_failure(reply, expected):
-    """Plan 7.7 and kill switch #6 inputs: a create goes out once. A 4xx, 429 or 500 is an
-    ApiError (an order error the breaker counts); a 502, 503, 504 or a timeout is an
+    """Plan 7.7 and kill switch #6 inputs: a create goes out once. A 4xx or 429 is an
+    ApiError (an order error the breaker counts); a 500, 502, 503, 504 or a timeout is an
     OrderStateUnknown, which the app must not retry."""
     seed = bytes(range(32))
     calls = []

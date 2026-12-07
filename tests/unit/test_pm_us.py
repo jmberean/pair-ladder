@@ -1,5 +1,7 @@
 import base64
 import json
+import logging
+import uuid
 
 import httpx
 import pytest
@@ -19,6 +21,7 @@ from venues.pm_us.orders import (
     venue_price,
     worst_case_cost,
 )
+from venues.pm_us.sanitize import Scrubber
 
 SEED = bytes(range(32))
 SECRET = base64.b64encode(SEED).decode()
@@ -146,6 +149,90 @@ async def test_modify_passes_intent_to_guard_but_not_venue():
     assert "intent" not in bodies[0]
 
 
+async def test_500_on_a_create_or_modify_is_unknown_state_and_sent_once():
+    # audit B4: a 500 can follow a placed order, so it is not a definite refusal
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(500, text="internal")
+
+    async with make_client(handler) as c:
+        with pytest.raises(OrderStateUnknown):
+            await c.create({"marketSlug": SLUG})
+        with pytest.raises(OrderStateUnknown):
+            await c.modify("o1", {"marketSlug": SLUG, "quantity": 1}, "ORDER_INTENT_BUY_LONG")
+    assert len(calls) == 2
+
+
+async def test_500_on_a_get_and_on_a_cancel_is_still_retried():
+    n = {"get": 0, "cancel": 0}
+
+    def handler(req):
+        key = "cancel" if "cancel" in req.url.path else "get"
+        n[key] += 1
+        if n[key] == 1:
+            return httpx.Response(500, text="internal")
+        return httpx.Response(200, json={"orders": [], "canceledOrderIds": ["o1"]})
+
+    async with make_client(handler) as c:
+        assert await c.open_orders([SLUG]) == []
+        assert await c.cancel_all([SLUG]) == ["o1"]
+    assert n == {"get": 2, "cancel": 2}
+
+
+async def test_each_create_and_modify_carries_a_fresh_idempotency_key():
+    keys = []
+
+    def handler(req):
+        keys.append(req.headers.get("Idempotency-Key"))
+        return httpx.Response(200, json={})
+
+    async with make_client(handler) as c:
+        await c.create({"marketSlug": SLUG})
+        await c.create({"marketSlug": SLUG})
+        await c.modify("o1", {"marketSlug": SLUG, "quantity": 1}, "ORDER_INTENT_BUY_LONG")
+    assert all(k and uuid.UUID(k).version == 4 for k in keys)
+    assert len(set(keys)) == 3
+
+
+async def test_retries_of_one_logical_call_reuse_its_idempotency_key():
+    seen = []
+
+    def handler(req):
+        seen.append(req.headers.get("Idempotency-Key"))
+        return httpx.Response(503) if len(seen) == 1 else httpx.Response(200, json={})
+
+    async with make_client(handler) as c:
+        await c._call("POST", "/v1/orders", body={"marketSlug": SLUG}, idem_key="k-1")
+    assert seen == ["k-1", "k-1"]
+
+
+async def test_idempotency_key_never_reaches_the_raw_io_record_or_a_log(caplog):
+    caplog.set_level(logging.DEBUG)
+    keys, records = [], []
+
+    def handler(req):
+        keys.append(req.headers["Idempotency-Key"])
+        if len(keys) == 1:
+            return httpx.Response(200, json={"order": {"id": "o1"}})
+        if len(keys) == 2:
+            return httpx.Response(400, text='{"code":"POST_ONLY_WOULD_CROSS"}')
+        return httpx.Response(500, text="internal")
+
+    c = UsClient(SETTINGS, Signer.from_secret("kid", SECRET), lambda req: None,
+                 httpx.MockTransport(handler), io_log=records.append, scrubber=Scrubber())
+    async with c:
+        await c.create({"marketSlug": SLUG})
+        with pytest.raises(ApiError):
+            await c.create({"marketSlug": SLUG})
+        with pytest.raises(OrderStateUnknown) as unknown:
+            await c.modify("o1", {"marketSlug": SLUG, "quantity": 1}, "ORDER_INTENT_BUY_LONG")
+    assert len(records) == 3 and all("headers" not in r for r in records)
+    text = json.dumps(records) + caplog.text + str(unknown.value)
+    assert not any(k in text for k in keys)
+
+
 # ---- Up-terms orders ---------------------------------------------------------------------
 
 @pytest.mark.parametrize("side,q,intent", [
@@ -269,3 +356,16 @@ def test_top_of_book_and_account():
     pos = {"a": {"netPositionDecimal": "-2"}, "b": {"netPositionDecimal": "0"},
            "c": {"netPositionDecimal": "3", "expired": True}}
     assert net_up(pos) == {"a": -2.0}
+
+
+def test_usd_cash_nets_the_short_margin_requirement():
+    """Live run 20261207T161708Z-8647: a BUY_SHORT at 0.21 credited +0.21 to currentBalance
+    and booked a 1.00 marginRequirement; net cash fell 0.79, as our models assume."""
+    from venues.pm_us.account import usd_cash
+    before = [{"currency": "USD", "currentBalance": 34.6236, "marginRequirement": 0,
+               "buyingPower": 34.6236}]
+    after = [{"currency": "USD", "currentBalance": 34.8336, "marginRequirement": 1,
+              "buyingPower": 33.8336}]
+    assert usd_cash(after) - usd_cash(before) == pytest.approx(-0.79)
+    assert usd_cash(after) == pytest.approx(after[0]["buyingPower"])
+    assert usd_cash([{"currency": "USD", "currentBalance": 25.0}]) == 25.0   # field absent

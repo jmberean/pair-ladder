@@ -6,7 +6,7 @@ Design rule (CLAUDE.md):
 This module implements the simulated execution gateway, causal index/spot replay feed,
 and event-driven matching engine, while delegating all fair-value, quoting, exit, risk,
 and fee logic directly to the production strategy modules:
-  - `strategy/live/fair.py`   (`fair`, `Fair`, `logit`, `expit`)
+  - `strategy/live/fair.py`   (`fair`, `propagate`, `spot_propagated_mid`)
   - `strategy/live/quoter.py` (`Want`, `half_spread`, `keep_resting`, `no_quote_reason`,
                                `reservation`, `target_quotes`)
   - `strategy/live/exits.py`  (`Exit`, `exit_decision`)
@@ -66,7 +66,7 @@ from recorder import tns as tns_mod
 from recorder.store import Store
 from recorder.us_settle import load_markets
 from strategy.live.exits import Exit, exit_decision
-from strategy.live.fair import Fair, expit, fair, logit
+from strategy.live.fair import fair, propagate, spot_propagated_mid
 from strategy.live.params import LiveParams
 from strategy.live.quoter import (
     Want,
@@ -425,18 +425,9 @@ def _taker_fee_net(theta: float, rebate: float, qty: float, price: float) -> flo
     return gross * (1.0 - rebate)
 
 
-def _spot_propagated_mid(
-    book_mid: float, p_model_now: float, p_model_at_book: float | None
-) -> float:
-    """Propagate between-book spot innovations in logit space while preserving `book_mid`
-    identically whenever a fresh venue book frame arrives."""
-    if p_model_at_book is None:
-        return book_mid
-    dl = logit(p_model_now) - logit(p_model_at_book)
-    if abs(dl) < 1e-12:
-        return book_mid
-    shifted = expit(logit(book_mid) + dl)
-    return min(max(shifted, 0.01), 0.99)
+# The between-book propagation (audit B5) lives in `strategy/live/fair.py`, shared with the
+# live app. The sim's old name stays as an alias for existing imports and the equivalence test.
+_spot_propagated_mid = spot_propagated_mid
 
 
 # ---- Core event-driven window simulator --------------------------------------------------
@@ -821,21 +812,11 @@ def simulate_window(
             p_model_at_book = fv_base.p_model
 
         # Spot-driven cancel-first: when quoting centers on mid (`model_weight == 0.0`),
-        # propagate between-book spot innovations through `fair()` so stale resting quotes
-        # are cancelled immediately via `keep_resting()` BEFORE the venue book updates.
-        if (
-            cfg.spot_cancel_first
-            and p.model_weight == 0.0
-            and seen_book.mid is not None
-            and p_model_at_book is not None
-        ):
-            mid_eff = _spot_propagated_mid(seen_book.mid, fv_base.p_model, p_model_at_book)
-            fv = Fair(
-                fv_base.p_model,
-                mid_eff,
-                fv_base.delta_c_per_bp,
-                fv_base.z,
-            )
+        # propagate between-book spot innovations (`fair.propagate`, the live app's function)
+        # so stale resting quotes are cancelled immediately via `keep_resting()` BEFORE the
+        # venue book updates.
+        if cfg.spot_cancel_first and p.model_weight == 0.0:
+            fv = propagate(fv_base, seen_book.mid, p_model_at_book)
         else:
             fv = fv_base
 
@@ -857,7 +838,7 @@ def simulate_window(
         ext: Exit | None = None
         if cfg.use_exit_manager:
             # Evaluate exit_decision against `fv_base.p` (never against a spot-shifted
-            # `mid_eff` paired with a stale pre-move `seen_book`, which would mistake a
+            # `propagate` output paired with a stale pre-move `seen_book`, which would mistake a
             # stale venue touch for a profitable taker exit; spot_cancel_first is strictly
             # cancel-first for resting quotes per plan 7.4).
             # Book age as app.py `_exit`: the strategy's view of the venue book (its receive
@@ -896,6 +877,8 @@ def simulate_window(
             sigma_bp=sigma_bp,
             h=h,
             nowcast_ok=nowcast_ok,
+            resting=any(o.state != "closed" and o.cancel_sent_ms is None
+                        for o in orders.values()),
         )
         if reason is not None:
             advance_accounting(t_ms, reason)
@@ -940,6 +923,7 @@ def simulate_window(
                     h=h,
                     theta=p.theta,
                     others_best=others_best,
+                    chase_touch=p.chase_touch,
                 ):
                     send_cancel(o, t_ms)
 
