@@ -68,6 +68,13 @@ from strategy.live.exits import Exit, exit_decision
 from strategy.live.fair import Fair, fair, propagate
 from strategy.live.index_feed import IndexFeed
 from strategy.live.params import LiveParams
+from strategy.live.portfolio import (
+    PnlCache,
+    last_known_mid,
+    ledger_pnl,
+    open_positions,
+    portfolio,
+)
 from strategy.live.quoter import (
     Want,
     half_spread,
@@ -2642,6 +2649,23 @@ class LiveApp:
         paused = self.risk.paused(now)
         ratio, cur, base = self._ack_view
         c = self.cashm.last
+        try:   # the Portfolio panel: balance, marks and ledger P&L; a failure must not break this
+            open_q = open_positions(self.q, self._past_windows, self.settle_due)
+            hist = getattr(self.books, "mids", {})
+            pf_mids = {s: (bk.mid if (bk := self.books.get(s)) is not None else None)
+                       for s in open_q}
+            pf_last = {s: m for s in open_q
+                       if (m := last_known_mid(hist.get(s, ()))) is not None}
+            pf_pnl = None
+            if self.ledger is not None:
+                pf_cache = getattr(self, "_pnl_cache", None)
+                if pf_cache is None:
+                    pf_cache = self._pnl_cache = PnlCache()
+                key = (str(self.ledger.path), self.ledger.path.stat().st_size)
+                pf_pnl = pf_cache.get(key, lambda: ledger_pnl(self.ledger.rows()))
+            pf = portfolio(self.cash, open_q, pf_mids, pf_last, ledger=pf_pnl)
+        except Exception as e:
+            pf = {"error": f"{type(e).__name__}: {e}"}
         return {
             "now": now, "uptime_s": round(now - self.started),
             "window": None if w is None else {"slug": w.slug, "start": w.start, "end": w.end,
@@ -2662,6 +2686,7 @@ class LiveApp:
                         "cancelling": o.cancel_acked is not None or o.cancel_failed is not None}
                        for o in self.orders.values()],
             "position": q, "cash": self.cash, "cash0": self.cash0, "pnl": pnl,
+            "portfolio": pf,
             "loss_used": loss_used, "loss_cap": self.g.caps.max_loss_usd,
             "window_loss": None if w is None else round(self.window_loss(w.slug), 4),
             "loss_limits": {"window": self.p.l_w_usd, "day": self.p.l_d_usd},

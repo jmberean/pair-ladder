@@ -1,12 +1,22 @@
 """Dashboard server: serves the page and state; buttons need the per-run token."""
 import asyncio
 import json
+import re
+import shutil
+import subprocess
 
 import pytest
 
+import strategy.live.ui as ui_module
 from metadata.monitor import ProductMonitor
 from strategy.live.app import LiveApp
-from strategy.live.ui import HALT_RESETS, Dashboard, rule_change_view
+from strategy.live.ui import (
+    HALT_RESETS,
+    PORTFOLIO_SCRIPT,
+    Dashboard,
+    page_html,
+    rule_change_view,
+)
 
 
 class FakeApp:
@@ -502,3 +512,50 @@ def test_good_origin_and_no_origin_are_accepted_on_post():
         code, _ = await _req(port, "POST", "/api/resume", ui.token)      # no Origin sent
         assert code == 200 and not app.manual_pause
     serve(app, check)
+
+
+def test_page_places_the_portfolio_panel_before_session_pnl():
+    app = FakeApp()
+
+    async def check(ui, port):
+        code, page = await _req(port, "GET", "/")
+        assert code == 200
+        html = page.decode()
+        for needle in ('id="portfolio"', "Portfolio (USD)", 'id="pf-balance"', 'id="pf-cash"',
+                       'id="pf-real"', 'id="pf-unreal"', 'id="pf-total"', 'id="pf-fills"',
+                       'id="pf-since"', 'fetch("/api/state"', 'id="pnl"'):
+            assert needle in html, needle
+        assert html.index('id="portfolio"') < html.index("Session P&amp;L")
+        assert ui.token in html and "__TOKEN__" not in html
+    serve(app, check)
+
+
+def test_portfolio_panel_script_is_valid_javascript(tmp_path):
+    if shutil.which("node") is None:
+        pytest.skip("node is not installed")
+    script = re.search(r"<script>(.*?)</script>", PORTFOLIO_SCRIPT, re.S).group(1)
+    f = tmp_path / "portfolio_panel.js"
+    f.write_text(script, encoding="utf-8")
+    out = subprocess.run(["node", "--check", str(f)], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+
+
+def test_page_without_the_session_pnl_anchor_is_served_without_the_panel(monkeypatch):
+    monkeypatch.setattr(ui_module, "PORTFOLIO_ANCHOR", "no such markup")
+    html = page_html("tok-123")
+    assert "tok-123" in html and 'id="portfolio"' not in html and "__TOKEN__" not in html
+
+
+def test_state_passes_the_portfolio_view_through():
+    class PortfolioApp(FakeApp):
+        def snapshot(self):
+            return {"now": 1.0, "stats": {}, "portfolio": {
+                "balance": 101.5, "realized": -4.0, "unrealized": 5.5, "total": 1.5,
+                "fills": 1, "since": "2026-12-06", "stale": True, "positions": {}}}
+
+    async def check(ui, port):
+        code, body = await _req(port, "GET", "/api/state")
+        assert code == 200
+        pf = json.loads(body)["portfolio"]
+        assert pf["total"] == 1.5 and pf["since"] == "2026-12-06" and pf["stale"] is True
+    serve(PortfolioApp(), check)

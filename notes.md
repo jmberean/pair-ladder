@@ -12,13 +12,14 @@ Updated after every run from its `report.txt` (`scripts/collect_run.py`). The fi
 the running total for live; the run tables keep one row per run, newest first. Gate
 thresholds are in `scripts/pilot_report.py`; at pilot sizes most read `insufficient-n`.
 
-**Live totals (as of 2026-12-07, 2 runs):** 82 quotes placed, 0 fills, 0 contracts, P&L
-$0.00, cash $35.0036, 1 window settled with quotes resting, 0 rejects, 0 post-only rejects,
-0 position mismatches. Code for the next run: `theta 1.5`, `chase_touch = false`,
-`min_requote_ms 1500`, `force_reconcile_min_s 1.0`, 4 req/s cap.
+**Live totals (as of 2026-12-07, 3 runs):** 130 quotes placed, 5 fills (4 booked live, 1
+recovered by K9), 5 contracts, P&L +$0.01, cash $35.0136, 0 rejects, 0 post-only rejects,
+1 position mismatch (K9, cancel-all bug), 0 429s since the rate fix. Next run needs the
+cancel-all fix first.
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261207T153637Z-2854` | `8066cdb` | 15 | 48 | 4 + 1 ghost | 9% | 2.5 s | 71 / 92 | 0.55 avg, 2.4 peak 60 s | +$0.01 | duration; K9 latched 15:46:51 |
 | `20261207T151459Z-356` | `4d97414` | 3.6 | 82 | 0 | 14% | 0.33 s | 75 / 110 | 2.4 avg, 5.7 peak 60 s | $0.00 | kill file (429s, K7/K8) |
 | `20261207T151029Z-99286` | `de5d114` | 1.4 | 0 | 0 | 0% | - | 73 / 95 (checks) | - | $0.00 | Ctrl-C (GTD check bug) |
 
@@ -27,6 +28,15 @@ $0.00, cash $35.0036, 1 window settled with quotes resting, 0 rejects, 0 post-on
 | `20261207T152043Z-1421` | `f620d03` | 10 | 166 | 20 (19 ct) | 29% | 1.06 s | +2.2 [1.9, 2.6] | +2.9 [1.2, 5.9] | +$0.55 app | 2 windows; paper fills optimistic |
 
 ## Polymarket US venue (seen on the wire)
+
+- **2026-12-07 · Cancel-all lists orders that already filled.** `POST /v1/orders/open/cancel`
+  returned `canceledOrderIds: ["E6831VF055PA"]` 14 ms after that order had filled (private
+  `EXECUTION_TYPE_FILL` at 15:46:49.005). Never treat that list as "no fill": look up
+  `cumQuantity`. Live run 3 missed the fill until K9 caught it.
+- **2026-12-07 · A short shows as negative `netPositionDecimal`** (`-1.0000`, `qtySold` 1) in
+  `GET /v1/portfolio/positions`. Settles the VERIFY.
+- **2026-12-07 · Settlement P&L in the ledger and on the venue agree to the cent** (run 3:
+  -$0.04 and +$0.05 by window, venue balance +$0.01).
 
 - **2026-12-07 · The rate limit that bites is Cloudflare's, at about 5 req/s sustained.**
   `429` "Error 1015: You are being rate limited" on `GET /v1/orders/open` after ~345
@@ -55,6 +65,14 @@ $0.00, cash $35.0036, 1 window settled with quotes resting, 0 rejects, 0 post-on
 
 ## Our app (lessons from runs)
 
+- **2026-12-07 · Stop and cancel-all leave positions open** to settle (by design, so a halt
+  never trades on a doubtful position or book). Operator-initiated flatten (dashboard button,
+  opt-in on stop) is being added.
+- **2026-12-07 · K7 may be counting our own rate-limiter wait** as venue latency (it read 253 ms
+  p95 while the venue answered in ~68 ms). To check.
+- **2026-12-07 · With the rate fixes, quotes live ~2.5 s and the account ran at 0.55 req/s
+  average, 2.4 req/s peak minute,** no 429s (run 3).
+
 - **2026-12-07 · Every request we trigger multiplies.** Before the fix, each place/cancel cycle
   cost 7 to 9 requests because cancel acks and private frames forced a full reconcile almost
   every tick. Forced reconciles are now spaced to one a second (`force_reconcile_min_s`),
@@ -82,5 +100,4 @@ $0.00, cash $35.0036, 1 window settled with quotes resting, 0 rejects, 0 post-on
 - Cloudflare limit window and scope (per key or per IP); does `us-record` on the same IP
   count against it?
 - Post-only reject text (none seen yet) and whether `postonly_reject_re` matches it.
-- Sign of `netPositionDecimal` for a short (no short held yet).
 - Why other makers improve on us so fast, and whether resting behind the touch still fills.

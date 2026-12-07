@@ -40,6 +40,56 @@ from metadata.monitor import extract_rule_snapshot, snapshot_regime_id
 log = logging.getLogger(__name__)
 PAGE = Path(__file__).with_name("dashboard.html")
 MAX_BODY = 65536
+
+# The Portfolio panel is a full-width strip served above the page's first row. Its markup and
+# script live here, not in dashboard.html, so that page is unchanged. The script polls
+# /api/state for the snapshot's `portfolio` view (balance, P&L, fills, since).
+PORTFOLIO_ANCHOR = '<section class="panel c3"><div class="label">Session P&amp;L</div>'
+PORTFOLIO_PANEL = """<section class="panel c12" id="portfolio">
+  <div class="label">Portfolio (USD)</div>
+  <div style="display:flex; gap:28px; align-items:flex-end; flex-wrap:wrap; margin-top:6px">
+    <div><div class="sub">balance</div><div id="pf-balance" class="big">—</div></div>
+    <div><div class="sub">cash</div><div id="pf-cash" class="mid">—</div></div>
+    <div><div class="sub">realized</div><div id="pf-real" class="mid">—</div></div>
+    <div><div class="sub">unrealized</div><div id="pf-unreal" class="mid">—</div></div>
+    <div><div class="sub">total P&amp;L</div><div id="pf-total" class="big">—</div></div>
+    <div><div class="sub">fills</div><div id="pf-fills" class="mid">—</div></div>
+    <div><div class="sub">since</div><div id="pf-since" class="mid">—</div></div>
+  </div>
+  <div class="sub"><span id="pf-stale"></span></div></section>
+"""
+PORTFOLIO_SCRIPT = """<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const money = (v, signed) => v === null || v === undefined ? "—" :
+    (v < 0 ? "−$" : (signed ? "+$" : "$")) + Math.abs(v).toLocaleString("en-US",
+      { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const tone = (el, v) => { el.classList.toggle("pos", v > 0); el.classList.toggle("neg", v < 0); };
+  function render(p) {
+    if (!p) return;
+    if (p.error) { $("pf-stale").textContent = "error: " + p.error; return; }
+    $("pf-balance").textContent = money(p.balance, false);
+    $("pf-cash").textContent = money(p.cash, false);
+    $("pf-stale").textContent = p.stale ? "stale mark: a position has no live book" : "";
+    $("pf-real").textContent = money(p.realized, true);
+    $("pf-unreal").textContent = money(p.unrealized, true);
+    $("pf-total").textContent = money(p.total, true);
+    $("pf-fills").textContent = p.fills === null || p.fills === undefined ? "—" : String(p.fills);
+    $("pf-since").textContent = p.since || "—";
+    tone($("pf-real"), p.realized); tone($("pf-unreal"), p.unrealized);
+    tone($("pf-total"), p.total);
+  }
+  async function poll() {
+    try {
+      const r = await fetch("/api/state", { cache: "no-store" });
+      render((await r.json()).portfolio);
+    } catch (e) { /* the page's own poll reports an offline server */ }
+    setTimeout(poll, 2000);
+  }
+  poll();
+})();
+</script>
+"""
 REASONS = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found",
            409: "Conflict", 500: "Internal Server Error", 501: "Not Implemented"}
 # Latched halts the operator clears from the page: path -> (LiveApp method, operator log action).
@@ -87,6 +137,18 @@ def rule_change_view(app: Any) -> dict | None:
             "latest_regime_id": _regime(latest, mon.venue),
         }
     return None
+
+
+def page_html(token: str) -> str:
+    """The page with this run's token, the Portfolio strip above the Session P&L panel, and its
+    script before </body>. A page without the anchor is served without the panel (logged)."""
+    html = PAGE.read_text().replace("__TOKEN__", token)
+    if PORTFOLIO_ANCHOR in html:
+        html = html.replace(PORTFOLIO_ANCHOR, PORTFOLIO_PANEL + PORTFOLIO_ANCHOR, 1)
+        html = html.replace("</body>", PORTFOLIO_SCRIPT + "</body>", 1)
+    else:
+        log.warning("dashboard.html has no Session P&L panel; the Portfolio panel is not shown")
+    return html
 
 
 def _parse_body(raw: bytes) -> dict | None:
@@ -243,7 +305,7 @@ class Dashboard:
                 await self._send(writer, 403, "application/json",
                                  json.dumps({"ok": False, "error": why}).encode())
             elif method == "GET" and path in ("/", "/index.html"):
-                body = PAGE.read_text().replace("__TOKEN__", self.token).encode()
+                body = page_html(self.token).encode()
                 await self._send(writer, 200, "text/html; charset=utf-8", body)
             elif method == "GET" and path == "/api/state":
                 body = json.dumps(self.state(), default=str).encode()
