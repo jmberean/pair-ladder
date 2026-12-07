@@ -773,7 +773,9 @@ class LiveApp:
             self._drop(o, now)
             if o.cancel_acked is not None:
                 return 0.0
-            return self._on_fill(o, o.leaves, now) if o.leaves > 1e-9 else 0.0
+            got = self._on_fill(o, o.leaves, now) if o.leaves > 1e-9 else 0.0
+            o.leaves = 0.0   # the kept record must show what is booked (_late_fills)
+            return got
         state = str(v.get("state") or "")
         new = cum - (o.qty - o.leaves)
         if state and not state.endswith(TERMINAL_STATES):
@@ -792,7 +794,9 @@ class LiveApp:
             if not state.endswith("FILLED"):
                 self.log("order_gone", id=o.id, side=o.side, price=o.price, state=state,
                          filled=round(max(new, 0.0), 6))
-        return self._book_delta(o, new, now)
+        got = self._book_delta(o, new, now)
+        o.leaves = max(0.0, o.qty - cum)   # the kept record must show what is booked
+        return got
 
     async def _lookup_open(self, o: Order, now: float) -> float:
         """A fresh read asks the venue about an order still on the list. The listing can lag a

@@ -1631,3 +1631,33 @@ def test_flatten_on_stop_only_on_orderly_stops_and_only_when_asked(
     sells = [r for r in venue.created[n:] if r["intent"] == "ORDER_INTENT_SELL_LONG"]
     assert bool(sells) is expect
     assert venue.orders == []                    # nothing left resting either way
+
+
+def test_a_booked_fill_on_a_dropped_order_is_not_reported_again_as_late(tmp_path, monkeypatch):
+    """Paper smoke run 20261207T160030Z-6669: the dropped record kept its old leaves, so every
+    booked fill came back as a `late_fill` (deduplicated, but logged and re-read)."""
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    venue, books, app = make_app(tmp_path, clock)
+    app.feed.level = K * (1 + 7e-4)
+    frame(books, clock)
+    run(app, clock)
+    logged = []
+    real_log = app.log
+
+    def spy(kind, **kw):
+        logged.append(kind)
+        return real_log(kind, **kw)
+    app.log = spy
+    oid = venue.orders[0]["id"]
+    venue.fill(oid)
+    app.on_private_frame(clock[0], json.dumps({"order": {"id": oid, "cumQuantity": "1"}}))
+    clock[0] += 0.1
+    frame(books, clock)
+    run(app, clock)                              # booked via the lookup, order dropped
+    assert app.stats["fills"] == 1 and oid in app._dropped
+    assert app._dropped[oid][0].leaves == 0.0
+    clock[0] += 1.1
+    frame(books, clock)
+    run(app, clock)
+    assert "late_fill" not in logged and app.stats["fills"] == 1

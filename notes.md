@@ -68,6 +68,12 @@ cancel-all fix first.
 
 ## Our app (lessons from runs)
 
+- **2026-12-07 · Paper smoke runs catch what unit fakes miss.** The 4-minute paper run with
+  `--flatten-on-stop` (`20261207T160030Z-6669`) showed booked fills being re-reported as
+  `late_fill` (the dropped record kept stale leaves; deduplicated by fill id, so no double
+  count). Fixed with a regression test. Run a short paper session after every change to the
+  order path.
+
 - **2026-12-07 · Stops and halts leave positions open to settle; the operator can flatten.**
   Halts never trade (K9, stale book and rate limits are when the position or book is in
   doubt). Dashboard FLATTEN and `--flatten-on-stop` (Ctrl-C, STOP, duration; never the kill
