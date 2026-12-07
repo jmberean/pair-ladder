@@ -25,6 +25,8 @@ cancel-all fix first.
 
 | Run (paper) | Code | Min | Placed | Fills | Uptime | Quote life p50 | 5 s markout c | Net c/contract | P&L | Note |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261207T160827Z-7706` | `5bc99f8` | 4 | 6 | 2 | - | - | - | - | - | smoke: clean, flat at stop |
+| `20261207T160030Z-6669` | `1310211` | 4 | - | 2 | - | - | - | - | - | smoke: spurious late_fill (fixed) |
 | `20261207T152043Z-1421` | `f620d03` | 10 | 166 | 20 (19 ct) | 29% | 1.06 s | +2.2 [1.9, 2.6] | +2.9 [1.2, 5.9] | +$0.55 app | 2 windows; paper fills optimistic |
 
 ## Polymarket US venue (seen on the wire)
