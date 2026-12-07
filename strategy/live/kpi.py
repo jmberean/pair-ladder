@@ -1,7 +1,11 @@
 """KPI math for live runs (plan 10, 12 Phase 5 and 13), shared by the app and pilot_report.
 
-The app computes rolling and per-window KPIs with these functions from the same records it
-writes to disk, and pilot_report rebuilds them from those files, so the two agree.
+The app computes rolling and per-window KPIs with these functions from the records it holds,
+and pilot_report rebuilds them from the files the app writes, so the two agree when both apply
+the same three rules: a ghost fill (kill switch 9) is in no KPI (valid_marks, exit_share,
+windows_ex_ghosts); an estimated-time fill has no 1 s or 5 s mark in a KPI (valid_marks); and a
+mark counts only when it was taken at fill time + h (mark_timely). A fill without `ghost` or
+`t_src` counts as before. An old-style mark without `lag_s` is taken as late (fail closed).
 
 Conventions: money in USD; prices in Up terms (0 to 1); edges and markouts in cents per
 contract. A markout is favourable to us when positive: a bid (we bought Up at p) marks at
@@ -13,12 +17,16 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 HORIZONS = (1, 5, 30, 60)
 BOOT = 2000
 SEED = 20261206
 TTC_BUCKETS = ((60.0, "<60 s"), (150.0, "60-150 s"), (300.0, "150-300 s"), (math.inf, ">300 s"))
+SHORT_HORIZONS = ("1", "5")  # an estimated-time fill's 1 s and 5 s marks are a blur (audit B3)
+LATE_BASE_S = 0.25  # an old-style mark is late when lag_s > 0.25 + 0.1 * h
+LATE_PER_H = 0.1
+FRESH_BOOK_S = 1.0  # an exact mark needs a book frame at most this old at t + h
 
 
 def mark_c(side: str, price: float, ref: float) -> float:
@@ -94,28 +102,103 @@ def marks_of(f: dict) -> dict:
     return f.get("marks") or {}
 
 
-def markout_table(fills: Sequence[dict], by=None, boot: int = BOOT) -> dict:
+def is_ghost(f: dict) -> bool:
+    """A kill switch 9 fill: the venue showed a fill we did not see, booked at an assumed price."""
+    return bool(f.get("ghost")) or f.get("t_src") == "ghost"
+
+
+def valid_marks(f: dict) -> dict:
+    """The marks of a fill that count in KPIs (audit B3, M14).
+
+    A ghost fill has none. An estimated-time fill keeps its 30 s, 60 s and settlement marks: its
+    time is only known to within a reconcile interval, so its 1 s and 5 s marks are shown apart
+    (estimated_marks)."""
+    if is_ghost(f):
+        return {}
+    if f.get("t_src") == "estimated":
+        return {h: c for h, c in marks_of(f).items() if h not in SHORT_HORIZONS}
+    return dict(marks_of(f))
+
+
+def estimated_marks(f: dict) -> dict:
+    """The 1 s and 5 s marks of an estimated-time fill: a table of its own, not comparable."""
+    if is_ghost(f) or f.get("t_src") != "estimated":
+        return {}
+    return {h: c for h, c in marks_of(f).items() if h in SHORT_HORIZONS}
+
+
+def mark_timely(
+    h: str, lag_s: float | None = None, *, at_h: bool | None = None, mid_age_s: float | None = None
+) -> bool:
+    """Whether a mark was taken close enough to fill time + h to count (audit B3).
+
+    An exact mark (at_h given) is the mid of the book at t + h, so it counts when that book frame
+    is at most FRESH_BOOK_S old. An old-style mark (no at_h) was taken at detection, lag_s seconds
+    past t + h, so it counts when lag_s <= 0.25 + 0.1 * h. settle is taken at settlement, not on a
+    clock, and always counts. A non-numeric horizon is not judged here."""
+    if h == "settle":
+        return True
+    if at_h is not None:
+        return bool(at_h) and (mid_age_s is None or mid_age_s <= FRESH_BOOK_S)
+    try:
+        hs = float(h)
+    except ValueError:
+        return True
+    return lag_s is not None and lag_s <= LATE_BASE_S + LATE_PER_H * hs
+
+
+def windows_ex_ghosts(windows: Sequence[dict], fills: Sequence[dict]) -> list[dict]:
+    """Window rows with each ghost fill's contracts and P&L taken out (M14).
+
+    A window row counts every booked fill, ghosts included, at its assumed price. A ghost's P&L
+    is taken at the window's outcome, as the app does, so per_contract_cents sees real fills
+    only. A ghost whose window has no row (not settled) has nothing to take out."""
+    up = {w["slug"]: 1.0 if w.get("up_won") else 0.0 for w in windows}
+    took: dict[str, tuple[float, float]] = {}
+    for f in fills:
+        if not is_ghost(f) or f["slug"] not in up:
+            continue
+        qty, px, u = float(f["qty"]), float(f["price"]), up[f["slug"]]
+        pnl = qty * ((u - px) if f["side"] == "bid" else (px - u))
+        c, usd = took.get(f["slug"], (0.0, 0.0))
+        took[f["slug"]] = (c + qty, usd + pnl)
+    out = []
+    for w in windows:
+        c, usd = took.get(w["slug"], (0.0, 0.0))
+        out.append(
+            {
+                **w,
+                "contracts": float(w.get("contracts", 0.0)) - c,
+                "net_usd": float(w.get("net_usd", 0.0)) - usd,
+            }
+        )
+    return out
+
+
+def markout_table(
+    fills: Sequence[dict],
+    by=None,
+    boot: int = BOOT,
+    marks: Callable[[dict], dict] | None = None,
+) -> dict:
     """Qty-weighted markout per horizon (cents per contract), optionally split by `by(fill)`.
 
-    Fills are dicts with slug, qty and marks {"1","5","30","60","settle": cents or None}."""
-    groups: dict[str, dict] = {}
+    Fills are dicts with slug, qty and marks {"1","5","30","60","settle": cents or None}. `marks`
+    picks the marks that count (valid_marks by default; estimated_marks for the estimated table)."""
+    pick = valid_marks if marks is None else marks
+    groups: dict[str, list] = {}
     keys = [str(h) for h in HORIZONS] + ["settle"]
 
     def table(fs: Sequence[dict]) -> dict:
-        return {
-            h: {
-                "n_fills": sum(1 for f in fs if marks_of(f).get(h) is not None),
-                **ratio_ci(
-                    [
-                        (f["slug"], f["qty"] * marks_of(f)[h], f["qty"])
-                        for f in fs
-                        if marks_of(f).get(h) is not None
-                    ],
-                    boot=boot,
-                ),
+        picked = [(f, pick(f)) for f in fs]
+        out = {}
+        for h in keys:
+            rows = [(f, m[h]) for f, m in picked if m.get(h) is not None]
+            out[h] = {
+                "n_fills": len(rows),
+                **ratio_ci([(f["slug"], f["qty"] * c, f["qty"]) for f, c in rows], boot=boot),
             }
-            for h in keys
-        }
+        return out
 
     if by is None:
         return table(fills)
@@ -125,9 +208,16 @@ def markout_table(fills: Sequence[dict], by=None, boot: int = BOOT) -> dict:
 
 
 def exit_share(fills: Sequence[dict], boot: int = BOOT) -> dict:
-    """f_exit: contracts exited as taker over all contracts traded (plan target 10% or less)."""
+    """f_exit: contracts exited as taker over all contracts traded (plan target 10% or less).
+
+    Ghost fills are left out, as in every KPI (M14)."""
     return ratio_ci(
-        [(f["slug"], f["qty"] if f.get("exit") else 0.0, f["qty"]) for f in fills], boot=boot
+        [
+            (f["slug"], f["qty"] if f.get("exit") else 0.0, f["qty"])
+            for f in fills
+            if not is_ghost(f)
+        ],
+        boot=boot,
     )
 
 

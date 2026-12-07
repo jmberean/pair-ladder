@@ -90,7 +90,7 @@ def from_raw(root: Path, day: str, book_every: int = 10) -> LatencyReport:
     return rep
 
 
-def rest_rtt(url: str, n: int = 20, user_agent: str = "pair-ladder/0.1 (research)") -> dict:
+def rest_rtt(url: str, n: int = 20, user_agent: str = "client/1.0") -> dict:
     """Round trips of a public GET over one kept-alive connection (first one dropped)."""
     out = []
     with httpx.Client(headers={"User-Agent": user_agent}, timeout=10.0) as c:

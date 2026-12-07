@@ -1151,7 +1151,7 @@ class DocPageMonitor:
         http = client or httpx.AsyncClient(
             timeout=timeout_s,
             follow_redirects=True,
-            headers={"User-Agent": "pair-ladder/0.1 (metadata-monitor)"},
+            headers={"User-Agent": "client/1.0"},
         )
         page_diffs: list[PageDiff] = []
         notices_diff: NoticesDiff | None = None

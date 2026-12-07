@@ -337,3 +337,56 @@ async def test_a_single_connection_keeps_the_old_behaviour(venue):
         assert h.stream._deadline == {}
     finally:
         await h.stop()
+
+
+# ---- private feed: pongs count as liveness (M18) ------------------------------------------
+
+async def test_private_feed_stays_up_on_pongs_while_the_venue_sends_nothing():
+    from websockets.asyncio.server import serve
+
+    from venues.pm_us.ws import PrivateFeed
+
+    async def handler(ws):
+        for _ in range(3):                       # the three subscriptions, then silence
+            await ws.recv()
+        await ws.wait_closed()
+
+    events: list[dict] = []
+    async with serve(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        feed = PrivateFeed(f"ws://127.0.0.1:{port}", SIGNER, lambda t, raw: None,
+                           lambda t, ev: events.append(ev), stall_s=0.5, ping_s=0.1)
+        task = asyncio.create_task(feed.run())
+        await until(lambda: feed.pongs >= 8, timeout=4.0)   # 0.8 s of silence: over the stall
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    assert feed.connects == 1 and feed.disconnects == 0 and feed.frames == 0
+    assert [e["event"] for e in events] == ["connected"]
+
+
+async def test_private_feed_still_replaces_a_socket_that_answers_nothing():
+    from websockets.asyncio.server import serve
+
+    from venues.pm_us.ws import PrivateFeed
+
+    async def handler(ws):
+        for _ in range(3):
+            await ws.recv()
+        await ws.wait_closed()
+
+    events: list[dict] = []
+    async with serve(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        # Pings come every 30 s, longer than the stall, so no pong can arrive in time.
+        feed = PrivateFeed(f"ws://127.0.0.1:{port}", SIGNER, lambda t, raw: None,
+                           lambda t, ev: events.append(ev), stall_s=0.3, ping_s=30.0,
+                           max_backoff_s=0.2)
+        task = asyncio.create_task(feed.run())
+        await until(lambda: feed.disconnects >= 2, timeout=6.0)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    dropped = [e for e in events if e["event"] == "disconnected"]
+    assert feed.pongs == 0 and feed.connects >= 2
+    assert all("no frame or pong for 0.3 s" in e["reason"] for e in dropped[:2])

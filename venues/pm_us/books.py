@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from bisect import bisect_right
+from collections import deque
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 
@@ -50,10 +52,19 @@ def _levels(raw: list[dict] | None, reverse: bool, depth: int) -> tuple:
     return tuple(lv[:depth])
 
 
+def _time_of(entry: tuple[float, float | None]) -> float:
+    return entry[0]
+
+
 class VenueBooks:
-    def __init__(self, depth: int = 5) -> None:
+    def __init__(self, depth: int = 5, mid_history: int = 6000) -> None:
+        if mid_history < 1:
+            raise ValueError("mid_history must be at least 1")
         self.depth = depth
+        self.mid_history = mid_history
         self.books: dict[str, Book] = {}
+        # slug -> (recv time, mid or None for a one-sided book), in receive-time order
+        self.mids: dict[str, deque[tuple[float, float | None]]] = {}
         self.last_trade: dict[str, float] = {}
         self.state: dict[str, str] = {}
         self.frames = 0
@@ -62,13 +73,50 @@ class VenueBooks:
         t = recv_ms / 1000
         if "marketData" in msg:
             md = msg["marketData"]
+            slug = md["marketSlug"]
             if md.get("state"):
-                self.state[md["marketSlug"]] = md["state"]
-            self.books[md["marketSlug"]] = Book(_levels(md.get("bids"), True, self.depth),
-                                                _levels(md.get("offers"), False, self.depth), t)
+                self.state[slug] = md["state"]
+            book = Book(_levels(md.get("bids"), True, self.depth),
+                        _levels(md.get("offers"), False, self.depth), t)
+            self.books[slug] = book
+            self._record_mid(slug, t, book.mid)
             self.frames += 1
         elif "trade" in msg:
             self.last_trade[msg["trade"]["marketSlug"]] = t
+
+    def _record_mid(self, slug: str, t: float, mid: float | None) -> None:
+        """Append in time order (the common case, O(1)). A frame received earlier than the
+        last one is inserted where it belongs, so mid_at's bisect stays valid. A full
+        history drops its oldest entry, and a frame older than all of them is dropped."""
+        hist = self.mids.get(slug)
+        if hist is None:
+            hist = self.mids[slug] = deque(maxlen=self.mid_history)
+        if not hist or t >= hist[-1][0]:
+            hist.append((t, mid))
+            return
+        i = bisect_right(hist, t, key=_time_of)
+        if len(hist) == hist.maxlen:
+            if i == 0:
+                return
+            hist.popleft()
+            i -= 1
+        hist.insert(i, (t, mid))
+
+    def mid_at(self, slug: str, t: float) -> tuple[float, float] | None:
+        """Mid of the last frame received at or before `t`, and that frame's receive time.
+
+        Markouts use this (B3): a fill at `t` is marked at mid_at(slug, t + h), so a late
+        detection of the fill does not move the horizon. None before the first frame kept
+        in the history, and when that frame's book was one-sided (no mid).
+        """
+        hist = self.mids.get(slug)
+        if not hist:
+            return None
+        i = bisect_right(hist, t, key=_time_of) - 1
+        if i < 0:
+            return None
+        frame_t, mid = hist[i]
+        return None if mid is None else (mid, frame_t)
 
     def get(self, slug: str) -> Book | None:
         return self.books.get(slug)

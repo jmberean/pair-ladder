@@ -1,11 +1,14 @@
 """Polymarket US retail REST client (v1 endpoints, as used by the official SDK 2.4.1).
 
-Retry policy (plan 7.7): GETs and cancels are idempotent and retried with backoff. Order
-creates and modifies are sent once; a timeout or transport error raises
-OrderStateUnknown, and the caller must reconcile open orders before acting again.
+Retry policy (plan 7.7): GETs and cancels are idempotent and retried with backoff (408, 425,
+429, 5xx and timeouts). Order creates and modifies are sent once; a transport error or an HTTP
+408, 500, 502, 503 or 504 raises OrderStateUnknown, because the order may already have been
+placed (audit B4). The caller must reconcile open orders before acting again. Any other
+4xx is a definite refusal and raises ApiError.
 
 Every create and modify goes through a pre-trade guard (risk/guard.py); the client will
-not send one without it.
+not send one without it. Each create and modify carries a fresh Idempotency-Key header
+(uuid4), made once per logical call, as the docs ask. The key is never logged or recorded.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ import dataclasses
 import logging
 import random
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -29,7 +33,8 @@ log = logging.getLogger(__name__)
 
 RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
 # Statuses on a create or modify that may or may not have placed the order (reconcile first).
-UNKNOWN_STATUS = {408, 502, 503, 504}
+# A 500 is included: the venue can fail after it has placed the order (audit B4).
+UNKNOWN_STATUS = {408, 500, 502, 503, 504}
 DEFAULT_CANCEL_RESERVE = 0.4  # plan 7.7: share of the bucket kept for cancels
 
 
@@ -213,7 +218,8 @@ class UsClient:
 
     async def _once(self, method: str, base: str, path: str, *, keyed: bool,
                     params: list[tuple[str, str]] | None, body: dict | None,
-                    cancel: bool = False, attempt: int = 0) -> httpx.Response:
+                    cancel: bool = False, attempt: int = 0,
+                    idem_key: str | None = None) -> httpx.Response:
         headers = {}
         if keyed:
             if self.signer is None:
@@ -221,6 +227,8 @@ class UsClient:
             headers = self.signer.headers(method, path)
             if self.scrubber is not None:
                 self.scrubber.add_signature(headers.get("X-PM-Signature"))
+        if idem_key is not None:
+            headers["Idempotency-Key"] = idem_key  # sent only; never in a record or a log
         sem = self._cancel_sem if cancel else self._sem
         async with sem:
             await self._limiter.acquire(cancel=cancel)
@@ -244,14 +252,15 @@ class UsClient:
 
     async def _call(self, method: str, path: str, *, keyed: bool = True, public: bool = False,
                     params: list[tuple[str, str]] | None = None, body: dict | None = None,
-                    retry: bool = True, cancel: bool = False) -> Any:
+                    retry: bool = True, cancel: bool = False,
+                    idem_key: str | None = None) -> Any:
         base = self.s.gateway_base if public else self.s.api_base
         attempts = self.s.max_retries + 1 if retry else 1
         last: Exception | None = None
         for attempt in range(attempts):
             try:
                 r = await self._once(method, base, path, keyed=keyed, params=params, body=body,
-                                     cancel=cancel, attempt=attempt)
+                                     cancel=cancel, attempt=attempt, idem_key=idem_key)
             except httpx.TransportError as e:
                 if not retry:
                     raise OrderStateUnknown(f"{method} {path}: {e!r}") from e
@@ -348,12 +357,15 @@ class UsClient:
 
     async def create(self, req: dict) -> dict:
         self._check(req)
-        return await self._call("POST", "/v1/orders", body=req, retry=False)
+        # One key per logical call, passed to every attempt of it (uuid4, as the docs ask).
+        return await self._call("POST", "/v1/orders", body=req, retry=False,
+                                idem_key=str(uuid.uuid4()))
 
     async def modify(self, order_id: str, req: dict, intent: str) -> None:
         """Cancel-replace. v1 modify has no intent field; the guard needs it."""
         self._check({**req, "intent": intent})
-        await self._call("POST", f"/v1/order/{order_id}/modify", body=req, retry=False)
+        await self._call("POST", f"/v1/order/{order_id}/modify", body=req, retry=False,
+                         idem_key=str(uuid.uuid4()))
 
     async def cancel(self, order_id: str, slug: str) -> None:
         await self._call("POST", f"/v1/order/{order_id}/cancel", body={"marketSlug": slug},

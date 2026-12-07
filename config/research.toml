@@ -13,7 +13,7 @@ requests_per_second = 8.0
 max_concurrency = 4
 timeout_s = 30.0
 max_retries = 6
-user_agent = "pair-ladder-research/0.1"
+user_agent = "client/1.0"
 
 [products.btc-5m]
 asset = "btc"
@@ -138,4 +138,4 @@ kalshi_discover_s = 20
 raw_flush_s = 15
 flush_s = 60
 stall_s = 30
-user_agent = "pair-ladder-research/0.1"
+user_agent = "client/1.0"

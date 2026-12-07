@@ -4,7 +4,9 @@ Breakers pause quoting: markout (average 5 s markout over the last N fills below
 threshold), one-sided fill streaks, consecutive losing windows, the genuine order-error rate,
 and the post-only crossing reject rate (its own, looser limit; see `on_order`). Limits block
 the side that adds risk: delta dollars, terminal sd and the worst-case window loss, counted on
-the worst case where every resting order fills.
+the worst case where every resting order fills. Kill switch 6 latches: genuine reject-rate
+pauses that repeat `reject_latch_n` times within the window need a manual reset. `ToxicityPull`
+is the P5 no-quote rule on the 1 s spot move (off unless `toxicity_pull` is set).
 
 Kill switches are named states (`Switches`): armed, tripped (clears by itself when its
 condition clears) or latched (needs a manual reset). A switch with `halts` stops quoting and
@@ -20,6 +22,10 @@ from dataclasses import dataclass
 from strategy.live.params import LiveParams
 
 
+def _span(seconds: float) -> str:
+    return f"{seconds / 3600:g} h" if seconds >= 3600 else f"{seconds / 60:g} min"
+
+
 class Risk:
     def __init__(self, p: LiveParams) -> None:
         self.p = p
@@ -29,9 +35,39 @@ class Risk:
         self.markouts: deque[float] = deque(maxlen=p.markout_n)
         self.losing = 0
         self.orders: deque[tuple[float, str]] = deque()   # (t, "ok" | "error" | "postonly")
+        self._reject_until = 0.0                          # end of the current reject-rate pause
+        self._reject_times: deque[float] = deque()        # starts of recent reject-rate pauses
+        self._latched = False
+        self._latch_reason = ""
+
+    @property
+    def reject_latched(self) -> bool:
+        return self._latched
 
     def paused(self, now: float) -> str | None:
+        if self._latched:
+            return self._latch_reason       # stays until release_reject_latch(), whatever the time
         return self.pause_reason if now < self.pause_until else None
+
+    def release_reject_latch(self) -> None:
+        """Manual reset of kill switch 6. The count starts afresh; a reject pause already
+        running ends on its own clock (at most `reject_pause_s`), so quoting resumes after it."""
+        self._latched = False
+        self._latch_reason = ""
+        self._reject_times.clear()
+
+    def _reject_pause_started(self, now: float) -> None:
+        """Count one reject-rate pause; latch when `reject_latch_n` fall within the window."""
+        if self._latched:
+            return
+        horizon = now - self.p.reject_latch_window_s
+        while self._reject_times and self._reject_times[0] < horizon:
+            self._reject_times.popleft()
+        self._reject_times.append(now)
+        if len(self._reject_times) >= self.p.reject_latch_n:
+            self._latched = True
+            self._latch_reason = (f"reject latch: {len(self._reject_times)} reject-rate pauses "
+                                  f"in {_span(self.p.reject_latch_window_s)}; manual reset")
 
     def pause(self, now: float, secs: float, reason: str) -> bool:
         """Extend the pause if this one ends later. True when it did."""
@@ -87,7 +123,8 @@ class Risk:
         `postonly=True` marks a post-only crossing reject: a routine event when the book moves,
         so it is counted on its own, against `postonly_reject_rate_max`, and never toward the
         genuine error rate (`reject_rate_max`). Both rates use every order sent in the minute
-        as the denominator."""
+        as the denominator. Only genuine reject-rate pauses count toward the latch; a post-only
+        pause never latches. Trips while a reject pause is still running are one pause."""
         kind = "ok" if ok else ("postonly" if postonly else "error")
         self.orders.append((now, kind))
         self._prune(now)
@@ -96,8 +133,11 @@ class Risk:
             return None
         bad = sum(1 for _, k in self.orders if k == "error")
         if bad / n > self.p.reject_rate_max:
+            if now >= self._reject_until:
+                self._reject_pause_started(now)
+            self._reject_until = max(self._reject_until, now + self.p.reject_pause_s)
             self.pause(now, self.p.reject_pause_s, f"reject rate {bad}/{n}")
-            return self.pause_reason
+            return self._latch_reason if self._latched else self.pause_reason
         pc = sum(1 for _, k in self.orders if k == "postonly")
         if (pc / n > self.p.postonly_reject_rate_max
                 and self.pause(now, self.p.postonly_reject_pause_s, f"post-only rejects {pc}/{n}")):
@@ -141,6 +181,53 @@ class Risk:
             return False
         limit = self.p.spot_shock_sigma * sigma_bp * math.sqrt(self.p.spot_shock_window_s)
         return abs(move_bp) > limit
+
+
+class ToxicityPull:
+    """No-quote rule on the 1 s Coinbase spot move (plan E7, audit P5).
+
+    `observe` is called once a second with the move (bp, None if unknown) and keeps |move|
+    for `toxicity_window_s`. `reason` pulls when the current |move| is strictly above the
+    nearest-rank `toxicity_pull_pctile` quantile of the held sample, and only once
+    `toxicity_min_obs` samples are held. The quantile is cached per whole second, so the sort
+    runs at most once a second and a decision costs O(1) otherwise."""
+
+    def __init__(self, p: LiveParams) -> None:
+        self.p = p
+        self._moves: deque[tuple[float, float]] = deque()   # (t, |move_bp|), oldest first
+        self._cut_key: int | None = None
+        self._cut = 0.0
+
+    def observe(self, now: float, move_bp: float | None) -> None:
+        if move_bp is None:
+            return
+        self._moves.append((now, abs(move_bp)))
+        self._prune(now)
+
+    def _prune(self, now: float) -> None:
+        horizon = now - self.p.toxicity_window_s
+        while self._moves and self._moves[0][0] < horizon:
+            self._moves.popleft()
+
+    def _quantile(self, now: float) -> float:
+        if self._cut_key != int(now):
+            vals = sorted(v for _, v in self._moves)
+            k = max(0, math.ceil(self.p.toxicity_pull_pctile * len(vals) - 1e-9) - 1)
+            self._cut, self._cut_key = vals[k], int(now)
+        return self._cut
+
+    def reason(self, now: float, move_bp: float | None) -> str | None:
+        if not self.p.toxicity_pull or move_bp is None:
+            return None
+        self._prune(now)
+        if len(self._moves) < max(1, self.p.toxicity_min_obs):
+            return None
+        cut = self._quantile(now)
+        size = abs(move_bp)
+        if size <= cut:
+            return None
+        return (f"toxicity pull: 1 s spot move {size:.2f} bp above "
+                f"p{self.p.toxicity_pull_pctile * 100:g} {cut:.2f} bp")
 
 
 @dataclass

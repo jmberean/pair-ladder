@@ -6,7 +6,8 @@ Every key lives in config/live_us.toml [live]; `from_config` rejects unknown key
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
+from datetime import datetime
 
 from strategy.live.calendar import Schedule
 
@@ -130,6 +131,38 @@ class LiveParams:
     gtd_s: float = 10.0
     gtd_refresh_s: float = 3.0
     gtd_check_ahead_s: float = 5.0      # expiry of the check's far bid
+    # pre-pilot audit (docs/results/pre_pilot_audit.md) ------------------------------------
+    # B6: no quote rests unless it is a dead-man order; in-loop reads have deadlines
+    require_gtd: bool = True            # quote only after good-till-date passed its wire check
+    reconcile_deadline_s: float = 3.0   # an in-loop reconcile past this is abandoned (quotes held)
+    read_deadline_s: float = 1.5        # K lookup, settlements, cancel verification
+    tick_stall_s: float = 1.0           # a tick longer than this logs a stall and cancels all
+    # B1: a cancel is verified by an order lookup; a refused cancel is resent no sooner than this
+    cancel_retry_s: float = 1.0
+    # M7: order reconcile cadence while the private socket is down (B3 uses it as a trigger)
+    private_down_reconcile_s: float = 1.0
+    # B5: propagate spot moves between book frames into p_fair (the backtest's plan_mid)
+    spot_cancel_first: bool = True
+    # M3: the late zone for staleness and nowcast rules starts this long before the end
+    late_window_s: float = 120.0
+    # M5: kill switch 6 "manual on repeat": this many genuine-reject pauses within the window latch
+    reject_latch_n: int = 3
+    reject_latch_window_s: float = 3600.0
+    # M6: kill switch 7 compares this quantile of create and cancel acks (plan: p99 vs baseline)
+    ack_quantile: float = 0.95
+    # 3.3: classify on the wire whether currentBalance holds back resting bids
+    balance_reserves_classify: bool = True
+    # P5 (E7): pull quotes while the 1 s Coinbase move is in its top decile. Off by default
+    toxicity_pull: bool = False
+    toxicity_pull_pctile: float = 0.9
+    toxicity_window_s: float = 1800.0   # rolling sample of |1 s spot move| for the percentile
+    toxicity_min_obs: int = 300         # samples before the rule may pull
+    # M4: the API taker rebate ends here (UTC); `pl us-live` refuses to start after it unless
+    # taker_rebate is set to 0 (or this date is moved after checking the fees page)
+    taker_rebate_end: str = "2027-01-01T05:00:00Z"
+    # A/B by window parity (audit section 4): odd windows (window start // horizon) use these
+    # overrides, even windows the base values. Only keys in AB_KEYS are allowed.
+    ab: tuple[tuple[str, object], ...] = ()
 
     def __post_init__(self) -> None:
         if self.vol_model not in ("ewma", "har5"):
@@ -153,6 +186,22 @@ class LiveParams:
         if self.feed_reset_s < 0 or self.l_d_usd <= 0 or self.l_w_usd <= 0:
             raise ValueError("feed_reset_s must be >= 0; l_w_usd and l_d_usd must be > 0")
         Schedule.from_params(self)      # raises on a bad zone, time or macro event
+        if min(self.reconcile_deadline_s, self.read_deadline_s, self.tick_stall_s,
+               self.cancel_retry_s, self.private_down_reconcile_s, self.late_window_s) <= 0:
+            raise ValueError("deadlines, stall, retry and window seconds must be > 0")
+        if not 0.5 <= self.ack_quantile < 1.0 or not 0.5 <= self.toxicity_pull_pctile < 1.0:
+            raise ValueError("ack_quantile and toxicity_pull_pctile must be in [0.5, 1)")
+        if self.reject_latch_n < 1:
+            raise ValueError("reject_latch_n must be >= 1")
+        datetime.fromisoformat(self.taker_rebate_end.replace("Z", "+00:00"))
+        ab = self.ab.items() if isinstance(self.ab, dict) else self.ab
+        ab = tuple(sorted((str(k), v) for k, v in ab))
+        bad = [k for k, _ in ab if k not in AB_KEYS]
+        if bad:
+            raise ValueError(f"[live.ab] keys not allowed: {bad}; allowed: {sorted(AB_KEYS)}")
+        object.__setattr__(self, "ab", ab)
+        if ab:
+            replace(self, ab=(), **dict(ab))   # the B arm must validate too
 
     @classmethod
     def from_config(cls, cfg: dict) -> LiveParams:
@@ -167,3 +216,27 @@ class LiveParams:
     def tau_gap_s(self) -> float:
         gap = self.our_reaction_p95_s - (self.competitor_reaction_s + self.venue_taker_delay_s)
         return max(0.0, gap) + self.tau_floor_s
+
+    @property
+    def horizon_s(self) -> int:
+        """Window length in seconds from `horizon` ("5m" -> 300, "1h" -> 3600)."""
+        n, unit = int(self.horizon[:-1]), self.horizon[-1]
+        return n * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+
+    def arm(self, window_start: float) -> tuple[str, LiveParams]:
+        """The A/B arm of a window and its parameters: "B" (base plus `ab` overrides) on odd
+        windows when `ab` is set, else "A" (this object)."""
+        if self.ab and int(window_start) // self.horizon_s % 2 == 1:
+            return "B", replace(self, **dict(self.ab))
+        return "A", self
+
+    def rebate_active(self, now: float) -> bool:
+        """False once `taker_rebate_end` has passed (M4)."""
+        end = datetime.fromisoformat(self.taker_rebate_end.replace("Z", "+00:00"))
+        return now < end.timestamp()
+
+
+# Parameters an A/B arm may override: quoting behaviour only, never a limit or a switch.
+AB_KEYS = frozenset({"gtd_s", "gtd_refresh_s", "toxicity_pull", "toxicity_pull_pctile",
+                     "exit_min_qty", "exit_buffer", "c0", "theta", "spot_cancel_first",
+                     "min_requote_ms"})

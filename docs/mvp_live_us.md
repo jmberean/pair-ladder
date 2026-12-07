@@ -85,8 +85,9 @@ budget bounds the session's loss without tracking cost basis.
   `pl us-live` quotes good-till-date orders 10 s ahead (`goodTillTime`, sent as RFC 3339
   UTC; the v1 request schema says only "string", and v2 takes `expiration_time_ms`).
   Each is replaced 3 s before it lapses, so a crash or network loss leaves a quote
-  resting at most about 10 s. This applies once the run's on-the-wire check has seen
-  the venue expire one; if the check fails, quotes are GTC. Minimum expiry: not
+  resting at most about 10 s. With `[live] require_gtd = true` (default), quoting begins
+  only once the run's on-the-wire check has seen the venue expire one; if the GTD check fails
+  or the venue rejects GTD mid-run, quoting stops rather than falling back to GTC. Minimum expiry: not
   documented. An order that leaves the book without our cancel is looked up, and only
   its `cumQuantity` counts as a fill. Expiries and venue cancels, as in a halt, are
   not fills.
@@ -154,5 +155,6 @@ budget bounds the session's loss without tracking cost basis.
   Polymarket Exchange (docs "Trader Guide": Private Key JWT, gRPC market data and
   order streaming, trade search, drop copy). Onboarding terms are unread. The fastest
   makers are likely on the direct tier.
-- `POST /v1/orders` should carry an `Idempotency-Key` header per the docs; the client
-  doesn't send one yet. Creates are never retried, so it matters only for a manual retry.
+- `POST /v1/orders` and `POST /v1/order/{id}/modify` (`UsClient.create()` and `modify()`)
+  now send a fresh `uuid4` `Idempotency-Key` header per logical call (never logged or
+  recorded). Creates and modifies are still never retried (`retry=False`).

@@ -18,7 +18,7 @@ requests_per_second = 10.0
 max_concurrency = 4
 timeout_s = 10.0
 max_retries = 3            # GETs and cancels only; creates and modifies are never retried
-user_agent = "pair-ladder/0.1 (research)"
+user_agent = "client/1.0"
 # Price sent with BUY_SHORT/SELL_SHORT: "yes" (Up price) or "no" (1 - Up price).
 # The docs contradict each other (overviews: always the YES price; v1 "Buy NO" example: the
 # NO price). While "unverified", `pl us-live` checks it on the wire at its first open
@@ -91,7 +91,7 @@ clock_server = "time.apple.com"
 
 # Daily Time & Sales (`pl us-tns`): every fill, no side. Public; see recorder/tns.py.
 [tns]
-user_agent = "pair-ladder/0.1 (research)"
+user_agent = "client/1.0"
 
 # Polymarket US census (`pl us-census`). Buckets, bootstrap and the E2 rule come from
 # config/research.toml [census]. Fee programs that market metadata does not show are
@@ -140,18 +140,38 @@ losing_windows = 6            # in a row: pause 1 h
 spot_shock_sigma = 4.0        # 5 s move above 4 sigma: cancel all
 api_taker_theta = 0.0695
 taker_rebate = 0.70           # API taker rebate, to Dec 31, 2026
+taker_rebate_end = "2027-01-01T05:00:00Z"   # `pl us-live` refuses to start after this with a rebate set (M4)
+ack_quantile = 0.95           # #7 compares this quantile of create and cancel acks (M6)
+reject_latch_n = 3            # #6: this many reject-rate pauses within an hour latch (M5)
+reject_latch_window_s = 3600.0
+late_window_s = 120.0         # late zone for staleness and nowcast rules (M3)
+# Toxicity pull (audit P5, E7 cb_spot_vol_1s): pull quotes while the 1 s Coinbase move is in
+# its top decile. Off: the pilot is volume-starved; test it as an A/B arm first.
+toxicity_pull = false
+toxicity_pull_pctile = 0.9
 # Dead-man quotes (plan 7.7): every quote is good-till-date this far ahead and replaced
 # gtd_refresh_s before it lapses, so a crash leaves nothing resting for long. Checked on
-# the wire at the first open window of each run; if the check fails, quotes are GTC.
+# the wire at the first open window of each run. With require_gtd (audit B6) nothing is
+# quoted until that check passes: quotes never fall back to good-till-cancel.
 gtd_s = 10.0
 gtd_refresh_s = 3.0
+require_gtd = true
+# In-loop venue reads have deadlines (audit B6): a slow venue holds quotes instead of
+# blocking the loop with quotes resting. A tick longer than tick_stall_s cancels all.
+reconcile_deadline_s = 3.0
+read_deadline_s = 1.5
+tick_stall_s = 1.0
+cancel_retry_s = 1.0           # a refused cancel is resent only after a lookup shows it open (B1)
+private_down_reconcile_s = 1.0 # order reconcile cadence while the private socket is down (M7)
+spot_cancel_first = true       # p_fair = mid shifted by the model's spot move since that book (B5)
 
 # Exits (plan 7.5). A taker exit must beat the hold value by the fee plus exit_buffer, on a
 # position of at least exit_min_qty, from a venue book no older than exit_book_max_age_s
 # behind the fair value's input. Starting values, untuned: re-measure f_exit (target 10% or
 # less) on the backtester before trusting them.
 exit_buffer = 0.01             # price units beyond the fee (1c)
-exit_min_qty = 3.0             # no aggressive exit below this many contracts (forced still fires)
+exit_min_qty = 5.0             # no aggressive exit below this many contracts (forced still fires).
+                               # 5 per the $10 exit sweep (audit P6): f_exit 0%, best net
 exit_fee_unrebated = false     # true: threshold on the full taker fee, not the rebated one
 exit_book_max_age_s = 0.5
 
@@ -179,6 +199,7 @@ clock_server = "time.apple.com"
 balance_tol_usd = 0.02         # #11: unexplained cash tolerance (plus the rebate uncertainty)
 balance_lag_s = 180.0          # a flow not yet on the venue's balance may lag this long
 balance_reserves_resting = false   # VERIFY: does currentBalance hold back resting bids?
+balance_reserves_classify = true   # settle it on the first quiet reconcile with a resting bid (audit 3.3)
 # Post-only crossing rejects are counted apart from genuine errors (their own breaker).
 # The regex matches the venue's reject text; VERIFY it on the wire (none recorded yet).
 postonly_reject_re = "cross|participat|post.?only"
@@ -188,13 +209,31 @@ postonly_reject_pause_s = 60.0
 # Calendar blackouts (plan 7.6, 7.7). Maintenance is Thursday 06:00 to 08:00 New York time;
 # quoting stops and everything is cancelled maintenance_lead_s before it. macro_events are
 # ISO datetimes of the 8:30 ET releases (CPI, NFP) and 2:00 PM ET FOMC decisions: quoting
-# stops macro_blackout_s either side of each. Naive values are New York time. Empty until the
-# dates are entered. A missing next window pauses the product next_window_lead_s before the end.
+# stops macro_blackout_s either side of each. Naive values are New York time. A missing next
+# window pauses the product next_window_lead_s before the end.
 calendar_tz = "America/New_York"
 maintenance_weekday = 3
 maintenance_start = "06:00"
 maintenance_end = "08:00"
 maintenance_lead_s = 600.0
-macro_events = []
+# Entered Dec 6, 2026 from federalreserve.gov/monetarypolicy/fomccalendars.htm and the BLS
+# release calendars (bls.gov/schedule); recheck monthly (dates move, e.g. in a funding lapse).
+macro_events = [
+  "2026-12-09T14:00",   # FOMC decision
+  "2026-12-10T08:30",   # CPI (Nov)
+  "2027-01-08T08:30",   # Employment Situation (Dec)
+  "2027-01-13T08:30",   # CPI (Dec)
+  "2027-01-27T14:00",   # FOMC decision
+  "2027-02-05T08:30",   # Employment Situation (Jan)
+  "2027-02-11T08:30",   # CPI (Jan)
+]
 macro_blackout_s = 120.0
 next_window_lead_s = 60.0
+
+# A/B by window parity (audit section 4): odd windows use these overrides, even windows the
+# values above, so one pilot gives a paired comparison. Allowed keys: strategy/live/params.py
+# AB_KEYS. Arm B tests P3: longer dead-man orders keep queue priority (refreshes every 25 s
+# instead of every 7 s); the dead-man exposure rises from about 10 s to 30 s, inside the guard.
+[live.ab]
+gtd_s = 30.0
+gtd_refresh_s = 5.0

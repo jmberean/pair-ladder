@@ -38,9 +38,9 @@ def ledger_env(tmp_path: Path, monkeypatch):
     venue = FakeVenue(guard, clock)
     books = VenueBooks()
     ledger = Ledger(tmp_path / "ledger")
-    app = LiveApp(venue, guard, LiveParams(size=3.0), "unverified", EventLog(tmp_path / "ev"),
-                  FakeFeed(clock), books, FakeStream(), clock_probe=lambda: (0.0, 0.1),
-                  ledger=ledger)
+    app = LiveApp(venue, guard, LiveParams(size=3.0, require_gtd=False), "unverified",
+                  EventLog(tmp_path / "ev"), FakeFeed(clock), books, FakeStream(),
+                  clock_probe=lambda: (0.0, 0.1), ledger=ledger)
     asyncio.run(app.clock_check(clock[0]))
 
     async def sleep(dt):
@@ -209,6 +209,7 @@ def test_a_failed_ledger_write_halts_quoting_until_the_halt_is_reset(ledger_env,
 
 def test_a_ledger_cash_mismatch_is_an_event_and_does_not_halt(ledger_env):
     clock, venue, books, app, ledger = ledger_env
+    app.feed.level = app.k[SLUG] * (1 + 7e-4) if SLUG in app.k else 90000.0 * (1 + 7e-4)
     frame(books, clock)
     run(app, clock)                                   # anchors the cross-check
     assert app.snapshot()["ledger_cash_status"] == "anchored"

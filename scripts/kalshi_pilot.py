@@ -56,7 +56,7 @@ from config import loader  # noqa: E402
 
 API = "https://api.elections.kalshi.com/trade-api/v2"
 SERIES = "KXBTC15M"
-UA = {"User-Agent": "pair-ladder/0.1 (research)"}
+UA = {"User-Agent": "client/1.0"}
 MIN_GAP_S = 0.11  # one client stays under Kalshi's Basic read budget
 
 

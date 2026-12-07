@@ -453,26 +453,65 @@ class PrivateFeed:
     received (`on_frame(receive time, raw text)`), so the record holds the venue's bytes, not
     a re-encoding. Connection events go to `on_event`. A failure here never reaches the
     trading path: the app reads its fills from REST reconciliation as before.
+
+    The venue sends no heartbeat when nothing trades, so a quiet account looks silent for
+    long stretches. A protocol ping goes out every `ping_s` and a pong counts as liveness,
+    the same as a frame (M18). The socket is replaced only when neither arrives for
+    `stall_s`; a venue that never answers pings is still caught at `stall_s`.
     """
 
     def __init__(self, ws_base: str, signer: Signer, on_frame: Callable[[float, str], None],
                  on_event: Callable[[float, dict], None], *, stall_s: float = 60.0,
-                 max_backoff_s: float = 30.0) -> None:
+                 max_backoff_s: float = 30.0, ping_s: float = 20.0) -> None:
         self.url = ws_base + PRIVATE_PATH
         self.signer = signer
         self.on_frame, self.on_event = on_frame, on_event
         self.stall_s, self.max_backoff_s = stall_s, max_backoff_s
+        self.ping_s = ping_s
         self.frames = 0
+        self.pongs = 0
         self.connects = 0
         self.disconnects = 0
         self.last_error: str | None = None
         self.live = False
+        self._alive = 0.0   # monotonic time of the last frame or pong on this socket
 
     async def _subscribe(self, ws) -> None:
         for i, kind in enumerate(("SUBSCRIPTION_TYPE_ORDER", "SUBSCRIPTION_TYPE_POSITION",
                                   "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE")):
             await ws.send(json.dumps({"subscribe": {"requestId": f"pl-rec-{i}",
                                                     "subscriptionType": kind}}))
+
+    async def _keepalive(self, ws) -> None:
+        """A ping every `ping_s`; each pong is liveness. A pong that never comes is left to
+        the stall timer in `_read`, which replaces the socket."""
+        while True:
+            await asyncio.sleep(self.ping_s)
+            pong = await ws.ping()
+            await pong
+            self.pongs += 1
+            self._alive = time.monotonic()
+
+    async def _read(self, ws) -> None:
+        """Hand over frames until the socket fails (raises) or is silent for `stall_s`."""
+        keep = asyncio.create_task(self._keepalive(ws))
+        try:
+            while True:
+                left = self.stall_s - (time.monotonic() - self._alive)
+                if left <= 0:
+                    raise Stalled(f"no frame or pong for {self.stall_s:g} s")
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), left)
+                except TimeoutError:
+                    continue          # re-check: a pong may have arrived meanwhile
+                self._alive = time.monotonic()
+                self.frames += 1
+                _deliver(self.on_frame, time.time(),
+                         raw if isinstance(raw, str) else raw.decode("utf-8", "replace"))
+        finally:
+            keep.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await keep
 
     async def run(self) -> None:
         """Run until cancelled; reconnect with backoff after any failure or silence."""
@@ -482,18 +521,17 @@ class PrivateFeed:
             reason = "closed"
             try:
                 headers = self.signer.headers("GET", PRIVATE_PATH)
+                # The library's keepalive is off: its pongs are not visible to us, and the
+                # pings in `_keepalive` are the liveness signal.
                 async with connect(self.url, additional_headers=headers, open_timeout=10,
-                                   max_size=2**23) as ws:
+                                   max_size=2**23, ping_interval=None) as ws:
                     await self._subscribe(ws)
                     self.connects += 1
                     self.live = True
+                    self._alive = time.monotonic()
                     _deliver(self.on_event, time.time(),
                              {"event": "connected", "connects": self.connects})
-                    while True:
-                        raw = await asyncio.wait_for(ws.recv(), self.stall_s)
-                        self.frames += 1
-                        _deliver(self.on_frame, time.time(),
-                                 raw if isinstance(raw, str) else raw.decode("utf-8", "replace"))
+                    await self._read(ws)
             except asyncio.CancelledError:
                 self.live = False
                 raise

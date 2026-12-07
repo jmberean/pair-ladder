@@ -57,8 +57,8 @@ def no_quote_reason(p: LiveParams, *, now: float, start: float, end: float, p_fa
     near_50 = p.late_zone_lo < p_fair < p.late_zone_hi
     if left < p.late_zone_s and near_50:
         return "late zone"
-    if not nowcast_ok and left < 120 and near_50:
-        return "nowcast off near 50c, last 120 s"
+    if not nowcast_ok and left < p.late_window_s and near_50:
+        return f"nowcast off near 50c, last {p.late_window_s:g} s"
     if mid is None:
         return "one-sided book"
     if not p.min_abs_moneyness <= abs(mid - 0.5) <= p.max_abs_moneyness:
