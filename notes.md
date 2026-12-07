@@ -166,6 +166,13 @@ fixed), K11 three times (short margin, then venue netting twice; both fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-07 · Fat tails don't show in settled windows: keep Phi.** A Student-t link
+  p = F_t(z / c; nu) against Phi(c z), leave-one-day-out on 54,307 samples (4,293 BTC 5m windows,
+  Nov 21 to Dec 6): t-link 0.00013 nats better, 95% window-clustered interval [-0.00043,
+  +0.00010]; fitted nu ~13 (10.6 to 18.3 across folds). Gemini's round 6 Student-t correction
+  is not supported. Side finding: the best normal scale is c = 1.06 (z slightly too wide, live
+  p slightly too flat), worth ~0.0002 nats; not applied. `scripts/fit_t_link.py`, `model/t_link.py`
+
 - **2026-12-07 · Run-level intervals are now cluster-t, not a pairs bootstrap** (`kpi.ratio_ci`,
   `census.stats.cluster_t_ratio`; round 6). With 3 to 15 windows the bootstrap under-covered
   (3 windows of +1, +2, +3 gave about [+1, +3] against the t interval [-0.5, +4.5]). Reports

@@ -150,3 +150,7 @@ examples checked numerically before acting.
 | 7 Ratio estimator optimistic when busy windows are worse | error | **accept as caution** | Wait for 30+ windows before trusting ratio point estimates |
 | 7 Kill rule error rates (~9 to 17% false stop, ~17% false continue at -1c) | improvement | **accept** | Hedge the 5 s markout or use a two-stage rule |
 | 8 Pause calibration by marginal markout, vol-normalized thresholds | improvement | **accept (later)** | Needs ~300 to 400 simulated fills on tape |
+
+Round 6 follow-up: the Student-t link was fitted and tested out of sample (`scripts/fit_t_link.py`):
+no evidence it helps (0.00013 nats, interval crosses zero, nu ~13). The small-sample cluster-t
+interval is in the run reports (`kpi.ratio_ci`). Skew and exits use gamma p(1 - p).
