@@ -2378,3 +2378,25 @@ def test_late_budget_blocks_adding_bid_in_decide(tmp_path, monkeypatch):
     late = app._decide(w, clock[0])
     assert late.reason is not None and "late terminal sd" in late.reason, late.reason
     assert "bid" not in {x.side for x in late.wants}
+
+
+def test_exit_manager_keeps_flat_gamma_late(tmp_path, monkeypatch):
+    """The late gamma ramp is for quotes only: `_exit` values the hold with the flat inv_gamma,
+    so a late window does not fire taker exits the calibration never fires (council review,
+    2026-12-08)."""
+    import strategy.live.app as app_mod
+    clock, books, app = _decide_env(tmp_path, monkeypatch, inv_gamma=0.02,
+                                    late_inv_start_s=180.0, late_gamma_mult=4.0)
+    seen = []
+    real = app_mod.exit_decision
+
+    def spy(*a, **kw):
+        seen.append(kw.get("gamma"))
+        return real(*a, **kw)
+    monkeypatch.setattr(app_mod, "exit_decision", spy)
+    w = app.window
+    app.q[SLUG] = 5.0
+    clock[0] = w.end - 70.0                     # deep in the ramp: quotes use ~0.08
+    frame(books, clock)
+    app._decide(w, clock[0])
+    assert seen and all(g == pytest.approx(0.02) for g in seen)

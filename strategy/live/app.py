@@ -1960,7 +1960,11 @@ class LiveApp:
             q, p_fair, h, p.q_max, book.best_excluding("bid", own["bid"]),
             book.best_excluding("ask", own["ask"]), self._taker_theta(), p.taker_rebate,
             buffer=p.exit_buffer, min_qty=p.exit_min_qty, fee_unrebated=p.exit_fee_unrebated,
-            book_age_s=age, max_book_age_s=p.exit_book_max_age_s, gamma=gamma_eff(p, left))
+            book_age_s=age, max_book_age_s=p.exit_book_max_age_s,
+            # Flat inv_gamma, not the late ramp: the 4x late gamma made exit_decision fire taker
+            # exits at q >= 5 that the exit_min_qty / exit_buffer calibration never fires
+            # (council review of 0b160eb, Claude + agy, 2026-12-08). `left` is kept for later.
+            gamma=p.inv_gamma)
 
     def _own(self, slug: str) -> dict[str, dict[float, float]]:
         own: dict[str, dict[float, float]] = {"bid": {}, "ask": {}}

@@ -70,7 +70,6 @@ from strategy.live.fair import fair, propagate, spot_propagated_mid
 from strategy.live.params import LiveParams
 from strategy.live.quoter import (
     Want,
-    gamma_eff,
     half_spread,
     keep_resting,
     no_quote_reason,
@@ -860,7 +859,7 @@ def simulate_window(
                 fee_unrebated=p.exit_fee_unrebated,
                 book_age_s=book_age,
                 max_book_age_s=p.exit_book_max_age_s,
-                gamma=gamma_eff(p, float(window_end) - now),
+                gamma=p.inv_gamma,                 # flat, as live `_exit` (council 2026-12-08)
             )
 
         if ext is not None and (active_exit is None or active_exit.done):
