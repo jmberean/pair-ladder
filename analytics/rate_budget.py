@@ -29,6 +29,7 @@ import math
 import time
 import zlib
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1519,13 +1520,12 @@ class RawWsAuditReport:
     stall_summary_by_product: dict[str, dict[str, Any]]
 
 
-def _iter_raw_ws_records(
-    files: list[Path],
-) -> tuple[list[dict[str, Any]], int, list[str]]:
-    """Stream JSON records from .jsonl.gz files, handling truncated gzip tails safely."""
-    records: list[dict[str, Any]] = []
-    corrupt = 0
-    truncated: list[str] = []
+def _stream_raw_ws_records(files: list[Path], tally: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Yield JSON records from .jsonl.gz files one at a time, handling truncated gzip tails
+    safely. `tally` collects "corrupt" (a count) and "truncated" (file names). A day of the
+    four-coin, four-horizon recorder does not fit in memory as a list (Dec 8: 85 GB)."""
+    tally.setdefault("corrupt", 0)
+    tally.setdefault("truncated", [])
     for f in files:
         try:
             with gzip.open(f, "rt", encoding="utf-8", errors="replace") as fh:
@@ -1534,12 +1534,22 @@ def _iter_raw_ws_records(
                     if not s:
                         continue
                     try:
-                        records.append(json.loads(s))
+                        rec = json.loads(s)
                     except json.JSONDecodeError:
-                        corrupt += 1
+                        tally["corrupt"] += 1
+                        continue
+                    yield rec
         except (EOFError, OSError, zlib.error):
-            truncated.append(f.name)
-    return records, corrupt, truncated
+            tally["truncated"].append(f.name)
+
+
+def _iter_raw_ws_records(
+    files: list[Path],
+) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """All records as a list (small inputs and tests); `scan_raw_ws` streams instead."""
+    tally: dict[str, Any] = {}
+    records = list(_stream_raw_ws_records(files, tally))
+    return records, tally["corrupt"], tally["truncated"]
 
 
 def detect_book_stalls(
@@ -1673,7 +1683,7 @@ def _build_system_episode(eps: list[SlugStallEpisode]) -> SystemStallEpisode:
 
 
 def scan_raw_ws_records(
-    records: list[dict[str, Any]],
+    records: Iterable[dict[str, Any]],
     *,
     day: str = "",
     files_scanned: int = 0,
@@ -1709,7 +1719,9 @@ def scan_raw_ws_records(
     book_frames_total = 0
     trade_frames_total = 0
 
+    lines_parsed = 0
     for r in records:
+        lines_parsed += 1
         recv = r.get("recv_ms")
         if recv is None:
             continue
@@ -1824,7 +1836,7 @@ def scan_raw_ws_records(
     return RawWsAuditReport(
         day=day,
         files_scanned=files_scanned,
-        lines_parsed=len(records),
+        lines_parsed=lines_parsed,
         corrupt_lines_skipped=corrupt_lines_skipped,
         truncated_files=truncated_files or [],
         first_recv_utc=None if first_ms is None else _iso_utc(first_ms),
@@ -1864,15 +1876,16 @@ def scan_raw_ws(
     """Scan all `data/us/raw_ws/date=<day>/*.jsonl.gz` files cleanly."""
     raw_dir = Path(data_root) / "us" / "raw_ws" / f"date={day}"
     files = sorted(raw_dir.glob("*.jsonl.gz"))
-    records, corrupt, truncated = _iter_raw_ws_records(files)
-    return scan_raw_ws_records(
-        records,
+    tally: dict[str, Any] = {}
+    rep = scan_raw_ws_records(
+        _stream_raw_ws_records(files, tally),
         day=day,
         files_scanned=len(files),
-        corrupt_lines_skipped=corrupt,
-        truncated_files=truncated,
         stall_threshold_ms=stall_threshold_ms,
     )
+    rep.corrupt_lines_skipped = tally.get("corrupt", 0)
+    rep.truncated_files = tally.get("truncated", [])
+    return rep
 
 
 # ---------------------------------------------------------------------------

@@ -326,12 +326,12 @@ times (all fixed).
   restated as a power target (run until the window-clustered interval half-width is at most 0.3c,
   pass if the lower bound is above 0; plan section 12). Kill criterion 8 restated the same way (upper
   bound below 0 once the interval is tight), and `pilot_report.py` P5.net applies the new rule.
-- **2026-12-08 · Don't run `pl rate-budget` on a full recorded day: it grew to 85 GB.**
-  `scan_raw_ws_records` (`analytics/rate_budget.py`) keeps every frame's lags and per-slug events
-  in Python lists; with the recorder now on 4 coins x 4 horizons, Dec 8 drove it to 85 GB resident
-  and 39 GB of swap on a 24 GB Mac (killed at 32 min). Fix before reuse: stream the aggregates, or
-  filter to one product. Its cooldown sweep replays Dec 6 books, so it cannot answer W4-5 (ii)
-  for today's app anyway (measured on paper instead, below).
+- **2026-12-08 · ~~Don't run `pl rate-budget` on a full recorded day: it grew to 85 GB.~~ Fixed:
+  the raw scan now streams records (`_stream_raw_ws_records`); Dec 8 then ran in minutes.** It loaded
+  the whole day as a list first; with the recorder now on 4 coins x 4 horizons, Dec 8 drove it to 85 GB resident
+  and 39 GB of swap on a 24 GB Mac (killed at 32 min). Its cooldown sweep replays Dec 6 books, so it cannot answer W4-5 (ii)
+  for today's app directly; its worst-case sweep agrees with the paper check (500 ms: headroom 54 to
+  58%, no K8). Dec 8 raw stream: 52 recorder reconnects after 60 s with no frame (watch this).
 - **2026-12-08 · A 500 ms requote cooldown fits the 4 req/s budget (paper).** Paper
   `20261208T184424Z-31156` (500 ms) vs `20261208T180604Z-30171` (1500 ms), 8 min each: peak 4 vs 4
   requests in a second, minimum headroom 0.35 vs 0.17, deferred 1 vs 10, no K8 trips, two-sided

@@ -37,7 +37,7 @@ decision (not a code item: the user's or the plan's call) · rejected (the evide
 | W4-3 listing reads that change nothing | done | `app.py` NEW acks don't force; idle reads only as an orphan backstop | `test_w43_*` (3) |
 | W4-4 duplicate cancels | done | `app.py` `_act` keeps a cancel ack while a terminal frame stands | `test_w44_*` |
 | W4-5 (i) one-sided after a requote | done; `cooldown_skips` counted apart from `throttled` | `app.py` `_settle_acked` | `test_w44_*`, `test_w44_cooldown_skips_*` |
-| W4-5 (ii) `min_requote_ms` 500 | budget checked: fits under 4 req/s; run it as arm B of R2 (it is an AB key) | paper `20261208T184424Z-31156` (500 ms) vs `20261208T180604Z-30171` (1500 ms), 8 min each | see below |
+| W4-5 (ii) `min_requote_ms` 500 | budget checked twice (`pl rate-budget` sweep and paper): fits; run it as arm B of R2 (it is an AB key) | paper `20261208T184424Z-31156` (500 ms) vs `20261208T180604Z-30171` (1500 ms), 8 min each | see below |
 | W4-2 event-driven tick | **new**, built, off: `tick_floor_ms` (0 = the fixed 50 ms sleep) | `app.py` `_wait_next`; `VenueBooks.updated` | `test_live_speed_switches.py` |
 | W4-6 second side waits behind the first | **new**, built, off: `parallel_sides` (an A/B key); the guard check runs before each create's first await | `app.py` `_act` | `test_live_speed_switches.py` |
 
@@ -101,6 +101,14 @@ report asks (W3-6 row). Q3 (combined): not applicable.
   0 vs 78; no K8 trips in either; two-sided uptime 7.7% vs 5.9%. The budget is not the constraint.
   Caveat: one 8-minute run each in different market minutes, both quoting only ~8% of the time, so
   heavy-quoting load is not tested. Whether 500 ms is worth it (fills and 5 s markout) is the R2 A/B.
+- `pl rate-budget --date 2026-12-08` (audit step 3), after making its raw-stream scan stream
+  records (the list version reached 85 GB). Its cooldown sweep is synthetic (Dec 6 books, two
+  markets, cancel+new on every tick, venue budget 25 req/s): 500 ms keeps minimum headroom 58%
+  (mid) and 54% (fair, 44 Hz nowcast) with no deferred sends and no K8; 100 and 200 ms saturate
+  (headroom 0%, K8). Mean 4.2 to 5.4 req/s at 500 ms in that worst case, against our 4 req/s
+  self-cap; the paper run, closer to the live app on one market, peaked at 4 in a second without
+  K8. Both point the same way. Part C (Dec 8 raw stream, 3.87 M lines): 28 system-wide and 75
+  per-market book stalls of 1 s or more; 52 recorder reconnects after 60 s with no frame.
 - Live run `20261208T174421Z-27707` (first A/A, 8.4 min): stopped at -$4.02 by the user's new $3
   rule; see notes.md. Changes after it: `session_stop_usd = 3`, `l_w_usd` 5 to 3, BTC
   `stop_quoting_s` 5 to 60 (`scripts/r9_fill_pause_stop_replay.py`; a fill pause showed no gain).
