@@ -2400,3 +2400,28 @@ def test_exit_manager_keeps_flat_gamma_late(tmp_path, monkeypatch):
     frame(books, clock)
     app._decide(w, clock[0])
     assert seen and all(g == pytest.approx(0.02) for g in seen)
+
+
+def test_place_rechecks_the_maker_cutoff_at_send_time(tmp_path, monkeypatch):
+    """Drill: the decision is taken before the 60 s cutoff, then awaited reads carry the clock
+    past it. `_place` refuses the maker create; a risk exit still goes (council review,
+    2026-12-08)."""
+    from strategy.live.quoter import Want
+    clock, books, app = _decide_env(tmp_path, monkeypatch, stop_quoting_s=60.0)
+    app.g.sync(10.0, [], {})                    # as the first reconcile does
+    w = app.window
+    clock[0] = w.end - 59.5                     # past the cutoff by the time we send
+    n0 = len(app.c.created)
+    asyncio.run(app._place(w, Want("bid", 0.40, 1.0), 0.45))
+    assert len(app.c.created) == n0 and app.stats["cutoff_skips"] == 1
+    clock[0] = w.end - 61.0                     # before the cutoff: sent
+    asyncio.run(app._place(w, Want("bid", 0.40, 1.0), 0.45))
+    assert len(app.c.created) == n0 + 1
+
+
+def test_late_params_reject_non_finite():
+    from strategy.live.params import LiveParams
+    for kw in ({"late_inv_start_s": float("nan")}, {"late_inv_start_s": float("inf")},
+               {"late_gamma_mult": float("inf")}, {"late_gamma_mult": float("nan")}):
+        with pytest.raises(ValueError):
+            LiveParams(**kw)

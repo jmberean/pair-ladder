@@ -267,7 +267,7 @@ class LiveParams:
             raise ValueError(f"session_stop_usd must be >= 0, got {self.session_stop_usd}")
         if not math.isfinite(self.k11_auto_release_usd) or self.k11_auto_release_usd < 0:
             raise ValueError(f"k11_auto_release_usd must be >= 0, got {self.k11_auto_release_usd}")
-        if self.late_inv_start_s < 0:
+        if not math.isfinite(self.late_inv_start_s) or self.late_inv_start_s < 0:
             raise ValueError(f"late_inv_start_s must be >= 0, got {self.late_inv_start_s}")
         if self.late_inv_start_s > 0 and self.late_inv_start_s <= self.stop_quoting_s:
             raise ValueError("late_inv_start_s must exceed stop_quoting_s (or be 0 for off)")
@@ -275,7 +275,7 @@ class LiveParams:
             raise ValueError(f"late_v_floor_usd must be > 0, got {self.late_v_floor_usd}")
         if not (math.isfinite(self.late_v_start_usd) and self.late_v_start_usd >= 0):
             raise ValueError(f"late_v_start_usd must be >= 0, got {self.late_v_start_usd}")
-        if not self.late_gamma_mult >= 1.0:
+        if not (math.isfinite(self.late_gamma_mult) and self.late_gamma_mult >= 1.0):
             raise ValueError(f"late_gamma_mult must be >= 1, got {self.late_gamma_mult}")
         datetime.fromisoformat(self.taker_rebate_end.replace("Z", "+00:00"))
         sw = (self.nowcast_shadow_weights.items() if isinstance(self.nowcast_shadow_weights, dict)

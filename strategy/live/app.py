@@ -2098,6 +2098,14 @@ class LiveApp:
             return
         q = self.q.get(w.slug, 0.0)
         now = time.time()
+        # The maker cutoff is checked again at send time: the decision's clock is from the start
+        # of the tick, and awaited reconciles and cancels can carry it past the cutoff (council
+        # review, 2026-12-08). Risk exits are not makers and may still go.
+        if not exit and w.end - now < self.p.stop_quoting_s:
+            self.stats["cutoff_skips"] = self.stats.get("cutoff_skips", 0) + 1
+            self.log("order_skipped", side=want.side, price=want.price,
+                     why=f"past the maker cutoff ({w.end - now:.2f} s left)")
+            return
         good_till = now + self.p.gtd_s if self.gtd_on else None
         try:
             req = order_request(Quote(w.slug, want.side, want.price, want.qty), q, self.conv,
