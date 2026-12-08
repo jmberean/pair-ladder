@@ -154,9 +154,12 @@ parallel_sides = false        # W4-6: send both sides' creates together (an A/B 
 d_max_usd_per_bp = 1.0
 v_max_usd = 5.0
 # Late-window inventory ramp (council 2026-12-08, run 37863: residual inventory at the stop):
-# from 180 s before close the terminal-sd budget falls linearly to 0.60 and the skew rises to
-# inv_gamma x 4 by stop_quoting_s. 0 = off.
+# from 180 s before close the terminal-sd budget drops to $1.50 and falls linearly to $0.60 (about
+# |q| <= 1 at p 0.7) by stop_quoting_s; the skew rises to inv_gamma x 4. It blocks only adding
+# quotes. r10 replay (38 live windows, fills under the 60 s stop dropped): per-window sd 0.83 ->
+# 0.52, P(24 windows touch -$3) 25% -> 8%, mean -1.5c/window [-12, +12]. 0 = off.
 late_inv_start_s = 180.0
+late_v_start_usd = 1.50
 late_v_floor_usd = 0.60
 late_gamma_mult = 4.0
 l_w_usd = 3.0                 # worst-case loss per window: blocks the adding side; kill switch 14 stops the window.

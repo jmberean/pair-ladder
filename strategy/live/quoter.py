@@ -99,8 +99,16 @@ def gamma_eff(p: LiveParams, left_s: float | None) -> float:
 
 
 def v_max_eff(p: LiveParams, left_s: float | None) -> float:
+    """Terminal-sd budget: v_max_usd before the ramp; inside it, from late_v_start_usd (0 = start
+    at v_max_usd) falling linearly to late_v_floor_usd at stop_quoting_s. Never above v_max_usd.
+    Starting at v_max_usd made the ramp useless: v_max 5 is inert, so a linear fall from it still
+    allowed ~6 contracts at 120 s left (r10 replay, Dec 8)."""
+    if left_s is None or p.late_inv_start_s <= 0 or left_s > p.late_inv_start_s:
+        return p.v_max_usd
     f = late_ramp(p, left_s)
-    return p.v_max_usd + f * (min(p.late_v_floor_usd, p.v_max_usd) - p.v_max_usd)
+    v0 = min(p.late_v_start_usd, p.v_max_usd) if p.late_v_start_usd > 0 else p.v_max_usd
+    v1 = min(p.late_v_floor_usd, v0)
+    return v0 + f * (v1 - v0)
 
 
 def target_quotes(p: LiveParams, p_fair: float, h: float, q: float, book: Book,

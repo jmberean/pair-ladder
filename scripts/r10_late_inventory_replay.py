@@ -29,10 +29,12 @@ from strategy.live.params import LiveParams
 from strategy.live.quoter import v_max_eff
 
 MARGIN = 1.0 - 0.03            # LIMIT_PLACE_MARGIN: a new quote must clear the limit by 3%
-CONFIG = (180.0, 0.6)
+CONFIG = (180.0, 0.6, 1.5)
 GRID_START = (120.0, 180.0, 240.0)
 GRID_FLOOR = (0.5, 0.6, 0.8)
-STOP_S = 5.0                   # [live] stop_quoting_s in the repo config's BTC 5m run
+STOP_S = 60.0                  # [live] stop_quoting_s (config/live_us.toml, since Dec 8)
+# budget at the ramp start; 5 = v_max_usd, the linear-from-v_max form that blocked almost nothing
+GRID_VSTART = (5.0, 2.0, 1.5, 1.2)
 SEED = 20261208
 
 
@@ -60,8 +62,13 @@ def load(fills_dir: str) -> dict[tuple[str, str], list[dict]]:
         r = {**r, "settle_c": settle[fid],
              "outcome": float(round(r["price"] + sgn * settle[fid] / 100.0))}
         windows[(r["run"], r["slug"])].append(r)
-    for rows in windows.values():
+    for k in list(windows):
+        rows = [r for r in windows[k] if (r.get("t_to_close") or 0.0) >= STOP_S]
         rows.sort(key=lambda r: r["t"])
+        if rows:
+            windows[k] = rows
+        else:
+            del windows[k]
     return windows
 
 
@@ -108,8 +115,9 @@ def p_touch(mean: float, sd: float, n: int = 24, floor: float = -3.0, sims: int 
     return hit / sims
 
 
-def run_rule(windows, start: float, floor: float) -> dict:
-    params = LiveParams(stop_quoting_s=STOP_S, late_inv_start_s=start, late_v_floor_usd=floor)
+def run_rule(windows, start: float, floor: float, v_start: float) -> dict:
+    params = LiveParams(stop_quoting_s=STOP_S, late_inv_start_s=start, late_v_floor_usd=floor,
+                        late_v_start_usd=v_start)
     keys = sorted(windows)
     base = [replay(windows[k], None)[0] for k in keys]
     res = [replay(windows[k], params) for k in keys]
@@ -120,7 +128,7 @@ def run_rule(windows, start: float, floor: float) -> dict:
     sd_b = statistics.stdev(base) if len(base) > 1 else 0.0
     sd_r = statistics.stdev(rule) if len(rule) > 1 else 0.0
     return {
-        "start_s": start, "floor_usd": floor, "n_windows": len(keys),
+        "start_s": start, "floor_usd": floor, "v_start_usd": v_start, "n_windows": len(keys),
         "blocked_fills": len(blocked),
         "blocked_settle_c": (statistics.mean(
             r["settle_c"] for r in blocked) if blocked else None),
@@ -135,7 +143,8 @@ def run_rule(windows, start: float, floor: float) -> dict:
 
 def fmt(r: dict, mark: str = " ") -> str:
     bs = r["blocked_settle_c"]
-    return (f"{mark} start {r['start_s']:4.0f} floor {r['floor_usd']:.2f} | W {r['n_windows']:3d} "
+    return (f"{mark} start {r['start_s']:4.0f} vstart {r['v_start_usd']:.1f} "
+            f"floor {r['floor_usd']:.2f} | W {r['n_windows']:3d} "
             f"blocked {r['blocked_fills']:3d} settle "
             f"{'  n/a ' if bs is None else f'{bs:+6.2f}c'} | total ${r['base_total']:+7.2f} -> "
             f"${r['rule_total']:+7.2f} | mean ${r['base_mean']:+.4f} -> ${r['rule_mean']:+.4f}"
@@ -157,11 +166,13 @@ def main() -> None:
           "different quote would have got.")
     rows = []
     for start in GRID_START:
-        for floor in GRID_FLOOR:
-            r = run_rule(windows, start, floor)
-            rows.append(r)
-            print(fmt(r, "*" if (start, floor) == CONFIG else " "))
-    print("* = the config values (180, 0.6). Baseline is the same fills with no rule.")
+        for v_start in GRID_VSTART:
+            for floor in GRID_FLOOR:
+                r = run_rule(windows, start, floor, v_start)
+                rows.append(r)
+                print(fmt(r, "*" if (start, floor, v_start) == CONFIG else " "))
+    print(f"* = the config values {CONFIG} (start s, floor $, start budget $). Baseline is the "
+          f"same fills with no rule; fills under the {STOP_S:g} s stop are dropped from both.")
     if args.json:
         with open(args.json, "w") as fh:
             json.dump({"fills_dir": args.fills_dir, "rows": rows}, fh, indent=2)

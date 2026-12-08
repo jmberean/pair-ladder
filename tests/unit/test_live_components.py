@@ -519,3 +519,30 @@ def test_late_params_validation():
     with pytest.raises(ValueError, match="late_gamma_mult"):
         LiveParams(late_gamma_mult=0.5)
     LiveParams(late_inv_start_s=180.0)
+
+
+PLS = LiveParams(inv_gamma=0.02, stop_quoting_s=60.0, late_inv_start_s=180.0,
+                 late_v_start_usd=1.5, late_v_floor_usd=0.60, late_gamma_mult=4.0)
+
+
+def test_v_max_eff_starts_from_late_v_start():
+    assert v_max_eff(PLS, 300.0) == pytest.approx(5.0)        # before the ramp: v_max_usd
+    assert v_max_eff(PLS, 180.0) == pytest.approx(1.5)        # steps to the start budget
+    assert v_max_eff(PLS, 120.0) == pytest.approx(1.05)       # halfway to the floor
+    assert v_max_eff(PLS, 60.0) == pytest.approx(0.60)
+    assert v_max_eff(PLS, None) == pytest.approx(5.0)
+    # a start budget above v_max_usd never raises it
+    assert v_max_eff(LiveParams(v_max_usd=1.0, stop_quoting_s=60.0, late_inv_start_s=180.0,
+                                late_v_start_usd=3.0), 180.0) == pytest.approx(1.0)
+    with pytest.raises(ValueError, match="late_v_start_usd"):
+        LiveParams(late_v_start_usd=-1.0)
+
+
+def test_late_budget_on_the_2000_window_bids():
+    """Run 37863, 20:00: the adding bids at 128 s (q 1 -> 2, p ~0.69) and 122 s (q 2 -> 3,
+    p ~0.65). With the config ramp the first is allowed and the second blocked."""
+    r = Risk(PLS)
+    assert "bid" not in r.blocked_sides(1.0, 0.69, 1.0, size=1.0, left_s=128.0)
+    out = r.blocked_sides(2.0, 0.65, 1.0, size=1.0, left_s=122.0)
+    assert "late terminal sd" in out["bid"]
+    assert "ask" not in r.blocked_sides(3.0, 0.65, 1.0, size=1.0, left_s=122.0)
