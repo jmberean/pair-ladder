@@ -147,6 +147,10 @@ class LiveParams:
     # W2-11 (2026-12-08, user decision): kill switch 11 clears itself once the cash gap has stayed
     # within this many USD for `balance_lag_s`. K9 (position) stays latched. 0 disables it.
     k11_auto_release_usd: float = 0.10
+    # Stop the run once its settled window P&L reaches minus this, USD (2026-12-08, user rule for
+    # the pilot: stop at a $3 loss). Orders are cancelled; a position is left to settle, never
+    # flattened. 0: off.
+    session_stop_usd: float = 0.0
     # calendar (7.6, 7.7): maintenance, macro releases, missing next window
     calendar_tz: str = "America/New_York"
     maintenance_weekday: int = 3        # Thursday
@@ -252,6 +256,8 @@ class LiveParams:
             raise ValueError("ack_quantile and toxicity_pull_pctile must be in [0.5, 1)")
         if self.reject_latch_n < 1:
             raise ValueError("reject_latch_n must be >= 1")
+        if not math.isfinite(self.session_stop_usd) or self.session_stop_usd < 0:
+            raise ValueError(f"session_stop_usd must be >= 0, got {self.session_stop_usd}")
         if not math.isfinite(self.k11_auto_release_usd) or self.k11_auto_release_usd < 0:
             raise ValueError(f"k11_auto_release_usd must be >= 0, got {self.k11_auto_release_usd}")
         datetime.fromisoformat(self.taker_rebate_end.replace("Z", "+00:00"))

@@ -152,13 +152,14 @@ Updated after every run from its `report.txt` (`scripts/collect_run.py`). The fi
 the running total for live; the run tables keep one row per run, newest first. Gate
 thresholds are in `scripts/pilot_report.py`; at pilot sizes most read `insufficient-n`.
 
-**Live totals (as of 2026-12-08, 13 runs):** 322 fills (2 K9 ghosts on Dec 8 excluded), venue cash
-$38.7144 (+$3.70 since the first run's $35.0136), app = ledger = venue on the last run, 0 rejects, 0
+**Live totals (as of 2026-12-08, 14 runs):** 345 fills (2 K9 ghosts on Dec 8 excluded), venue cash
+$34.6944 (-$0.32 since the first run's $35.0136; -$4.02 in run 27707), app = ledger = venue on the last run, 0 rejects, 0
 429s since the rate fix. Halts: K9 twice (cancel-all bug; REST positions lag, both fixed), K11 five
 times (all fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261208T174421Z-27707` | round 8 merged (A/A, own K, seeding) | 8.4 | 141 | 23 | - | - | - | - | -$4.02 venue (38.71 to 34.69) | kill file under the user's new $3 loss rule; 17:45 window -$3.59 (15 fills: long 5 at 0.82 to 0.86 in 40 s as Up slid from 0.90, index crossed K with 30 s left, Down won), 17:50 -$0.43 flat; no K9/K11, no mismatches; vol seeded (48 s old); K source ours from 17:50 (diff +0.32 bp); median s_e under 0.5 0% of rows vs composite 86% |
 | `20261208T150030Z-85164` | reconcile fix (first live), dirty | 10 | 160 | 18 | 23% | - | 64 / 82 | 1.09 avg | +$0.53 app = ledger = venue | paused by operator at 15:09, STOP after the 15:05 window settled flat (no taker); 4 k3_nowcast trips, no K9/K11; requests: 2 order lookups and 35 positions reads (81211: 336 and 233), limiter wait p50 0.3 ms (was 181); markouts 5 s +0.1c, 30 s -4.3c, settle +2.9c (2 windows, too few) |
 | `20261208T052827Z-81211` | same as 77893 (reconcile fix not yet in) | 27 | 207 | 63 | 21% | - | 61 / 82 | 1.07 avg | +$1.63 venue = ledger (app +$2.14 omits 05:50, short 3 at the stop, Up won: about -$0.51) | dashboard stop, flat; FLATTEN found nothing to close; 12 k1_feed and 6 k3_nowcast trips, no K9/K11; markouts 5 s -0.7c, 30 s +1.6c, settle +3.7c (5 windows, all intervals span 0) |
 | `20261208T045750Z-77893` | carryover fix, trend guard A/B | 26 | 196 | 48 | 18% | 1.5 s | 64 / 84 | 1.06 avg, 3.5 peak | +$0.88 (app = ledger = venue) | dashboard stop, flat; carryover booked 04:05 and 04:45 at start; risk-limit churn in 05:15 (fixed after); 30 s +2.7c, settle +1.8c (5 windows); A/B over 73487+77893: A 4 windows +$0.19, B 5 windows +$1.50 (tiny n) |
@@ -312,6 +313,25 @@ times (all fixed).
 ## Our app (lessons from runs)
 
 
+- **2026-12-08 · First A/A live run lost $4.02 in 8 min; new $3 loss stop (user rule).** Run
+  `20261208T174421Z-27707`: one window (17:45) took -$3.59. The bids kept refilling as Up slid
+  from 0.90 to 0.82 (5 fills in 40 s, long 5); BTC has no same-side fill pause (`fill_pause_s` 0,
+  alt uses 15 s), the inventory skew moved the bid ~1c at q = 5 (`inv_gamma` 0.02 times p(1 - p)
+  shrinks at the extremes), and quoting runs to 5 s before close (fills at 24 to 28 s left).
+  Candidates, not yet changed: a BTC fill pause, stronger skew near expiry, a later stop. The
+  user set a $3 loss stop: `session_stop_usd = 3` (settled P&L; cancels, no flatten) and
+  `l_w_usd` 5 to 3, so one window's worst case cannot pass it either.
+- **2026-12-08 · A 500 ms requote cooldown fits the 4 req/s budget (paper).** Paper
+  `20261208T184424Z-31156` (500 ms) vs `20261208T180604Z-30171` (1500 ms), 8 min each: peak 4 vs 4
+  requests in a second, minimum headroom 0.35 vs 0.17, deferred 1 vs 10, no K8 trips, two-sided
+  uptime 7.7% vs 5.9%. Light-load test only (~8% quoting). `pl rate-budget` is no use for this: its
+  sweep replays Dec 6 books and its Dec 8 raw scan ran over an hour. Value of 500 ms: R2 A/B.
+- **2026-12-08 · Replay: a same-side fill pause does not help BTC; a 60 s stop might.** Over 338
+  live BTC 5m maker fills (41 windows, `scripts/r9_fill_pause_stop_replay.py`), a 15 s pause
+  blocks 39% of fills, which settled no worse than the rest (gain -$0.008 per window
+  [-0.15, +0.13]). Stopping 60 s before the close blocks 12 fills (3.5%) that settled -18.5c:
+  +$0.05 per window [-0.06, +0.17], +$2.22 total on 4 windows (PLAUSIBLE). `stop_quoting_s`
+  5 to 60 for BTC; no fill pause.
 - **2026-12-08 · Round 8 vetted item by item and finished (Claude, ~17:30 UTC).** Every audit
   finding and replay verdict is mapped to code and a test in
   `docs/results/round8_implementation_20261208.md`. Built in this pass: K14 counts a position

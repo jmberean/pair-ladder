@@ -336,6 +336,7 @@ class LiveApp:
         self.wind_down = False
         self.cancel_request = False
         self.stop_request = False
+        self.session_pnl = 0.0                   # settled window P&L this run (session stop)
         # Operator flatten (dashboard FLATTEN; `--flatten-on-stop` at an orderly stop): one
         # taker order at the touch closes the window's position, then quoting stays paused.
         self.flatten_request = False
@@ -1281,6 +1282,18 @@ class LiveApp:
                                   f"(tolerance {c.tol:.2f})")
         self._k11_auto_release(now, c)
 
+    def _session_stop_check(self, pnl: float) -> None:
+        """Add a settled window's P&L to the run's total and stop the run once it reaches minus
+        `session_stop_usd` (2026-12-08). Not an orderly stop: orders are cancelled and any position
+        settles, with no flatten."""
+        self.session_pnl += pnl
+        lim = self.base_p.session_stop_usd
+        if lim > 0 and self.session_pnl <= -lim + 1e-9 and not self.stop_request:
+            self.exit_reason = self.exit_reason or (
+                f"session loss stop: settled P&L {self.session_pnl:+.2f} USD, limit -{lim:g}")
+            self.stop_request = True
+            self.log("session_stop", pnl=round(self.session_pnl, 4), limit=lim)
+
     def _k11_auto_release(self, now: float, c: CashCheck) -> None:
         """Kill switch 11 clears itself once the cash gap has stayed within `k11_auto_release_usd`
         for `balance_lag_s` (W2-11, 2026-12-08, user decision). Latched cent-level gaps cost 6.7%
@@ -1558,6 +1571,7 @@ class LiveApp:
             n = len(fills)
             res = {"slug": slug, "up_won": row["up_won"], "fills": n, "pnl": round(pnl, 4)}
             self.results.append(res)
+            self._session_stop_check(pnl)
             self.log("window_result", **res)
             for sf in self.shadow.settle(slug, row["up_won"]):
                 self._write_mark("shadow", sf["sid"], "settle", sf["marks"]["settle"], up,

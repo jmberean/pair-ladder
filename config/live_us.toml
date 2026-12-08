@@ -146,13 +146,18 @@ use_kalman_nowcast = true
 nowcast_shadow_weights = { coinbase = 0.25, kraken = 0.09, bitstamp = 0.05, gemini = 0.02, cryptocom = 0.46, bullish = 0.14 }
 force_reconcile_min_s = 1.0   # forced reconciles at most once a second (Dec 7 run 2: 7-9 requests per quote cycle)
 min_requote_ms = 1500.0       # was 200; per-side placement cooldown (Dec 7 run 2 churn)
+stop_quoting_s = 60.0         # no quotes in the last 60 s (was 5). Dec 8 replay of 338 live fills: the 12 fills
+                              # under 60 s settled -18.5c (+$2.22, 4 windows, interval spans 0); a 15 s
+                              # same-side fill pause showed no gain (scripts/r9_fill_pause_stop_replay.py)
 tick_floor_ms = 0.0           # W4-2: >0 wakes the loop on a book frame, at least this far apart (10 to try); 0 = fixed 50 ms sleep
 parallel_sides = false        # W4-6: send both sides' creates together (an A/B key; off for the A/A)
 d_max_usd_per_bp = 1.0
 v_max_usd = 5.0
-l_w_usd = 5.0                 # worst-case loss per window: blocks the adding side; kill switch 14 stops the window
+l_w_usd = 3.0                 # worst-case loss per window: blocks the adding side; kill switch 14 stops the window.
+                              # Was 5; 3 on Dec 8 (user) so one window cannot pass the $3 session stop
 l_d_usd = 15.0                # daily loss, kill switch 14 stops the day ($75 scaled as l_w was).
                               # Inert under the $10 guard (max_loss_usd = 10); kept at the scaled value.
+session_stop_usd = 3.0        # stop the run at a -$3 settled P&L (user rule, Dec 8); cancels, no flatten
 markout_breaker_c = -2.0      # average 5 s markout over markout_n fills: pause markout_pause_s
 markout_n = 40                # Dec 8 calibration (docs/results/markout_breaker_calibration_20261208.md):
 markout_pause_s = 120.0       # post-trip BTC 5m markouts are no worse than baseline; -1.0c / 20 tripped
