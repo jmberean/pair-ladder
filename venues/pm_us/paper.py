@@ -116,6 +116,13 @@ def _payout(net_q: float, up: float) -> float:
     return 0.0
 
 
+def _dec(x: float) -> str:
+    """A quantity as the venue's decimal strings carry it: full precision. `:g` kept six
+    significant digits, so a fractional paper fill (position 2.0166233 shown as "2.01662")
+    left a 3e-6 gap against our books and latched K9 (paper run 20261208T203005Z-46299)."""
+    return format(float(x), ".15g")
+
+
 @dataclass
 class _Order:
     id: str
@@ -342,7 +349,7 @@ class PaperClient:
             settled = s in self._settled
             if abs(q) < EPS and not settled:
                 continue
-            out[s] = {"marketSlug": s, "netPosition": f"{q:g}", "netPositionDecimal": f"{q:g}",
+            out[s] = {"marketSlug": s, "netPosition": _dec(q), "netPositionDecimal": _dec(q),
                       "expired": settled}
         return out
 
@@ -545,7 +552,7 @@ class PaperClient:
     def _view(o: _Order) -> dict:
         view = {"id": o.id, "marketSlug": o.slug, "intent": o.intent, "type": "ORDER_TYPE_LIMIT",
                 "price": {"value": o.price_value, "currency": "USD"}, "quantity": o.qty,
-                "leavesQuantity": o.leaves, "cumQuantity": f"{o.cum:g}", "state": o.state,
+                "leavesQuantity": o.leaves, "cumQuantity": _dec(o.cum), "state": o.state,
                 "tif": o.tif, "participateDontInitiate": o.post_only}
         if o.gtt is not None:
             view["goodTillTime"] = o.gtt
@@ -575,8 +582,8 @@ class PaperClient:
         q = self._pos.get(slug, 0.0)
         pay = _payout(q, 1.0 if row["up_won"] else 0.0)
         self._cash += pay
-        self._emit(now, {"position": {"marketSlug": slug, "netPosition": f"{q:g}",
-                                      "netPositionDecimal": f"{q:g}", "expired": True}})
+        self._emit(now, {"position": {"marketSlug": slug, "netPosition": _dec(q),
+                                      "netPositionDecimal": _dec(q), "expired": True}})
         self._log("paper_settle", slug=slug, up_won=bool(row["up_won"]), net=q,
                   payout=round(pay, 6), cash=round(self._cash, 6))
 
