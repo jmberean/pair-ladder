@@ -32,6 +32,7 @@
     border: 1px solid currentColor; box-shadow: 0 0 14px -4px currentColor; text-transform: uppercase; }
   .pill.live { color: var(--lime); } .pill.idle { color: var(--amber); }
   .pill.paused { color: var(--mag); } .pill.down { color: var(--red); }
+  .windstate { color: var(--amber); font-size: 12px; letter-spacing: .06em; max-width: 360px; }
   .why { color: var(--muted); flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .clock { color: var(--muted); }
   button { font: inherit; font-weight: 800; letter-spacing: 0.14em; padding: 9px 16px; border-radius: 6px;
@@ -108,11 +109,13 @@
 <header>
   <div class="logo">PAIR<span>·</span>LADDER <span>//</span> LIVE</div>
   <div id="pill" class="pill idle">connecting</div>
+  <div id="windstate" class="windstate" hidden></div>
   <div id="why" class="why"></div>
   <div id="clock" class="clock"></div>
   <button class="ghost" id="btnPause">Pause</button>
   <button class="ghost" id="btnCancel">Cancel all</button>
   <button class="ghost" id="btnFlatten" title="Cancel all, pause, and close this window's position at the touch">Flatten</button>
+  <button class="ghost" id="btnWind" title="Finish what is open, hold any position to settlement, then stop by itself. No taker order. RESUME cancels the wind-down.">Wind down</button>
   <button class="stop" id="btnStop">■ Stop</button>
 </header>
 <main>
@@ -195,7 +198,12 @@ $("btnFlatten").onclick = async () => {
   if (!confirm("FLATTEN? Cancels every order, pauses quoting, and closes this window's position with one taker order at the touch.")) return;
   await post("/api/flatten");
 };
-$("btnPause").onclick = () => post(last && last.manual_pause ? "/api/resume" : "/api/pause");
+$("btnWind").onclick = async () => {
+  if (!confirm("WIND DOWN? Quoting stops and resting orders are cancelled. A held position is held to settlement, with no taker order. The app stops by itself once nothing is open and nothing awaits settlement.")) return;
+  await post("/api/wind-down");
+};
+// RESUME also cancels a wind-down, so while winding down this button reads Resume.
+$("btnPause").onclick = () => post(last && (last.manual_pause || last.wind_down) ? "/api/resume" : "/api/pause");
 
 function sign(el, v) { el.classList.toggle("pos", v > 0); el.classList.toggle("neg", v < 0); }
 
@@ -205,6 +213,7 @@ function render(s) {
   const pill = $("pill");
   let cls = "idle", txt = "idle";
   if (s.manual_pause) { cls = "paused"; txt = "paused"; }
+  else if (s.wind_down) { cls = "paused"; txt = "winding down"; }
   else if (s.recon_frozen) { cls = "down"; txt = "recon frozen"; }
   else if (s.rule_paused) { cls = "paused"; txt = "rule change"; }
   else if (s.paused) { cls = "paused"; txt = "breaker"; }
@@ -213,7 +222,12 @@ function render(s) {
   pill.className = "pill " + cls; pill.textContent = txt;
   $("why").textContent = s.reason ? "▸ " + s.reason : (quoting ? "▸ all checks pass" : "");
   $("clock").textContent = tm(s.now) + " UTC · up " + Math.floor(s.uptime_s / 60) + "m";
-  $("btnPause").textContent = s.manual_pause ? "Resume" : "Pause";
+  $("btnPause").textContent = s.manual_pause || s.wind_down ? "Resume" : "Pause";
+  $("btnPause").title = s.wind_down ? "Resume quoting; this also cancels the wind-down" : "";
+  $("btnWind").disabled = !!s.wind_down;
+  $("btnWind").textContent = s.wind_down ? "Winding down" : "Wind down";
+  $("windstate").hidden = !s.wind_down;
+  $("windstate").textContent = s.wind_down ? "▸ " + (s.wind_down_status || "winding down") : "";
   if (s.flatten) {
     const f = s.flatten;
     $("btnFlatten").title = "last flatten " + tm(f.t) + ": " +
@@ -339,16 +353,21 @@ function renderReconBanner(s) {
   box.replaceChildren(textEl("h2", "", "Reconciliation mismatch: quoting frozen (kill switch 9)"));
   if (detail) box.append(textEl("div", "sub", detail));
   const msg = textEl("div", "msg", "");
+  // The server refuses an empty note (audit W6-8), as for the other latched halts.
+  const note = document.createElement("input");
+  note.placeholder = "note (required): what you checked"; note.maxLength = 200;
   const btn = textEl("button", "reset", "Clear freeze");
   btn.onclick = async () => {
+    const text = note.value.trim();
+    if (!text) { msg.textContent = "not cleared: write a note first"; return; }
     if (!confirm("Clear the reconciliation freeze? Check open orders and positions on the venue first.")) return;
     btn.disabled = true;
-    const out = await post("/api/reset-recon");
+    const out = await post("/api/reset-recon", { note: text });
     if (out.ok) { msg.textContent = "freeze cleared"; }
     else { msg.textContent = "not cleared: " + (out.error || "error"); btn.disabled = false; }
   };
   const row = document.createElement("div"); row.className = "row";
-  row.append(btn);
+  row.append(note, btn);
   box.append(row, msg);
 }
 

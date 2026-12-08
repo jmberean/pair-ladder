@@ -149,13 +149,12 @@ class Guard:
         slug = req["marketSlug"]
         if not slug.startswith(self.caps.allowed_slug_prefixes):
             raise GuardError(f"market {slug} not allowed")
-        qty = float(req["quantity"])
+        px, qty = _order_numbers(req)
         if not 0 < qty <= self.caps.max_order_contracts:
             raise GuardError(f"size {qty} outside (0, {self.caps.max_order_contracts}]")
         if self.open_orders + len(self.pending) + 1 > self.caps.max_open_orders:
             raise GuardError("open order cap reached")
         intent = req["intent"]
-        px = float(req["price"]["value"])
         q = self.net_up.get(slug, 0.0)
         after = q + (qty if intent in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_SHORT")
                      else -qty)
@@ -203,6 +202,22 @@ class Guard:
                 now = _worst_excess(intent, legs, held, self.convention)
                 self.pending[i] = max(0.0, now - prev)
                 prev = now
+
+
+def _order_numbers(req: dict) -> tuple[float, float]:
+    """The order's price and quantity, as numbers. A NaN or infinite value, a price outside
+    [0.01, 0.99] or a quantity of zero or less is refused: NaN fails every comparison that
+    would stop it and then poisons the loss budget (audit W6-5)."""
+    try:
+        px = float(req["price"]["value"])
+        qty = float(req["quantity"])
+    except (KeyError, TypeError, ValueError) as e:
+        raise GuardError(f"malformed order: {e!r}") from e
+    if not math.isfinite(px) or not 0.01 <= px <= 0.99:
+        raise GuardError(f"price {px} outside [0.01, 0.99]")
+    if not math.isfinite(qty) or qty <= 0:
+        raise GuardError(f"quantity {qty} is not a positive finite number")
+    return px, qty
 
 
 def _order_key(req: dict) -> tuple:

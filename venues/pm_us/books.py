@@ -68,6 +68,8 @@ class VenueBooks:
         self.last_trade: dict[str, float] = {}
         self.state: dict[str, str] = {}
         self.frames = 0
+        # Set on each book frame when the live app wakes on frames (W4-2, `tick_floor_ms`).
+        self.updated: asyncio.Event | None = None
 
     def on_frame(self, recv_ms: int, msg: dict) -> None:
         t = recv_ms / 1000
@@ -81,6 +83,8 @@ class VenueBooks:
             self.books[slug] = book
             self._record_mid(slug, t, book.mid)
             self.frames += 1
+            if self.updated is not None:
+                self.updated.set()
         elif "trade" in msg:
             self.last_trade[msg["trade"]["marketSlug"]] = t
 

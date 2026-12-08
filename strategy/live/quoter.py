@@ -66,14 +66,19 @@ def no_quote_reason(p: LiveParams, *, now: float, start: float, end: float, p_fa
         return "late zone"
     if not nowcast_ok and left < p.late_window_s and near_50:
         return f"nowcast off near 50c, last {p.late_window_s:g} s"
-    if mid is None:
-        return "one-sided book"
+    # The band is checked before the one-sided book (2026-12-08, W2-2): time outside it is labelled
+    # so, not hidden under "one-sided book" (the audit found 16.5% of the one-sided label's time
+    # outside the band). A one-sided book has no mid, so the band is judged on the fair value
+    # there. Either label means no quote: only the label changes, never the decision.
+    ref = p_fair if mid is None else mid
     # Rounded: abs(0.70 - 0.5) is 0.19999999999999996 in floats, which put a 0.70 mid outside
     # a 0.20 band edge while 0.30 was inside (Dec 7 live decision rows).
-    m = round(abs(mid - 0.5), 9)
+    m = round(abs(ref - 0.5), 9)
     margin = p.band_hysteresis if resting else 0.0
     if not p.min_abs_moneyness - margin <= m <= p.max_abs_moneyness + margin:
         return "outside moneyness band"
+    if mid is None:
+        return "one-sided book"
     if (abs(delta_c_per_bp) / 100 * sigma_bp * math.sqrt(p.our_reaction_p95_s)
             >= p.delta_latency_frac * h):
         return "delta/latency rule"

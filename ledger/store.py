@@ -175,15 +175,20 @@ def _jsonable(v: Any) -> Any:
     raise TypeError(f"state value of type {type(v).__name__} is not recordable")
 
 
-def _trade_cash(intent: str, p: Decimal, q: Decimal) -> Decimal:
-    """Cash the trade moves, on the Up price p (a Down trade is priced at 1 - p)."""
-    if intent == "ORDER_INTENT_BUY_LONG":
-        return -p * q
-    if intent == "ORDER_INTENT_SELL_LONG":
-        return p * q
-    if intent == "ORDER_INTENT_SELL_SHORT":
-        return (ONE - p) * q
-    return -(ONE - p) * q
+def _netted_trade_cash(q_before: Decimal, side: str, p: Decimal, q: Decimal) -> Decimal:
+    """Cash the venue moves for a fill, given the window's net Up position before it.
+
+    The venue nets opposite positions in a market whatever the order's intent: a buy of Up
+    while short releases $1 margin per contract closed (+(1 - p)), a sale of Up while long is
+    +p; only the part beyond flat opens a position (-p long, -(1 - p) short). Same rule as
+    strategy.live.cash.position_flow (Dec 7 live runs 20261207T174826Z-19848 and
+    20261207T223754Z-40866; intent-based cash left the ledger $1 off per netted contract,
+    because the settlement pays only the net position)."""
+    if side == "bid":
+        close = min(q, max(ZERO, -q_before))
+        return close * (ONE - p) - (q - close) * p
+    close = min(q, max(ZERO, q_before))
+    return close * p - (q - close) * (ONE - p)
 
 
 def _payout(position: Decimal, outcome: str) -> Decimal:
@@ -464,7 +469,7 @@ class Ledger:
             raise ValueError("a taker fill needs fee_theta or venue_fee_usd")
         mismatch = (None if venue_fee is None or expected is None
                     else abs(venue_fee - expected) > self.fee_tol)
-        trade = _trade_cash(intent, p, q)
+        trade = _netted_trade_cash(self._position(market_slug), side, p, q)
         return {
             "type": "fill", "venue_fill_id": venue_fill_id, "order_id": order_id,
             "market_slug": market_slug, "intent": intent, "side": side, "liquidity": liquidity,

@@ -4,13 +4,18 @@ GET  /                  the page (strategy/live/dashboard.html, with this run's 
 GET  /api/state         the app's snapshot, JSON, plus `rule_change` (the pending E10 diff)
 POST /api/stop          stop: cancel every order and end the run
 POST /api/pause         stop quoting (resting quotes are cancelled), keep running
-POST /api/resume        quote again
+POST /api/resume        quote again; also cancels a wind-down
+POST /api/wind-down     finish what is open, hold any position to settlement, then stop by itself
+                        with no taker order (quoting stops at once; the app's own check decides
+                        when it stops). Its status is in the state snapshot (wind_down_status)
 POST /api/cancel        cancel all resting orders now
 POST /api/flatten       cancel all, pause, and close the window's position at the touch
 POST /api/approve-rule  approve the latched rule pause (kill switch 4) by adopting the live
                         rules. JSON body: {"regime_id": "<the live regime shown on the page>",
                         "note": "..."}; refused if the live rules are no longer that regime.
-POST /api/reset-recon   clear the reconciliation freeze (kill switch 9), if the app has one
+POST /api/reset-recon   clear the reconciliation freeze (kill switch 9), if the app has one.
+                        Takes a JSON body {"note": "..."}, required and non-empty, as the halt
+                        resets do
 POST /api/reset-balance clear the balance halt (kill switch 11)
 POST /api/reset-ledger  retry the failed ledger writes and clear the ledger halt
 POST /api/reset-bust    review a busted fill and clear kill switch 10
@@ -23,7 +28,8 @@ Bound to 127.0.0.1 only. Every request's Host must be 127.0.0.1:<port> or localh
 403: a DNS-rebinding page reaches this server under its own name, so it can read neither the page
 nor the token. A POST that carries an Origin must come from one of those same addresses. Every
 POST must carry the per-run token embedded in the page (header X-Token), so another site open in
-the browser cannot press the buttons.
+the browser cannot press the buttons. Every response carries X-Frame-Options DENY and
+frame-ancestors 'none' (no framing, so a page cannot be laid over the buttons) and nosniff.
 """
 
 from __future__ import annotations
@@ -196,8 +202,14 @@ class Dashboard:
             a.manual_pause = True
             a.log("operator", action="pause")
         elif path == "/api/resume":
+            # RESUME clears a wind-down too: the page's Resume button serves both (2026-12-08)
+            cancelled_wind_down = bool(getattr(a, "wind_down", False))
             a.manual_pause = False
-            a.log("operator", action="resume")
+            a.wind_down = False
+            a.log("operator", action="resume", wind_down_cancelled=cancelled_wind_down)
+        elif path == "/api/wind-down":
+            a.wind_down = True
+            a.log("operator", action="wind_down")
         elif path == "/api/cancel":
             a.cancel_request = True
             a.log("operator", action="cancel_all")
@@ -239,12 +251,19 @@ class Dashboard:
             return 409, {"ok": False, "error": str(e)}
         return 200, {"ok": True, "product": rec.product, "new_regime_id": rec.new_regime_id}
 
-    def reset_recon(self) -> tuple[int, dict]:
+    def reset_recon(self, raw: bytes) -> tuple[int, dict]:
+        """Clear the reconciliation freeze with a required note, as the halt resets take one."""
         reset = getattr(self.app, "reset_recon_freeze", None)
         if reset is None:
             return 404, {"ok": False, "error": "no reconciliation freeze in this build"}
+        body = _parse_body(raw)
+        if body is None:
+            return 400, {"ok": False, "error": "body must be a JSON object"}
+        note = str(body.get("note") or "").strip()[:200]
+        if not note:
+            return 400, {"ok": False, "error": "a note is required: say what you checked"}
         try:
-            reset()
+            reset(approved_by="dashboard", note=note)
         except ValueError as e:
             return 409, {"ok": False, "error": str(e)}
         self.app.log("operator", action="reset_recon")
@@ -274,7 +293,7 @@ class Dashboard:
         if path == "/api/approve-rule":
             return self.approve_rule(raw)
         if path == "/api/reset-recon":
-            return self.reset_recon()
+            return self.reset_recon(raw)
         if path in HALT_RESETS:
             return self.reset_halt(path, raw)
         return 200, self.act(path)
@@ -315,7 +334,9 @@ class Dashboard:
                 body = json.dumps(self.state(), default=str).encode()
                 await self._send(writer, 200, "application/json", body)
             elif method == "POST" and path.startswith("/api/"):
-                if not secrets.compare_digest(headers.get("x-token", ""), self.token):
+                # bytes, not str: compare_digest refuses a non-ASCII str, and that is no token
+                if not secrets.compare_digest(headers.get("x-token", "").encode("utf-8"),
+                                              self.token.encode("utf-8")):
                     await self._send(writer, 403, "application/json", b'{"ok":false}')
                 else:
                     try:
@@ -339,5 +360,7 @@ class Dashboard:
         reason = REASONS.get(code, "")
         w.write(f"HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\n"
                 f"Content-Length: {len(body)}\r\nCache-Control: no-store\r\n"
+                "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n"
+                "X-Content-Type-Options: nosniff\r\n"
                 f"Connection: close\r\n\r\n".encode() + body)
         await w.drain()

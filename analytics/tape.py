@@ -47,12 +47,16 @@ class Series:
         # every lookup (1.3 ms per call at 5M rows)
         object.__setattr__(self, "_tf", np.asarray(self.t_ms, dtype=np.float64))
 
-    def asof(self, t_ms: np.ndarray | int | float) -> np.ndarray:
-        """Last value at or before each t (NaN before the first)."""
+    def asof(self, t_ms: np.ndarray | int | float, max_age_ms: float | None = None
+             ) -> np.ndarray:
+        """Last value at or before each t (NaN before the first, and NaN where the last value
+        is older than `max_age_ms` when given: a feed gap must not pass for a fresh price)."""
         t = np.atleast_1d(np.asarray(t_ms, dtype=np.float64))
         i = np.searchsorted(self._tf, t, side="right") - 1
         out = np.full(t.shape, np.nan)
         ok = i >= 0
+        if max_age_ms is not None:
+            ok &= t - self._tf[np.clip(i, 0, None)] <= max_age_ms
         out[ok] = self.v[i[ok]]
         return out
 
@@ -122,6 +126,9 @@ def load_feeds(root: Path, lo_ms: int, hi_ms: int) -> tuple[Series, Series, Seri
             _series(px, "s", "value"))   # NB: keyed by whole SECONDS, not ms
 
 
+NOWCAST_MAX_AGE_MS = 2000.0   # the live app halts on a nowcast older than ~2 s (index_stale_s)
+
+
 def _model_grid(start: int, end: int, k: float, prints: Series, nowcast: Series,
                 s_e_bp: float, ret_s: int, halflife_s: float
                 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -141,7 +148,9 @@ def _model_grid(start: int, end: int, k: float, prints: Series, nowcast: Series,
     sig = ewma_sigma(x, ret_s, halflife_s)    # per root-second, log units, at each second
     p_model = np.full(grid.size, np.nan)
     delta = np.full(grid.size, np.nan)
-    i_hat_all = nowcast.asof(grid * 1000)
+    # a nowcast older than NOWCAST_MAX_AGE_MS is a feed gap: no p_model there (Dec 8 tail-taker
+    # test: a stale index across the Dec 6 19:00 to 22:00 gap gave z of -37)
+    i_hat_all = nowcast.asof(grid * 1000, max_age_ms=NOWCAST_MAX_AGE_MS)
     for j, s in enumerate(grid):
         v = sig[s - 1 - lo] if s - 1 - lo >= 0 else np.nan
         i_hat = i_hat_all[j]

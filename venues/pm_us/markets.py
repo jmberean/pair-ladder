@@ -83,7 +83,16 @@ def top_of_book(book: dict) -> tuple[float | None, float | None]:
 
 SLUG_PREFIX = {"btc": "cpc-btc-updown-", "eth": "cpceth-eth-updown-",
                "sol": "cpcsol-sol-updown-", "xrp": "cpcxrp-xrp-updown-"}
-HORIZON_S = {"5m": 300, "15m": 900}
+HORIZON_S = {"5m": 300, "15m": 900, "1h": 3600}
+
+
+def horizon_seconds(horizon: str) -> int:
+    """Window length of an Up/Down horizon whose windows align to it in UTC ("5m", "15m",
+    "1h"). Daily windows run 17:00 to 17:00 ET, not from UTC midnight, so "1d" is refused
+    rather than looked up at the wrong time."""
+    if horizon not in HORIZON_S:
+        raise ValueError(f"horizon {horizon!r}: window lookup supports {sorted(HORIZON_S)}")
+    return HORIZON_S[horizon]
 
 
 def slug_for(asset: str, horizon: str, start: float) -> str:
@@ -107,7 +116,7 @@ async def window_at(client, asset: str, horizon: str, now: float, ahead: int = 0
     The open-markets listing is served from a cache and can miss a window that has
     opened (Dec 6, 2026: 1,653 crypto markets listed, no BTC 5m), so look it up directly.
     """
-    step = HORIZON_S[horizon]
+    step = horizon_seconds(horizon)
     start = (int(now) // step + ahead) * step
     try:
         m = await client.market(slug_for(asset, horizon, start))

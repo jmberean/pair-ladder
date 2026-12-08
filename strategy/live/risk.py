@@ -26,6 +26,9 @@ def _span(seconds: float) -> str:
     return f"{seconds / 3600:g} h" if seconds >= 3600 else f"{seconds / 60:g} min"
 
 
+# A new quote must clear each risk limit by this share; a resting one only the limit (no churn).
+LIMIT_PLACE_MARGIN = 0.03
+
 class Risk:
     def __init__(self, p: LiveParams) -> None:
         self.p = p
@@ -127,6 +130,24 @@ class Risk:
         pause never latches. Trips while a reject pause is still running are one pause."""
         kind = "ok" if ok else ("postonly" if postonly else "error")
         self.orders.append((now, kind))
+        return self._check_rates(now)
+
+    def on_async_postonly(self, now: float) -> str | None:
+        """A post-only cross the venue reported after its create answered 200 (a private frame:
+        Dec 8, 34 of them never reached the breaker). That 200 already recorded an "ok" entry, so
+        the most recent "ok" becomes "postonly" rather than a second entry, and the same rate
+        checks run. An "ok" pruned after a minute is not there to change: the cross is then
+        recorded as its own entry."""
+        for i in range(len(self.orders) - 1, -1, -1):
+            if self.orders[i][1] == "ok":
+                self.orders[i] = (self.orders[i][0], "postonly")
+                break
+        else:
+            self.orders.append((now, "postonly"))
+        return self._check_rates(now)
+
+    def _check_rates(self, now: float) -> str | None:
+        """The reject-rate and post-only checks over the orders of the last minute (`on_order`)."""
         self._prune(now)
         n = len(self.orders)
         if n < self.p.reject_min_orders:
@@ -155,24 +176,33 @@ class Risk:
         same way it was when it was placed, and never churns at a limit's edge.
         A side is blocked only when its extreme is on the side the quote adds to (long for a
         bid, short for an ask); a reducing quote is never blocked.
+        A new quote (nothing resting on its side) must clear each limit by LIMIT_PLACE_MARGIN; a
+        resting one is held to the limit itself. Without the gap a fair value jittering across a
+        limit placed and cancelled the same bid every few hundred ms (Dec 8 run
+        20261208T045750Z-77893: q = 5, p_fair 0.825 to 0.835 against l_w_usd = $5).
         """
         out: dict[str, str] = {}
         long_x = q + (resting_bid if resting_bid > 0 else size)
         short_x = q - (resting_ask if resting_ask > 0 else size)
-        if long_x > 1e-9 and (reasons := self._limit_reasons(long_x, p_fair, delta_c_per_bp)):
+        m_bid = 1.0 if resting_bid > 0 else 1.0 - LIMIT_PLACE_MARGIN
+        m_ask = 1.0 if resting_ask > 0 else 1.0 - LIMIT_PLACE_MARGIN
+        if long_x > 1e-9 and (reasons := self._limit_reasons(long_x, p_fair, delta_c_per_bp,
+                                                             m_bid)):
             out["bid"] = ", ".join(reasons)
-        if short_x < -1e-9 and (reasons := self._limit_reasons(short_x, p_fair, delta_c_per_bp)):
+        if short_x < -1e-9 and (reasons := self._limit_reasons(short_x, p_fair, delta_c_per_bp,
+                                                               m_ask)):
             out["ask"] = ", ".join(reasons)
         return out
 
-    def _limit_reasons(self, x: float, p_fair: float, delta_c_per_bp: float) -> list[str]:
+    def _limit_reasons(self, x: float, p_fair: float, delta_c_per_bp: float,
+                       margin: float = 1.0) -> list[str]:
         reasons = []
-        if abs(x) * abs(delta_c_per_bp) / 100 >= self.p.d_max_usd_per_bp:
+        if abs(x) * abs(delta_c_per_bp) / 100 >= self.p.d_max_usd_per_bp * margin:
             reasons.append("delta dollars")
-        if abs(x) * math.sqrt(max(p_fair * (1 - p_fair), 0.0)) >= self.p.v_max_usd:
+        if abs(x) * math.sqrt(max(p_fair * (1 - p_fair), 0.0)) >= self.p.v_max_usd * margin:
             reasons.append("terminal sd")
         worst = x * p_fair if x > 0 else -x * (1 - p_fair)
-        if worst >= self.p.l_w_usd:
+        if worst >= self.p.l_w_usd * margin:
             reasons.append("window worst case")
         return reasons
 

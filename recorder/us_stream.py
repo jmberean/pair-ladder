@@ -13,6 +13,10 @@ The raw log is the source of truth. Field names, units and the price convention 
 short-intent prints are not settled by the docs (VERIFY); parsing accepts camelCase and
 snake_case, and anything it cannot place stays in the raw log only.
 
+Subscriptions are spread over connections (choose_shard). The venue refuses a connection's
+11th open request, so each connection holds at most max_subs_per_connection of them; a
+refused request is logged with its slugs and moved (_apply_rejects).
+
 Windows come from documented market fields (venues/pm_us/markets.py), never from slugs.
 The open-markets listing shows only the current window: the next ones already exist with
 status MARKET_STATUS_CLOSED until they open (seen 2026-12-06). To be subscribed before a
@@ -32,6 +36,7 @@ import gzip
 import json
 import logging
 import re
+import signal
 import time
 from collections import defaultdict
 from dataclasses import asdict, dataclass
@@ -46,7 +51,13 @@ from recorder.store import Store
 from venues.pm_us.auth import Signer
 from venues.pm_us.client import ApiError, UsClient
 from venues.pm_us.markets import UP_DOWN, Window, parse_window, updown_windows
-from venues.pm_us.ws import MARKET_DATA, TRADE, MarketStream
+from venues.pm_us.ws import (
+    MARKET_DATA,
+    MAX_SLUGS_PER_SUB,
+    TRADE,
+    MarketStream,
+    StreamStats,
+)
 
 log = logging.getLogger(__name__)
 
@@ -311,6 +322,40 @@ def settlement_row(m: dict, fetched_ms: int) -> dict | None:
 
 # ---- recorder ----------------------------------------------------------------------------
 
+# The venue refuses a subscription request once its connection already holds the most it
+# allows. It counts requests, not slugs, trade and book requests together, and an unsubscribe
+# frees a slot. Measured from the raw log, 2026-12-08 00:00 to 16:30 UTC: the 11th open request
+# on one socket was refused (25 refusal frames, all after the 10th); a replay of that process's
+# subscribe and unsubscribe events with a cap of 10 reproduces all 18 refusals it logged.
+VENUE_MAX_SUBS_PER_CONNECTION = 10
+CAP_REJECT = "max subscriptions per connection reached"
+
+
+def is_cap_reject(msg: dict) -> bool:
+    """A subscription the venue refused for the per-connection cap: {"requestId", "error",
+    "subscriptionType"} with the text in CAP_REJECT."""
+    err = msg.get("error")
+    return isinstance(err, str) and CAP_REJECT in err
+
+
+def choose_shard(loads: list[int], cap: int, max_shards: int, priority: bool) -> int | None:
+    """The connection for a new subscription request, or None when every connection is full
+    and no more may be opened. loads[i] counts the requests connection i holds.
+
+    A priority request (BTC 5m) fills connection 0 first. Other requests fill connections 1
+    and up, open a new connection before they touch connection 0, and use connection 0 only
+    at the limit. So connection 0 keeps room for BTC 5m while the others are busy.
+    """
+    n = len(loads)
+    for i in range(0 if priority else 1, n):
+        if loads[i] < cap:
+            return i
+    if n < max_shards:
+        return n
+    if not priority and n and loads[0] < cap:
+        return 0
+    return None
+
 
 @dataclass(frozen=True)
 class RecordParams:
@@ -333,6 +378,12 @@ class RecordParams:
     rescan_days: int
     clock_check_s: float = 600.0
     clock_server: str = "time.apple.com"
+    # Venue cap per connection (see VENUE_MAX_SUBS_PER_CONNECTION) and how many connections
+    # the recorder may open to stay under it.
+    max_subs_per_connection: int = VENUE_MAX_SUBS_PER_CONNECTION
+    max_connections: int = 4
+    priority_product: str = "btc-5m"
+    max_subscribe_attempts: int = 5
 
     @classmethod
     def from_config(cls, cfg: dict) -> RecordParams:
@@ -359,6 +410,13 @@ class RecordStats:
     refresh_errors: int = 0
     subscribed_trade: int = 0
     subscribed_book: int = 0
+    subscribe_rejected: int = 0    # venue refusals for the connection cap (each logged)
+    subscribe_retried: int = 0     # refused requests placed on another connection
+    subscribe_failed: int = 0      # refused on every try up to max_subscribe_attempts
+    subscribe_waiting_peak: int = 0  # most requests queued for a free slot at once
+    subscribe_dropped: int = 0     # queued or refused requests whose windows ended first
+    unsubscribed: int = 0          # requests removed after their windows ended
+    connections_peak: int = 0      # most connections running at once
     settled: int = 0
     settle_errors: int = 0
     files: int = 0
@@ -371,18 +429,37 @@ class RecordStats:
 
 @dataclass
 class _Sub:
+    """One subscription request on one connection. The venue counts these."""
     kind: str
     slugs: tuple[str, ...]
+    end: float                  # latest window end among its slugs (epoch s)
+    attempts: int = 1
+
+
+@dataclass
+class _Waiting:
+    """A request with no connection room yet; placed when a slot frees."""
+    kind: str
+    slugs: tuple[str, ...]
+    end: float
+    attempts: int
 
 
 class UsRecorder:
     def __init__(self, client: UsClient, signer: Signer | None, params: RecordParams,
                  ws_base: str) -> None:
         self.c, self.p = client, params
+        self.ws_base, self.signer = ws_base, signer
         self.root = Path(params.data_root)
         self.stores: dict[str, Store] = {}
         self.windows: dict[str, Window] = {}
-        self.subs: dict[str, _Sub] = {}
+        # Open requests by (connection, request id). Request ids are unique per connection
+        # only, so the connection number is part of the key.
+        self.subs: dict[tuple[int, str], _Sub] = {}
+        self.shards: list[MarketStream] = []           # connection i = shards[i]
+        self._tasks: dict[int, asyncio.Task] = {}      # connections running now
+        self._rejected: dict[tuple[int, str], str] = {}  # refused by the venue, to move
+        self.waiting: list[_Waiting] = []
         self.trade_slugs: set[str] = set()
         self.book_slugs: set[str] = set()
         self.settle_due: dict[str, float] = {}   # slug -> next attempt (epoch s)
@@ -393,12 +470,9 @@ class UsRecorder:
         self.trades: dict[str, list[dict]] = defaultdict(list)
         self.books: dict[str, list[dict]] = defaultdict(list)
         self.stats = RecordStats()
-        self.stream = (MarketStream(ws_base, signer, self.on_frame, self.on_event,
-                                    stall_s=params.stall_s,
-                                    max_backoff_s=params.max_backoff_s,
-                                    # research record stays single-socket (E4 comparability)
-                                    connections=1)
-                       if signer is not None else None)
+        self._reconnect = False
+        if signer is not None:
+            self.shards.append(self._new_shard(0))
 
     # ---- incoming ----------------------------------------------------------------------
 
@@ -407,10 +481,12 @@ class UsRecorder:
         line = json.dumps({"recv_ms": recv_ms, **rec}, separators=(",", ":"))
         self.raw[(dt.strftime("%Y-%m-%d"), dt.strftime("%H"))].append(line)
 
-    def on_event(self, recv_ms: int, ev: dict) -> None:
+    def on_event(self, recv_ms: int, ev: dict, shard: int | None = None) -> None:
+        if shard is not None:
+            ev = {**ev, "shard": shard}
         self._raw(recv_ms, {"event": ev})
 
-    def _place(self, row: dict) -> str | None:
+    def _place_row(self, row: dict) -> str | None:
         w = self.windows.get(row["slug"])
         prod = product_of(w.raw) if w else None
         if w is None or prod is None:
@@ -421,21 +497,23 @@ class UsRecorder:
         row["sec"] = t / 1000 - w.start
         return prod
 
-    def on_frame(self, recv_ms: int, msg: dict) -> None:
-        self._raw(recv_ms, {"msg": msg})
+    def on_frame(self, recv_ms: int, msg: dict, shard: int = 0) -> None:
+        self._raw(recv_ms, {"shard": shard, "msg": msg})
         kind = frame_kind(msg)
         if kind == "trade":
             row = parse_trade(msg, recv_ms)
-            if row and (prod := self._place(row)):
+            if row and (prod := self._place_row(row)):
                 self.trades[prod].append(row)
                 self.stats.trades += 1
         elif kind == "book":
             row = parse_book(msg, recv_ms, self.p.levels)
-            if row and (prod := self._place(row)):
+            if row and (prod := self._place_row(row)):
                 self.books[prod].append(row)
                 self.stats.books += 1
         elif kind == "lite":
             self.stats.lite += 1
+        elif kind == "error" and is_cap_reject(msg):
+            self._cap_refused(recv_ms, msg, shard)
         elif kind == "error":
             self.stats.server_errors += 1
             if self.stats.first_server_error is None:
@@ -444,15 +522,183 @@ class UsRecorder:
         else:
             self.stats.other_frames += 1
 
-    # ---- windows and subscriptions ------------------------------------------------------
+    def _cap_refused(self, recv_ms: int, msg: dict, shard: int) -> None:
+        """The venue refused a request for the connection cap. The request is logged with its
+        slugs and queued to move to another connection (see _apply_rejects)."""
+        rid = pick(msg, "requestId", "request_id")
+        key = (shard, rid)
+        sub = self.subs.get(key)
+        self.stats.subscribe_rejected += 1
+        self.on_event(recv_ms, {
+            "event": "subscribe_rejected", "request_id": rid,
+            "kind": sub.kind if sub else msg.get("subscriptionType"),
+            "slugs": list(sub.slugs) if sub else None,
+            "attempt": sub.attempts if sub else None,
+            "error": msg.get("error")}, shard)
+        log.warning("connection %d refused %s for %s: %s", shard, rid,
+                    list(sub.slugs) if sub else "unknown request", msg.get("error"))
+        if sub is not None and key not in self._rejected:
+            self._rejected[key] = str(msg.get("error"))
 
-    async def _subscribe(self, kind: str, slugs: list[str]) -> None:
+    # ---- connections and requests -------------------------------------------------------
+
+    def _new_shard(self, idx: int) -> MarketStream:
+        """One socket for connection idx. Frames and events are tagged with its number."""
+        return MarketStream(
+            self.ws_base, self.signer,
+            lambda recv_ms, msg, i=idx: self.on_frame(recv_ms, msg, i),
+            lambda recv_ms, ev, i=idx: self.on_event(recv_ms, ev, i),
+            stall_s=self.p.stall_s, max_backoff_s=self.p.max_backoff_s,
+            # one socket per connection: the venue's cap applies to each socket
+            connections=1)
+
+    def _load(self, idx: int) -> int:
+        """Requests connection idx holds, not counting refusals still to be moved."""
+        return sum(1 for key in self.subs if key[0] == idx and key not in self._rejected)
+
+    def _is_priority(self, slug: str) -> bool:
+        w = self.windows.get(slug)
+        return w is not None and product_of(w.raw) == self.p.priority_product
+
+    def _pick(self, priority: bool, exclude: frozenset[int]) -> int | None:
+        cap = self.p.max_subs_per_connection
+        loads = [cap if i in exclude else self._load(i) for i in range(len(self.shards))]
+        return choose_shard(loads, cap, self.p.max_connections, priority)
+
+    async def _try_place(self, kind: str, slugs: list[str], *, end: float, attempts: int,
+                         exclude: frozenset[int] = frozenset()) -> bool:
+        """Send one request (at most MAX_SLUGS_PER_SUB slugs) on a connection with room."""
         if not slugs:
+            return True
+        priority = any(self._is_priority(s) for s in slugs)
+        idx = self._pick(priority, exclude)
+        if idx is None:
+            return False
+        if idx == len(self.shards):
+            self.shards.append(self._new_shard(idx))
+        [rid] = await self.shards[idx].add(kind, list(slugs))
+        self.subs[(idx, rid)] = _Sub(kind, tuple(slugs), end, attempts)
+        return True
+
+    async def _place(self, kind: str, slugs: list[str], *, end: float, attempts: int = 1,
+                     exclude: frozenset[int] = frozenset()) -> None:
+        if self.signer is None:  # check mode: nothing is sent
             return
-        if self.stream is None:  # check mode: nothing is sent
+        if await self._try_place(kind, slugs, end=end, attempts=attempts, exclude=exclude):
             return
-        for rid in await self.stream.add(kind, slugs):
-            self.subs[rid] = _Sub(kind, self.stream.subs[rid][1])
+        self.waiting.append(_Waiting(kind, tuple(slugs), end, attempts))
+        self.stats.subscribe_waiting_peak = max(self.stats.subscribe_waiting_peak,
+                                                len(self.waiting))
+        self.on_event(int(time.time() * 1000), {
+            "event": "subscribe_waiting", "kind": kind, "slugs": list(slugs),
+            "attempt": attempts})
+        log.warning("no connection has room for %s; queued", list(slugs))
+
+    async def _apply_rejects(self, now: float) -> None:
+        """Move each request the venue refused to another connection, so it is not lost.
+        The refused request leaves its connection's resend list, so a reconnect does not send
+        it there again."""
+        while self._rejected:
+            key, _ = self._rejected.popitem()
+            sub = self.subs.pop(key, None)
+            if sub is None:
+                continue
+            idx, rid = key
+            await self.shards[idx].remove(rid)  # not an unsubscribe the venue ever accepted
+            if sub.end + self.p.retire_grace_s < now:
+                self.stats.subscribe_dropped += 1
+                self.on_event(int(time.time() * 1000), {
+                    "event": "subscribe_dropped", "kind": sub.kind, "slugs": list(sub.slugs),
+                    "attempt": sub.attempts, "reason": "windows ended"})
+                continue
+            if sub.attempts >= self.p.max_subscribe_attempts:
+                self.stats.subscribe_failed += 1
+                self.on_event(int(time.time() * 1000), {
+                    "event": "subscribe_failed", "kind": sub.kind, "slugs": list(sub.slugs),
+                    "attempt": sub.attempts})
+                log.error("request for %s refused %d times; giving up", list(sub.slugs),
+                          sub.attempts)
+                continue
+            self.stats.subscribe_retried += 1
+            self.on_event(int(time.time() * 1000), {
+                "event": "subscribe_retried", "kind": sub.kind, "slugs": list(sub.slugs),
+                "from_shard": idx, "attempt": sub.attempts + 1})
+            await self._place(sub.kind, list(sub.slugs), end=sub.end,
+                              attempts=sub.attempts + 1, exclude=frozenset({idx}))
+
+    async def _drain_waiting(self, now: float) -> None:
+        """Place queued requests as slots free. A queued request whose windows have ended is
+        dropped, and logged."""
+        if not self.waiting:
+            return
+        queued, self.waiting = self.waiting, []
+        for w in queued:
+            if w.end + self.p.retire_grace_s < now:
+                self.stats.subscribe_dropped += 1
+                self.on_event(int(time.time() * 1000), {
+                    "event": "subscribe_dropped", "kind": w.kind, "slugs": list(w.slugs),
+                    "attempt": w.attempts, "reason": "windows ended while queued"})
+                continue
+            if not await self._try_place(w.kind, list(w.slugs), end=w.end,
+                                         attempts=w.attempts):
+                self.waiting.append(w)
+
+    async def _unsubscribe_expired(self, now: float) -> None:
+        """Remove each request retire_grace_s after its last window ends."""
+        for key, sub in list(self.subs.items()):
+            if sub.end + self.p.retire_grace_s >= now or key in self._rejected:
+                continue
+            del self.subs[key]
+            await self.shards[key[0]].remove(key[1])
+            self.stats.unsubscribed += 1
+
+    async def _sync_tasks(self) -> None:
+        """Run a connection while it holds requests. A connection with none is stopped: an
+        idle socket sends no frames, so it would only stall and reconnect."""
+        busy = {idx for idx, _ in self.subs}
+        for idx in [i for i in self._tasks if i not in busy]:
+            task = self._tasks.pop(idx)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        for idx in sorted(busy):
+            if idx not in self._tasks:
+                self._tasks[idx] = asyncio.create_task(self.shards[idx].run())
+
+    def _reap_tasks(self) -> None:
+        for idx, task in list(self._tasks.items()):
+            if task.done():
+                del self._tasks[idx]
+                if not task.cancelled():
+                    task.result()  # a connection that failed for good stops the recorder
+
+    async def _restart_tasks(self) -> None:
+        """After a gap (sleep): reopen every connection, which resends its requests."""
+        for idx in list(self._tasks):
+            task = self._tasks.pop(idx)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await self._sync_tasks()
+
+    async def _stop_tasks(self) -> None:
+        for idx in list(self._tasks):
+            task = self._tasks.pop(idx)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+    async def tick(self, now: float | None = None) -> None:
+        """Between refreshes: surface a failed connection, move refused requests, place queued
+        ones, and start or stop connections to match their requests."""
+        now = time.time() if now is None else now
+        self._reap_tasks()
+        await self._apply_rejects(now)
+        await self._drain_waiting(now)
+        await self._sync_tasks()
+        self.stats.connections_peak = max(self.stats.connections_peak, len(self._tasks))
+
+    # ---- windows -------------------------------------------------------------------------
 
     async def lookahead(self, now: float) -> None:
         """Find windows that start within lookahead_s, before they open."""
@@ -500,28 +746,34 @@ class UsRecorder:
         new_t = [w.slug for w in live if w.slug not in self.trade_slugs]
         new_b = [w.slug for w in live
                  if w.slug not in self.book_slugs and w.start - self.p.book_lead_s <= now]
-        await self._subscribe(TRADE, new_t)
-        await self._subscribe(MARKET_DATA, new_b)
+        for kind, slugs in ((TRADE, new_t), (MARKET_DATA, new_b)):
+            # BTC 5m requests are their own requests, so connection 0 holds only BTC 5m
+            for group in ([s for s in slugs if self._is_priority(s)],
+                          [s for s in slugs if not self._is_priority(s)]):
+                for i in range(0, len(group), MAX_SLUGS_PER_SUB):
+                    chunk = group[i:i + MAX_SLUGS_PER_SUB]
+                    await self._place(kind, chunk,
+                                      end=max(self.windows[s].end for s in chunk))
         self.trade_slugs.update(new_t)
         self.book_slugs.update(new_b)
         self.stats.subscribed_trade += len(new_t)
         self.stats.subscribed_book += len(new_b)
-        for rid, sub in list(self.subs.items()):
-            ends = [self.windows[s].end for s in sub.slugs if s in self.windows]
-            if ends and max(ends) + self.p.retire_grace_s < now:
-                if self.stream:
-                    await self.stream.remove(rid)
-                del self.subs[rid]
+        await self._unsubscribe_expired(now)
+        await self.settle_some_due(now)
+        in_use = ({s for sub in self.subs.values() for s in sub.slugs}
+                  | {s for w in self.waiting for s in w.slugs})
+        for slug in [s for s in self.windows if s in self.settled and s not in in_use]:
+            del self.windows[slug]
+        for slug in [s for s, t in self.not_found.items() if t < now - 3600]:
+            del self.not_found[slug]
+        self.stats.refreshes += 1
+
+    async def settle_some_due(self, now: float) -> None:
+        """Mark each window that has ended for settlement, then settle some of them."""
         for w in list(self.windows.values()):
             if w.end + self.p.settle_delay_s < now and w.slug not in self.settled:
                 self.settle_due.setdefault(w.slug, w.end + self.p.settle_delay_s)
         await self.settle_some(now)
-        for slug in [s for s in self.windows if s in self.settled]:
-            if not any(slug in sub.slugs for sub in self.subs.values()):
-                del self.windows[slug]
-        for slug in [s for s, t in self.not_found.items() if t < now - 3600]:
-            del self.not_found[slug]
-        self.stats.refreshes += 1
 
     def store(self, product: str) -> Store:
         if product not in self.stores:
@@ -648,25 +900,34 @@ class UsRecorder:
                     "server": self.p.clock_server})
             await asyncio.sleep(self.p.clock_check_s)
 
+    def _stream_stats(self) -> dict:
+        """Connection counters summed over all connections."""
+        out: dict[str, Any] = asdict(StreamStats())
+        for shard in self.shards:
+            for k, v in asdict(shard.stats).items():
+                out[k] = (v or out[k]) if k == "last_error" else out[k] + v
+        return out
+
     async def run(self, duration_s: float | None = None) -> dict:
-        assert self.stream is not None, "run() needs a signer"
+        assert self.signer is not None, "run() needs a signer"
         t0 = self._clock()
         started = datetime.now(UTC).isoformat()
         queued = self.rescan_unsettled(time.time())
-        stream_task = asyncio.create_task(self.stream.run())
         gap_task = asyncio.create_task(self._watch_gaps())
         clock_task = asyncio.create_task(self._watch_clock())
-        self._reconnect = False
         last = {"refresh": -1e18, "raw": t0, "tables": t0}
+        # SIGTERM ends the run through `finally` (flush, summary): a detached recorder ignores
+        # SIGINT, and without this a stop lost up to flush_s of parsed tables (Dec 7).
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        with contextlib.suppress(NotImplementedError, RuntimeError):
+            loop.add_signal_handler(signal.SIGTERM, stop.set)
         try:
-            while duration_s is None or self._clock() - t0 < duration_s:
+            while (duration_s is None or self._clock() - t0 < duration_s) and not stop.is_set():
                 m = self._clock()
                 if self._reconnect:
                     self._reconnect = False
-                    stream_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await stream_task
-                    stream_task = asyncio.create_task(self.stream.run())
+                    await self._restart_tasks()
                 if m - last["refresh"] >= self.p.refresh_s:
                     last["refresh"] = m
                     try:
@@ -680,11 +941,13 @@ class UsRecorder:
                 if m - last["tables"] >= self.p.flush_s:
                     last["tables"] = m
                     self.flush_tables()
-                if stream_task.done():
-                    stream_task.result()  # surfaces an unexpected crash
+                await self.tick()
                 await asyncio.sleep(0.25)
         finally:
-            for task in (stream_task, gap_task, clock_task):
+            with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+                loop.remove_signal_handler(signal.SIGTERM)
+            await self._stop_tasks()
+            for task in (gap_task, clock_task):
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
@@ -692,7 +955,10 @@ class UsRecorder:
             summary = {"started": started, "ended": datetime.now(UTC).isoformat(),
                        "seconds": round(self._clock() - t0, 1),
                        "queued_from_rescan": queued, **asdict(self.stats),
-                       "stream": asdict(self.stream.stats)}
+                       "waiting_now": len(self.waiting),
+                       "stream": self._stream_stats(),
+                       "shards": [{"connection": i, "requests": self._load(i),
+                                   **asdict(s.stats)} for i, s in enumerate(self.shards)]}
             p = self.root / "us" / "runs" / f"{started.replace(':', '')}.json"
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(json.dumps(summary, indent=2))

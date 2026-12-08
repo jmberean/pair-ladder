@@ -9,3 +9,9 @@ reports/
 *.secret
 .claude/settings.local.json
 .claude/plan_status.reviewed
+# secrets and key material (audit W6-11)
+*.pem
+*.key
+credentials*
+secrets.toml
+.env.*

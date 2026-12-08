@@ -27,6 +27,11 @@ def _table(title: str, rows: list[tuple[str, RatioStat]]) -> list[str]:
 CONTEXT_NOTE = " - CONTEXT ONLY, the gate is Polymarket US data"
 
 
+def _pct(num: float, den: float) -> float:
+    """100 x num / den, NaN when nothing traded (e.g. --sides exact on days without books)."""
+    return 100 * num / den if den else float("nan")
+
+
 def format_regime(r: RegimeCensus, product: str, e2_note: str = CONTEXT_NOTE) -> str:
     o, w = r.overall, r.window_pnl
     L = [
@@ -39,11 +44,11 @@ def format_regime(r: RegimeCensus, product: str, e2_note: str = CONTEXT_NOTE) ->
         f"Taker notional ${r.taker_notional:,.0f} (${r.taker_notional / r.n_windows:,.0f} per "
         f"window); taker fills {r.taker_fills:,} ({r.taker_fills / r.n_windows:,.0f} per window)",
         f"Maker gross P&L at resolution ${o.pnl:+,.0f} = {o.edge_c:+.2f}c/share "
-        f"({100 * o.pnl / r.taker_notional:+.2f}% of notional)",
+        f"({_pct(o.pnl, r.taker_notional):+.2f}% of notional)",
         f"Per window: mean ${w.mean:+,.0f}, sd ${w.sd:,.0f}, t {w.t:.2f}; "
         f"per-share clustered t {o.t:.2f}, 95% [{o.lo_c:+.2f}, {o.hi_c:+.2f}]c",
         f"Estimated taker fees ${r.est_taker_fees:,.0f} "
-        f"({100 * r.est_taker_fees / o.shares:.2f}c/share), from market fee schedule",
+        f"({_pct(r.est_taker_fees, o.shares):.2f}c/share), from market fee schedule",
     ]
     if r.maker_minus_taker_pnl is not None:
         L.append(f"Reconciliation (maker records minus -taker): ${r.maker_minus_taker_pnl:+.2f}")

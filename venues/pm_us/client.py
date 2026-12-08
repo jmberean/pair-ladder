@@ -4,7 +4,9 @@ Retry policy (plan 7.7): GETs and cancels are idempotent and retried with backof
 429, 5xx and timeouts). Order creates and modifies are sent once; a transport error or an HTTP
 408, 500, 502, 503 or 504 raises OrderStateUnknown, because the order may already have been
 placed (audit B4). The caller must reconcile open orders before acting again. Any other
-4xx is a definite refusal and raises ApiError.
+4xx is a definite refusal and raises ApiError. On a create or modify only a 2xx is a success:
+a 1xx or 3xx raises OrderStateUnknown, and so does a create answered 2xx with no body (its order
+id is unknown, audit W6-7).
 
 Every create and modify goes through a pre-trade guard (risk/guard.py); the client will
 not send one without it. Each create and modify carries a fresh Idempotency-Key header
@@ -38,6 +40,12 @@ from venues.ratelimit import RateLimiter
 WIRE_MS: ContextVar[float | None] = ContextVar("pm_us_wire_ms", default=None)
 
 log = logging.getLogger(__name__)
+
+# websockets logs the signed handshake headers at DEBUG (audit W6-13): keep it at WARNING, and
+# any child logger that already exists with it.
+for _name in ("websockets", *(n for n in logging.root.manager.loggerDict
+                              if n.startswith("websockets."))):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 
 RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
 # Statuses on a create or modify that may or may not have placed the order (reconcile first).
@@ -164,10 +172,14 @@ class UsClient:
                  guard_check: Callable[[dict], None] | None = None,
                  transport: httpx.AsyncBaseTransport | None = None, *,
                  io_log: Callable[[dict], None] | None = None,
-                 scrubber: Scrubber | None = None) -> None:
+                 scrubber: Scrubber | None = None,
+                 guard_release: Callable[[dict], None] | None = None) -> None:
         self.s = settings
         self.signer = signer
         self.guard_check = guard_check
+        # Gives back the guard's reservation for an order that was checked but not placed (a
+        # preview). Without it, a preview's worst case stays reserved until the next sync.
+        self.guard_release = guard_release
         # Raw I/O: one record per HTTP attempt (sanitized request, full response body). The
         # callable receives plain dicts; headers are never part of a record.
         self.io_log = io_log
@@ -276,8 +288,12 @@ class UsClient:
                     raise OrderStateUnknown(f"{method} {path}: {e!r}") from e
                 last = e
             else:
-                if r.status_code < 400:
+                if 200 <= r.status_code < 300 or (retry and r.status_code < 400):
                     return self._json(r, method, path, retry)
+                if not retry and r.status_code < 400:
+                    # a create or modify answered 1xx or 3xx is not a success, and the order may
+                    # already be placed (audit W6-7): reconcile before acting again
+                    raise OrderStateUnknown(f"{method} {path}: HTTP {r.status_code}, not a success")
                 if r.status_code not in RETRY_STATUS or not retry:
                     if not retry and r.status_code in UNKNOWN_STATUS:
                         raise OrderStateUnknown(f"{method} {path}: HTTP {r.status_code}")
@@ -355,7 +371,11 @@ class UsClient:
         return (await self._call("GET", f"/v1/order/{order_id}")).get("order", {})
 
     async def preview(self, req: dict) -> dict:
-        """Price an order without placing it."""
+        """Price an order without placing it. It is held to the same guard as a create (audit
+        W6-6). Nothing is placed, so the guard's reservation for it is given back at once."""
+        self._check(req)
+        if self.guard_release is not None:
+            self.guard_release(req)
         return await self._call("POST", "/v1/order/preview", body={"request": req})
 
     # ---- orders (keyed, write) ----------------------------------------------------------
@@ -368,8 +388,12 @@ class UsClient:
     async def create(self, req: dict) -> dict:
         self._check(req)
         # One key per logical call, passed to every attempt of it (uuid4, as the docs ask).
-        return await self._call("POST", "/v1/orders", body=req, retry=False,
-                                idem_key=str(uuid.uuid4()))
+        r = await self._call("POST", "/v1/orders", body=req, retry=False,
+                             idem_key=str(uuid.uuid4()))
+        if r is None:
+            # a 2xx with no body carries no order id: placed or not, the order cannot be tracked
+            raise OrderStateUnknown("POST /v1/orders: HTTP 2xx with an empty body, no order id")
+        return r
 
     async def modify(self, order_id: str, req: dict, intent: str) -> None:
         """Cancel-replace. v1 modify has no intent field; the guard needs it."""

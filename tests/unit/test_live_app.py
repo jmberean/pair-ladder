@@ -16,13 +16,20 @@ from ledger.store import Ledger
 from metadata.monitor import extract_rule_snapshot, snapshot_regime_id
 from risk.guard import Caps, Guard
 from strategy.live import calendar, kpi
-from strategy.live.app import Fill, LiveApp, Order
+from strategy.live.app import (
+    WIND_DOWN_DONE,
+    YOUNG_ORDER_S,
+    Fill,
+    LiveApp,
+    Order,
+)
+from strategy.live.cash import position_flow
 from strategy.live.exits import net_fee_per_contract
 from strategy.live.params import LiveParams
 from strategy.live.quoter import Want
 from strategy.mvp_maker import EventLog
 from venues.pm_us.books import VenueBooks
-from venues.pm_us.client import ApiError
+from venues.pm_us.client import WIRE_MS, ApiError
 from venues.pm_us.markets import slug_for
 from venues.pm_us.venue_checks import good_till_iso, parse_time
 
@@ -112,8 +119,10 @@ class FakeVenue:
         self.cash, self.market_doc = 35.0, market()
         self.cancel_all_calls, self.created, self.docs = [], [], {}
         self.open_orders_calls = self.positions_calls = self.balances_calls = 0
+        self.order_calls = 0
         self.bid, self.ask = 0.74, 0.75
         self.lag_cash, self.cash_lag, self.unlisted = False, [], set()
+        self.pos_shown = None                     # positions listing that lags: shown instead
 
     def _expire(self):
         for o in list(self.orders):
@@ -145,12 +154,14 @@ class FakeVenue:
         return [{k: v for k, v in o.items() if k != "gtt"} for o in self.orders]
 
     async def order(self, oid):
+        self.order_calls += 1
         self._expire()
         return dict(self.docs.get(oid, {}))
 
     async def positions(self):
         self.positions_calls += 1
-        return {SLUG: {"netPositionDecimal": str(self.pos)}} if self.pos else {}
+        pos = self.pos if self.pos_shown is None else self.pos_shown
+        return {SLUG: {"netPositionDecimal": str(pos)}} if pos else {}
 
     async def create(self, req):
         self.guard.check(req)
@@ -198,12 +209,11 @@ class FakeVenue:
         o = next(o for o in self.orders if o["id"] == oid)
         self.orders.remove(o)
         qty, intent = float(o["quantity"]), o["intent"]
-        self.pos += qty if intent in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_SHORT") \
-            else -qty
+        buys_up = intent in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_SHORT")
         up = self._up(intent, float(o["price"]["value"]))
-        flow = {"ORDER_INTENT_BUY_LONG": -qty * up, "ORDER_INTENT_SELL_LONG": qty * up,
-                "ORDER_INTENT_BUY_SHORT": -qty * (1 - up),
-                "ORDER_INTENT_SELL_SHORT": qty * (1 - up)}[intent]
+        # like the venue: a fill nets against the opposite position, whatever its intent
+        flow = position_flow(self.pos, "bid" if buys_up else "ask", up, qty)
+        self.pos += qty if buys_up else -qty
         if self.lag_cash:
             self.cash_lag.append(flow)
         else:
@@ -307,7 +317,7 @@ def test_fill_is_booked_and_window_pnl_settles(env):
     asyncio.run(app._settlements(clock[0]))
     # bought Up at px and paid 1; any taker exit sold at its price, less its net fee
     expect = sum(f.qty * ((1 - f.price) if f.side == "bid" else (f.price - 1))
-                 - (f.qty * net_fee_per_contract(app.p.api_taker_theta, app.p.taker_rebate,
+                 - (f.qty * net_fee_per_contract(app._taker_theta(SLUG), app.p.taker_rebate,
                                                  f.qty, f.price) if f.exit else 0.0)
                  for f in app.fills)
     assert app.results[-1]["pnl"] == pytest.approx(expect, abs=1e-4)
@@ -1255,6 +1265,7 @@ def test_taker_fee_delta_and_bust_reversals(tmp_path, monkeypatch):
 
     app._sleep = sleep
     asyncio.run(app.clock_check(clock[0]))
+    venue.market_doc = market(fee=0.0695)   # the window's theta: the M12 numbers below use it
     frame(books, clock)
     run(app, clock)
     app.cashm.check(clock[0], venue.cash, 0.0)
@@ -1415,8 +1426,13 @@ def test_routine_forced_reconcile_waits_for_the_gap_and_skips_positions(tmp_path
     clock, venue, books, app = _spaced(tmp_path, monkeypatch)
     oid = venue.orders[0]["id"]
     oo, pos = venue.open_orders_calls, venue.positions_calls
-    # a private frame about our order with no fill (NEW, CANCELED): routine
-    app.on_private_frame(clock[0], json.dumps({"order": {"id": oid, "cumQuantity": "0"}}))
+    # a NEW ack (no fill, not terminal) asks for no read at all (W4-3, 2026-12-08)
+    app.on_private_frame(clock[0], json.dumps({"order": {"id": oid, "state": "ORDER_STATE_NEW",
+                                                         "cumQuantity": "0"}}))
+    assert not app._force_reconcile and not app._urgent_reconcile
+    # a terminal frame with no fill is routine: a read, but only at the gap
+    app.on_private_frame(clock[0], json.dumps({"order": {"id": oid, "state": "ORDER_STATE_CANCELED",
+                                                         "cumQuantity": "0"}}))
     assert app._force_reconcile and not app._urgent_reconcile
     clock[0] += 0.3
     frame(books, clock)
@@ -1460,6 +1476,82 @@ def test_failed_cancel_reconciles_at_once(tmp_path, monkeypatch):
     frame(books, clock)
     run(app, clock)
     assert venue.open_orders_calls == oo + 1
+
+
+# ---- a cancel ack costs no lookup or positions read when the venue explains it (Dec 8 run
+# 20261208T045750Z-77893: 294 lookups and 206 positions reads for 197 creates starved creates of
+# rate tokens; limiter wait p50 182 ms against a 63 ms wire ack) --------------------------------
+def _cancel_then_reconcile(tmp_path, monkeypatch, private=None, lookup=True, wait=1.1):
+    clock, venue, books, app = _spaced(tmp_path, monkeypatch)
+    oid = venue.orders[0]["id"]
+    if not lookup:
+        venue.docs.pop(oid)                       # the lookup 404s right after a cancel (Dec 7)
+    asyncio.run(app._cancel(oid, "requote"))
+    if private is not None:
+        app.on_private_frame(clock[0] + 0.006, json.dumps({"order": {"id": oid, **private}}))
+    calls = (venue.order_calls, venue.positions_calls)
+    clock[0] += wait                              # past the forced-reconcile gap
+    frame(books, clock)
+    run(app, clock)
+    return app, venue, oid, (venue.order_calls - calls[0], venue.positions_calls - calls[1])
+
+
+def test_cancel_ack_with_terminal_private_frame_needs_no_lookup_or_positions(tmp_path,
+                                                                            monkeypatch):
+    app, venue, oid, (lookups, pos) = _cancel_then_reconcile(
+        tmp_path, monkeypatch, private={"state": "ORDER_STATE_CANCELED", "cumQuantity": "0"})
+    assert (lookups, pos) == (0, 0)
+    assert oid not in app.orders and oid in app.cancelled
+    assert app.stats["fills"] == 0 and app.q.get(SLUG, 0.0) == 0.0
+
+
+def test_cancel_ack_with_lookup_and_no_fill_skips_positions(tmp_path, monkeypatch):
+    app, venue, oid, (lookups, pos) = _cancel_then_reconcile(tmp_path, monkeypatch)
+    assert (lookups, pos) == (1, 0)               # the order record explains the drop
+    assert oid not in app.orders and app.stats["fills"] == 0
+
+
+def test_cancel_ack_with_nothing_known_still_reads_positions(tmp_path, monkeypatch):
+    # a 404 and no private frame: positions are the only check against a fill that raced the
+    # cancel, so they are read. Past the young period the order is dropped (W5-1, 2026-12-08)
+    app, venue, oid, (lookups, pos) = _cancel_then_reconcile(
+        tmp_path, monkeypatch, lookup=False, wait=YOUNG_ORDER_S + 0.1)
+    assert lookups == 1 and pos == 1
+    assert oid not in app.orders and app.stats["fills"] == 0
+
+
+def test_cancel_ack_young_with_nothing_known_stays_tracked_until_the_young_period(tmp_path,
+                                                                                 monkeypatch):
+    # W5-1: no cumQuantity from any source is never a booking; the order is kept while young
+    app, venue, oid, (lookups, pos) = _cancel_then_reconcile(tmp_path, monkeypatch, lookup=False)
+    assert lookups == 1 and pos == 1
+    assert oid in app.orders and app.orders[oid].absent and app.stats["fills"] == 0
+    assert app.switches.active("k9_reconciliation") is False and app.stats["mismatches"] == 0
+
+
+def test_non_terminal_private_frame_is_not_proof_of_no_fill(tmp_path, monkeypatch):
+    # an earlier NEW frame's cumQuantity 0 is a guess, not the record: positions are read
+    app, venue, oid, (lookups, pos) = _cancel_then_reconcile(
+        tmp_path, monkeypatch, private={"state": "ORDER_STATE_NEW", "cumQuantity": "0"},
+        lookup=False)
+    assert lookups == 1 and pos == 1
+
+
+def test_terminal_private_frame_with_a_raced_fill_books_it_and_reads_positions(tmp_path,
+                                                                              monkeypatch):
+    clock, venue, books, app = _spaced(tmp_path, monkeypatch)
+    oid = venue.orders[0]["id"]
+    venue.fill(oid)                               # the fill lands before the cancel
+    asyncio.run(app._cancel(oid, "requote"))
+    app.on_private_frame(clock[0] + 0.006, json.dumps(
+        {"order": {"id": oid, "state": "ORDER_STATE_FILLED", "cumQuantity": "1"}}))
+    calls = (venue.order_calls, venue.positions_calls)
+    clock[0] = clock[0] + 0.05                    # a fill frame reconciles at once
+    frame(books, clock)
+    run(app, clock)
+    assert venue.order_calls == calls[0]          # the frame is the record: no lookup
+    assert venue.positions_calls == calls[1] + 1
+    assert app.stats["fills"] == 1 and app.q[SLUG] == 1.0
 
 
 def test_urgent_flag_survives_a_failed_reconcile(tmp_path, monkeypatch):
@@ -1538,7 +1630,8 @@ def test_a_fill_reported_after_the_order_was_dropped_is_still_booked(tmp_path, m
     async def lagging_positions():
         return {}
     venue.positions = lagging_positions
-    clock[0] += 1.1                          # routine reconcile before the frame: 404, dropped
+    # Past the young period (W5-1): a cancel-acked order no record or frame explains is dropped
+    clock[0] += YOUNG_ORDER_S + 0.1          # routine reconcile before the frame: 404, dropped
     frame(books, clock)
     run(app, clock)
     assert oid not in app.orders and oid in app._dropped
@@ -1556,7 +1649,7 @@ def test_a_fill_reported_after_the_order_was_dropped_is_still_booked(tmp_path, m
 def test_k9_ghost_covers_dropped_orders_so_a_late_report_is_not_booked_twice(
         tmp_path, monkeypatch):
     clock, venue, books, app, oid, t_fill, fill_frame = _run3(tmp_path, monkeypatch)
-    clock[0] += 1.1                          # positions show the fill first: K9 ghost
+    clock[0] += YOUNG_ORDER_S + 0.1          # past the young period: the gap decides now
     frame(books, clock)
     run(app, clock)
     assert app.stats["mismatches"] == 1 and app.q[SLUG] == 1.0
@@ -1766,3 +1859,475 @@ def test_ended_windows_are_unsubscribed_after_the_markout_grace(env):
     asyncio.run(app._settlements(clock[0]))
     assert set(first) <= set(app.stream.removed)
     assert SLUG not in app.subscribed and SLUG not in app._sub_rids
+
+
+def test_two_fills_in_one_reconcile_net_against_each_other(env):
+    """Live run 20261207T223754Z-40866: a bid (0.26) and an ask (0.30) filled inside one
+    reconcile. self.q moves only when the reconcile ends, so the ask was booked against q = 0
+    as a new short (-0.70) instead of closing the long (+0.30); K11 latched on +1.00."""
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    now = clock[0]
+    bid = Order("B1", SLUG, "bid", 0.26, 1.0, 1.0, now, 0.26, intent="ORDER_INTENT_BUY_LONG")
+    ask = Order("A1", SLUG, "ask", 0.30, 1.0, 1.0, now, 0.30, intent="ORDER_INTENT_BUY_SHORT")
+    n0 = len(app.cashm.flows)
+    assert app._on_fill(bid, 1.0, now) == 1.0
+    assert app._on_fill(ask, 1.0, now) == -1.0
+    flows = [a for _, a in list(app.cashm.flows)[n0:]]
+    assert flows == pytest.approx([-0.26, 0.30])
+    assert app._q_now(SLUG) == pytest.approx(0.0)
+    assert app.fills[-1].rec is not None
+
+
+def test_a_positions_listing_that_lags_a_booked_fill_is_not_a_mismatch(env):
+    """Live run 20261208T002653Z-51490: the order record showed our bid filled, three
+    positions reads over 1.5 s still showed the old position, and kill switch 9 booked a ghost
+    against a real fill. A listing that still shows the pre-fill position is a REST lag for up
+    to POS_LAG_GRACE_S; then the listing catches up and nothing was frozen."""
+    clock, venue, books, app = env
+    app.p = replace(app.p, exit_min_qty=1e9)     # hold the fill: no exit hides the lag
+    frame(books, clock)
+    run(app, clock)
+    venue.pos_shown = 0.0                         # the listing has not caught up yet
+    venue.fill(venue.orders[0]["id"])
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.fills and app.q[SLUG] == 1.0
+    assert not app.switches.active("k9_reconciliation") and app.stats["mismatches"] == 0
+    venue.pos_shown = None                        # caught up
+    clock[0] += app.p.reconcile_positions_s + 1.0
+    frame(books, clock)
+    run(app, clock)
+    assert not app.switches.active("k9_reconciliation") and app.q[SLUG] == 1.0
+    assert SLUG not in app._pos_lag
+
+
+def test_a_positions_lag_that_outlasts_the_grace_still_freezes(env):
+    from strategy.live.app import POS_LAG_GRACE_S
+    clock, venue, books, app = env
+    app.p = replace(app.p, exit_min_qty=1e9)     # hold the fill: no exit hides the lag
+    frame(books, clock)
+    run(app, clock)
+    venue.pos_shown = 0.0
+    venue.fill(venue.orders[0]["id"])
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert not app.switches.active("k9_reconciliation")
+    clock[0] += POS_LAG_GRACE_S + app.p.reconcile_positions_s + 1.0
+    frame(books, clock)
+    run(app, clock)
+    assert app.switches.active("k9_reconciliation") and app.stats["mismatches"] == 1
+
+
+def test_a_private_position_frame_confirms_a_lagging_listing(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    app._priv_pos[SLUG] = (clock[0] + 1.0, 1.0)  # the venue pushed the new position
+    app._prev_reconcile_t = clock[0]
+    rc = type("R", (), {})()
+    from strategy.live.app import _Recon
+    rc = _Recon(q_old=0.0, inferred=1.0, pos={SLUG: 0.0}, gap=-1.0)
+    assert app._rest_lag(SLUG, clock[0] + 1.0, rc)
+    rc2 = _Recon(q_old=0.0, inferred=0.0, pos={SLUG: 0.0}, gap=-1.0)   # nothing booked
+    app._pos_lag.clear()
+    app._priv_pos.clear()
+    assert not app._rest_lag(SLUG, clock[0] + 1.0, rc2)                # a real mismatch
+
+
+def test_only_maker_fills_with_a_fresh_mark_feed_the_markout_breaker(env):
+    """Dec 8 breaker calibration: taker exits (negative 5 s markout by construction) and marks
+    from a stale book must not count toward the markout breaker."""
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    t0 = clock[0]
+    maker = Fill(t0, SLUG, "bid", 0.74, 1.0, 0.745, fid="m1", t_src="private")
+    exit_ = Fill(t0, SLUG, "ask", 0.73, 1.0, 0.745, exit=True, fid="x1", t_src="private")
+    app.fills += [maker, exit_]
+    n0 = len(app.risk.markouts)
+    clock[0] = t0 + 4.9
+    frame(books, clock)                          # a fresh frame just before t + 5 s
+    clock[0] = t0 + 5.5
+    app._markouts(clock[0])
+    assert "5" in maker.marks and "5" in exit_.marks
+    assert len(app.risk.markouts) == n0 + 1      # the maker fill only
+    stale = Fill(clock[0], SLUG, "bid", 0.74, 1.0, 0.745, fid="m2", t_src="private")
+    app.fills.append(stale)
+    clock[0] += 9.0                              # no frame since: the 5 s mark is ~4 s old
+    app._markouts(clock[0])
+    assert "5" in stale.marks and len(app.risk.markouts) == n0 + 1
+
+
+def _trend_frames(books, clock, mids):
+    for dt, bid in mids:
+        clock[0] += dt
+        frame(books, clock, bid=bid, ask=round(bid + 0.01, 2))
+
+
+def test_trend_guard_blocks_the_bid_against_a_falling_60s_trend(env):
+    """Dec 8 win/loss analysis: fills against the venue's 60 s trend lose. With
+    trend_guard_c = 3, a 4c fall over 60 s blocks new bids; the guard needs a full window of
+    history before it acts."""
+    clock, venue, books, app = env
+    app.p = replace(app.p, trend_guard_c=3.0)
+    frame(books, clock, bid=0.74, ask=0.75)
+    run(app, clock)
+    _trend_frames(books, clock, [(20.0, 0.73), (20.0, 0.72), (21.0, 0.70)])
+    run(app, clock)
+    assert app.decision.reason and "bid blocked: against a -4.0c 60 s trend" in app.decision.reason
+    assert not any(w.side == "bid" for w in app.decision.wants)
+
+
+def test_trend_guard_needs_a_full_window_and_ignores_small_moves(env):
+    clock, venue, books, app = env
+    app.p = replace(app.p, trend_guard_c=3.0)
+    frame(books, clock, bid=0.74, ask=0.75)
+    run(app, clock)
+    _trend_frames(books, clock, [(10.0, 0.70)])          # 4c in 10 s: not a full 60 s window
+    run(app, clock)
+    assert "trend" not in (app.decision.reason or "")
+    _trend_frames(books, clock, [(55.0, 0.69)])          # 60 s+ now, but only -1c since then
+    run(app, clock)
+    assert app._trend(SLUG, books.books[SLUG], 60.0) is not None
+    assert "trend" not in (app.decision.reason or "")
+
+
+def test_next_pilot_has_identical_strategy_parameters_in_both_arms():
+    from config import loader
+    from strategy.live.params import LiveParams
+    p = LiveParams.from_config(loader.load("live_us"))
+    assert p.trend_guard_c == 0.0
+    start_b = p.horizon_s                                # odd window: arm B
+    arm, pb = p.arm(start_b)
+    assert arm == "B" and pb.trend_guard_c == p.trend_guard_c
+    assert pb.k_side_block == p.k_side_block
+    assert pb.gtd_s == p.gtd_s
+    assert p.arm(0)[0] == "A"
+
+
+def test_a_window_an_earlier_run_left_open_is_settled_in_the_ledger_only(tmp_path, monkeypatch):
+    """Dec 8: a run stopped holding 3 contracts; the venue settled them after it ended, the
+    ledger never did, and the dashboard marked them at a stale price. At start the app books
+    such a settlement in the ledger, without a cash flow (the payout is already in the balance)."""
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    caps = Caps(10.0, 5.0, 10.0, 4, ("cpc-btc-updown-",), tmp_path / "KILL")
+    guard = Guard(caps, "unverified")
+    venue = FakeVenue(guard, clock)
+    books = VenueBooks()
+    ledger = Ledger(tmp_path / "ledger")
+    old = "cpc-btc-updown-5m-2026-11-29-1000z"
+    ledger.record_fill("old:1", order_id="o-old", market_slug=old, intent="ORDER_INTENT_BUY_LONG",
+                       side="bid", price="0.20", qty="3", liquidity="maker", local_ts=clock[0])
+    assert ledger.positions() == {old: Decimal("3")}
+    app = LiveApp(venue, guard, LiveParams(require_gtd=False), "unverified",
+                  EventLog(tmp_path / "ev"), FakeFeed(clock), books, FakeStream(),
+                  clock_probe=lambda: (0.0, 0.1), ledger=ledger)
+    app.gtd_checked = app.conv_checked = True
+    frame(books, clock)
+    run(app, clock)                                   # the first reconcile captures the start
+    assert old in app.settle_due and old in app._ledger_only_settle
+    flows_before = list(app.cashm.flows)
+    venue.market_doc = market(resolved_up=False, slug=old)
+    clock[0] += 16.0                                  # past the 15 s retry of an unresolved lookup
+    asyncio.run(app._settlements(clock[0]))
+    assert old not in app.settle_due and ledger.positions() == {}
+    assert ledger.expected_cash() == Decimal("-0.60")   # bought 3 at 0.20, Down won: no payout
+    assert list(app.cashm.flows) == flows_before        # no cash flow for an old payout
+
+
+def test_a_new_quote_needs_a_margin_below_the_risk_limit_and_a_resting_one_does_not():
+    """Dec 8: p_fair jittering around the window worst-case limit placed and cancelled the same
+    bid every few hundred ms. New quotes must clear the limit by LIMIT_PLACE_MARGIN; a resting
+    quote is held to the limit itself, so it does not flip back and forth."""
+    from strategy.live.risk import LIMIT_PLACE_MARGIN, Risk
+    p = LiveParams(l_w_usd=5.0, d_max_usd_per_bp=1e9, v_max_usd=1e9)
+    r = Risk(p)
+    q, size = 5.0, 1.0
+    p_fair = 5.0 * (1 - LIMIT_PLACE_MARGIN / 2) / (q + size)   # worst case between the bounds
+    assert "bid" in r.blocked_sides(q, p_fair, 1.0, size=size)               # new: blocked
+    assert "bid" not in r.blocked_sides(q, p_fair, 1.0, resting_bid=1.0, size=size)  # resting: kept
+    assert "bid" in r.blocked_sides(q, 5.0 / 6.0 + 0.001, 1.0, resting_bid=1.0, size=size)
+
+
+# ---- dashboard WIND DOWN (2026-12-08) --------------------------------------------------------
+
+def _tick_until(app, clock, books, pred, *, slug=SLUG, n=30, step=1.1):
+    """Advance the fake clock and tick until `pred()` holds. The steps clear the one-second
+    forced-reconcile gap, so a cancel is read back within a tick or two."""
+    for _ in range(n):
+        if pred():
+            return True
+        clock[0] += step
+        frame(books, clock, slug=slug)
+        run(app, clock)
+    return pred()
+
+
+def test_wind_down_with_nothing_open_stops_on_its_own(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    assert venue.orders
+    n = len(venue.created)
+    app.wind_down = True
+    run(app, clock)                              # the resting quote is cancelled, not replaced
+    assert app.decision.reason == "winding down" and venue.orders == []
+    assert not app.stop_request
+    assert _tick_until(app, clock, books, lambda: app.stop_request)
+    assert app.exit_reason == WIND_DOWN_DONE
+    assert len(venue.created) == n                # no quote and no taker order on the way out
+
+
+def test_wind_down_holds_a_position_to_settlement_and_stops_after_it_is_booked(
+        tmp_path, monkeypatch):
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    app.wind_down = True
+    assert _tick_until(app, clock, books, lambda: not app.orders)
+    assert app._wind_down_wait() == f"waiting: position 1 in {SLUG} to settle"
+    n = len(venue.created)
+    for _ in range(3):                           # the held long: nothing quoted, nothing sold
+        clock[0] += 1.1
+        frame(books, clock)
+        run(app, clock)
+    assert len(venue.created) == n and not app.stop_request and app.q[SLUG] == 1.0
+    # the window ends; the venue resolves the old window when it is ready
+    slug2 = "cpc-btc-updown-5m-2026-11-29-1018z"
+    settled = {}
+
+    async def market_for(slug):
+        if slug == SLUG and SLUG in settled:
+            return market(resolved_up=settled[SLUG])
+        return venue.market_doc
+    venue.market = market_for
+    clock[0] = T0 + 350.0
+    venue.market_doc = market(slug=slug2, start=T0 + 300, end=T0 + 600)
+    frame(books, clock, slug=slug2)
+    run(app, clock)
+    assert app.window.slug == slug2 and len(venue.created) == n    # the new window: not quoted
+    assert app._wind_down_wait() == f"waiting: settlement of {SLUG}"
+    assert not app.stop_request
+    settled[SLUG] = True
+    venue.cash += 1.0                            # Up won: the long pays $1 a contract
+    clock[0] += 20.0
+    frame(books, clock, slug=slug2)
+    run(app, clock)
+    assert app.results[-1]["slug"] == SLUG and app.results[-1]["up_won"] is True
+    assert _tick_until(app, clock, books, lambda: app.stop_request, slug=slug2)
+    assert app.exit_reason == WIND_DOWN_DONE and len(venue.created) == n
+
+
+def test_wind_down_run_loop_stops_by_itself_and_never_sends_a_taker_order(env):
+    clock, venue, books, app = env
+    app.flatten_on_stop = True                   # would flatten an orderly stop; this one must not
+    frame(books, clock)
+
+    async def go():
+        async def ticker():                      # the fake clock moves with the loop
+            while True:
+                clock[0] += 0.2
+                frame(books, clock)
+                await asyncio.sleep(0.01)
+        tk = asyncio.create_task(ticker())
+        task = asyncio.create_task(app.run(duration_s=None))
+        for _ in range(400):
+            await asyncio.sleep(0.01)
+            if venue.orders:
+                break
+        app.wind_down = True
+        try:
+            return await asyncio.wait_for(task, 10)
+        finally:
+            tk.cancel()
+
+    out = asyncio.run(go())
+    assert app.exit_reason == WIND_DOWN_DONE and out["placed"] >= 1
+    assert venue.orders == [] and app.flatten_result is None
+    assert all(r["participateDontInitiate"] for r in venue.created)
+
+
+def test_wind_down_stop_never_flattens_even_with_flatten_on_stop(tmp_path, monkeypatch):
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    app.flatten_on_stop, app.exit_reason = True, WIND_DOWN_DONE
+    n = len(venue.created)
+    asyncio.run(app._shutdown([], None))
+    assert not [r for r in venue.created[n:] if r["intent"] == "ORDER_INTENT_SELL_LONG"]
+    assert app.flatten_result is None and venue.orders == []
+
+
+def test_wind_down_status_says_what_it_waits_for(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    snap = app.snapshot()
+    assert snap["wind_down"] is False and snap["wind_down_status"] is None
+    app.wind_down = True
+    assert app.snapshot()["wind_down_status"] == "waiting: 1 open orders"
+    assert app.snapshot()["wind_down"] is True
+
+
+# ---- post-only crosses reported on a private frame (Dec 8: 34 never reached the breaker) ----
+
+POSTONLY_TEXT = "Order may participate but not initiate in the market"
+
+
+def _reject_frame(oid: str, *, text: str = POSTONLY_TEXT,
+                  reason: str = "ORD_REJECT_REASON_EXCHANGE_OPTION") -> str:
+    """A private order frame as the venue sends a post-only cross (Dec 8 raw log): the state is
+    on the order record, the text and reason on the execution that carries it."""
+    return json.dumps({"requestId": "pl-rec-0", "subscriptionType": "SUBSCRIPTION_TYPE_ORDER",
+                       "orderSubscriptionUpdate": {"execution": {
+                           "id": f"E-{oid}", "type": "EXECUTION_TYPE_REJECTED", "text": text,
+                           "orderRejectReason": reason,
+                           "order": {"id": oid, "cumQuantity": 0, "leavesQuantity": 0,
+                                     "state": "ORDER_STATE_REJECTED"}}}})
+
+
+def test_reject_frame_that_beats_the_create_response_is_counted_once_it_is_stored(env):
+    clock, venue, books, app = env
+    orig = venue.create
+
+    async def frame_first(req):                  # the venue's frame arrives before the answer
+        oid = f"o{venue.n + 1}"
+        app.on_private_frame(clock[0], _reject_frame(oid))
+        r = await orig(req)
+        venue.orders = [o for o in venue.orders if o["id"] != oid]   # and it refused the quote
+        venue.docs[oid]["state"] = "ORDER_STATE_REJECTED"
+        return r
+
+    venue.create = frame_first
+    frame(books, clock)
+    run(app, clock)
+    venue.create = orig
+    assert app.stats["postonly_rejected"] == 1
+    assert [k for _, k in app.risk.orders] == ["postonly"]          # reclassified, not added
+    assert app._priv_final["o1"][0] == "ORDER_STATE_REJECTED"
+    ev = [e for e in app.recent if e["kind"] == "postonly_reject"]
+    assert len(ev) == 1 and ev[0]["source"] == "private_ws" and ev[0]["id"] == "o1"
+    # the order leaves through the usual terminal path at the next reconcile
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert "o1" not in app.orders and "o1" in app._dropped
+    assert app.stats["postonly_rejected"] == 1
+
+
+def test_repeated_reject_frames_count_once_and_leave_one_risk_entry(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    oid = venue.orders[0]["id"]
+    venue.orders = []                            # the venue refused it: nothing rests
+    venue.docs[oid]["state"] = "ORDER_STATE_REJECTED"
+    for _ in range(3):
+        app.on_private_frame(clock[0], _reject_frame(oid))
+    assert app.stats["postonly_rejected"] == 1
+    assert [k for _, k in app.risk.orders] == ["postonly"]
+    assert app.snapshot()["stats"]["postonly_rejected"] == 1
+
+
+def test_a_rejection_that_is_not_a_post_only_cross_is_not_counted(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    oid = venue.orders[0]["id"]
+    app.on_private_frame(clock[0], _reject_frame(oid, text="Insufficient funds",
+                                                 reason="ORD_REJECT_REASON_OTHER"))
+    assert app.stats["postonly_rejected"] == 0
+    assert app._priv_final[oid][0] == "ORDER_STATE_REJECTED"   # still terminal, still dropped
+    assert len(app._early_private) == 0          # a frame for a tracked order is not held
+
+
+def test_an_early_frame_for_an_unknown_order_expires_unapplied(env):
+    clock, venue, books, app = env
+    app.on_private_frame(clock[0], _reject_frame("never-ours"))
+    assert len(app._early_private) == 1
+    clock[0] += 6.0                               # past EARLY_PRIVATE_S
+    app.on_private_frame(clock[0], _reject_frame("also-not-ours"))
+    assert [oid for _, oid, _ in app._early_private] == ["also-not-ours"]
+    assert app.stats["postonly_rejected"] == 0
+
+
+# ---- fee: the window's coefficient, not the configured theta (Dec 7 charge: $0.05) ---------
+
+def test_taker_fee_uses_the_windows_coefficient_and_matches_the_dec7_charge(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    assert app.window.fee_coefficient == 0.11 and app._taker_theta() == 0.11
+    o = Order("ex", SLUG, "ask", 0.62, 2.0, 2.0, clock[0], 0.62, exit=True,
+              intent="ORDER_INTENT_SELL_LONG")
+    # 0.11 x 2 x 0.62 x 0.38 = 0.0518, rounded to the cent; 0.0695 would give $0.03
+    assert app._taker_fee_delta(o, 0.0, 2.0) == Decimal("0.05")
+    app.window = replace(app.window, fee_coefficient=None)  # unknown: the configured fallback
+    assert app._taker_theta() == app.p.api_taker_theta
+    assert app._taker_fee_delta(o, 0.0, 2.0) == us_taker_fee(f"{app.p.api_taker_theta}", "2",
+                                                             "0.62")
+
+
+# ---- hot log: the book's age at the wire ---------------------------------------------------
+
+def test_hot_log_book_age_at_the_wire_is_age_at_send_plus_limiter_wait(env):
+    clock, venue, books, app = env
+    hot = []
+    app._write = lambda stream, rec, **kw: hot.append(rec) if stream == "hot" else None
+    orig = venue.create
+
+    async def slow_wire(req):                    # the limiter wait is the time before the wire
+        r = await orig(req)
+        WIRE_MS.set(0.0)                         # the whole call counts as our wait
+        return r
+
+    venue.create = slow_wire
+    frame(books, clock)
+    run(app, clock)
+    venue.create = orig
+    (rec,) = [r for r in hot if r["kind"] == "order"]
+    assert rec["book_age_at_wire_ms"] == pytest.approx(
+        rec["book_age_at_send_ms"] + rec["limiter_wait_ms"], abs=0.002)
+
+
+# ---- the summary survives an interrupted shutdown (run 66676) -------------------------------
+
+class _Capture:
+    """The durable log's surface the summary reads and writes."""
+    failed, dropped, records, root = None, 0, {}, None
+
+    def __init__(self):
+        self.written = {}
+
+    def flush(self):
+        pass
+
+    def write_json(self, name, obj):
+        self.written[name] = obj
+
+
+def test_summary_is_written_even_when_a_cancellation_interrupts_shutdown(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    app.capture, app.run_id = _Capture(), "t-interrupted"
+
+    async def cancelled(slugs=None):             # Ctrl-C lands inside the shutdown's cancel
+        raise asyncio.CancelledError()
+
+    venue.cancel_all = cancelled
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(app._shutdown([], None))
+    assert "summary_t-interrupted.json" in app.capture.written
+    assert app.capture.written["summary_t-interrupted.json"]["run_id"] == "t-interrupted"
+
+
+def test_wind_down_before_the_venue_checks_stops_without_placing_their_orders(checked):
+    """The checks place orders of their own; a wind-down that starts first places none."""
+    clock, venue, books, app = checked(convention="yes")
+    app.wind_down = True
+    frame(books, clock)
+    run(app, clock)
+    assert app.stop_request and app.exit_reason == WIND_DOWN_DONE
+    assert venue.created == [] and not app.checks

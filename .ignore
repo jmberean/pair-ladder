@@ -1,0 +1,10 @@
+data/
+reports/
+.venv/
+.pytest_cache/
+.ruff_cache/
+uv.lock
+*.parquet
+*.csv
+*.jsonl
+*.log

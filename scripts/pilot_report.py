@@ -30,6 +30,11 @@ if str(ROOT) not in sys.path:
 
 from strategy.live import kpi  # noqa: E402
 
+try:
+    import orjson
+except ImportError:  # the report still runs on the standard library
+    orjson = None
+
 STREAMS = (
     "events",
     "raw/venue",
@@ -47,6 +52,18 @@ DEFAULT_ROOT = DEFAULT_DATA / "live"
 
 
 # ---- loading ------------------------------------------------------------------------------
+def loads(text: str | bytes):
+    """orjson when it is installed (the same values as json, and faster on the raw logs), else
+    json. orjson refuses NaN and Infinity literals, which the app's json writer can emit, so a
+    line orjson rejects is read by json, as before."""
+    if orjson is not None:
+        try:
+            return orjson.loads(text)
+        except ValueError:
+            pass
+    return json.loads(text)
+
+
 def _jsonl(path: Path) -> list[dict]:
     out = []
     with path.open(encoding="utf-8") as f:
@@ -55,7 +72,7 @@ def _jsonl(path: Path) -> list[dict]:
             if not line:
                 continue
             try:
-                out.append(json.loads(line))
+                out.append(loads(line))
             except json.JSONDecodeError:
                 out.append({"kind": "unreadable_line", "raw": line[:200]})
     return out
@@ -75,9 +92,9 @@ def load_run(root: Path, run_id: str | None) -> dict:
     manifest_path = live / f"manifest_{run_id}.json"
     if not manifest_path.exists():
         raise SystemExit(f"no manifest {manifest_path}")
-    man = json.loads(manifest_path.read_text(encoding="utf-8"))
+    man = loads(manifest_path.read_text(encoding="utf-8"))
     summ_path = live / f"summary_{run_id}.json"
-    summary = json.loads(summ_path.read_text(encoding="utf-8")) if summ_path.exists() else None
+    summary = loads(summ_path.read_text(encoding="utf-8")) if summ_path.exists() else None
     streams: dict[str, list[dict]] = {s: [] for s in STREAMS}
     for s in STREAMS:
         for path in sorted(live.glob(f"{s}_*.jsonl")):
@@ -110,17 +127,37 @@ def _ev(run: dict, kind: str) -> list[dict]:
     return [r for r in run["streams"]["events"] if r.get("kind") == kind]
 
 
-def fills_of(run: dict, dropped: Counter | None = None) -> list[dict]:
+def _no_mid(mark: dict) -> bool:
+    """A mark the app could not take because the book had no mid (one-sided): it has no value."""
+    return mark.get("reason") == "no_mid" or mark.get("cents") is None
+
+
+# the shadow ladder slot the counterfactual edge is read on: anchor | offset | size (contracts)
+LADDER_SLOT = "touch|k0|size 1"
+
+
+def _slot(shadow: dict) -> str:
+    return f"{shadow['anchor']}|k{shadow['offset']}|size {shadow['size']:g}"
+
+
+def fills_of(run: dict, dropped: Counter | None = None,
+             missing: Counter | None = None) -> list[dict]:
     """Fill rows with their timely markouts (mark rows joined by fill id).
 
     A mark taken late (kpi.mark_timely: its lag past the horizon, or a book frame older than 1 s
     at t + h) would be measured from a different time than its horizon names, so it is dropped
     and counted in `dropped` by horizon (audit B3). Ghost fills keep their marks here; valid_marks
-    takes them out of every table."""
+    takes them out of every table. A no-mid mark (no value, reason "no_mid") is not a late mark:
+    it is counted in `missing` by horizon for each fill that has no usable mark at that horizon
+    (audit W7-4). Runs before the app wrote them have no such rows."""
     marks: dict[str, dict[str, dict]] = defaultdict(dict)
+    nomid: dict[str, set[str]] = defaultdict(set)
     for r in run["streams"]["fills"]:
         if r.get("kind") == "mark":
-            marks[r["id"]][r["h"]] = r
+            if _no_mid(r):
+                nomid[r["id"]].add(str(r["h"]))
+            else:
+                marks[r["id"]][r["h"]] = r
     out = []
     for r in run["streams"]["fills"]:
         if r.get("kind") != "fill":
@@ -133,8 +170,39 @@ def fills_of(run: dict, dropped: Counter | None = None) -> list[dict]:
                 kept[h] = m["cents"]
             elif dropped is not None:
                 dropped[h] += 1
+        if missing is not None:
+            for h in nomid.get(r["fid"], ()):
+                if h not in kept:
+                    missing[h] += 1
         out.append({**r, "marks": kept})
     return out
+
+
+def ledger_rows_of(run: dict) -> list[dict] | None:
+    """The ledger rows written while this run was up. Ledger rows carry no run id, so they are
+    taken by time: from the manifest's start to the summary's end. A run with no summary (it did
+    not stop cleanly) ends at its last event. None if the run has no start time."""
+    start = run["manifest"].get("started")
+    if start is None:
+        return None
+    end = (run["summary"] or {}).get("ended")
+    if end is None:
+        ts = [r["t"] for r in run["streams"]["events"] if isinstance(r.get("t"), int | float)]
+        end = max(ts, default=start)
+    return [
+        r for r in run["ledger"]
+        if isinstance(r.get("local_ts"), int | float) and start <= r["local_ts"] <= end
+    ]
+
+
+def _app_field(run: dict, key: str):
+    """A field the app writes into the summary (top level, or under its kpis) or its last rolling
+    kpi row. None for runs written before the app wrote it."""
+    summ = run["summary"] or {}
+    for src in (summ, summ.get("kpis") or {}, rolling_of(run) or {}):
+        if isinstance(src, dict) and src.get(key) is not None:
+            return src[key]
+    return None
 
 
 def windows_of(run: dict) -> list[dict]:
@@ -146,15 +214,28 @@ def rolling_of(run: dict) -> dict | None:
     return rows[-1] if rows else None
 
 
-def shadow_of(run: dict) -> list[dict]:
+def shadow_of(run: dict, missing: Counter | None = None) -> list[dict]:
+    """Join shadow fills with their mark values and count missing marks by horizon.
+
+    A shadow ID can be shared by partial fills of the same ladder slot. Count each recorded
+    ID and horizon once when its fill exists and the stream has no value for that pair.
+    """
     marks: dict[str, dict[str, float]] = defaultdict(dict)
+    nomid: dict[str, set[str]] = defaultdict(set)
     for r in run["streams"]["shadow"]:
         if r.get("kind") == "mark":
-            marks[r["id"]][r["h"]] = r["cents"]
+            if _no_mid(r):
+                nomid[r["id"]].add(str(r["h"]))
+            else:
+                marks[r["id"]][str(r["h"])] = r["cents"]
     out = []
     for r in run["streams"]["shadow"]:
         if r.get("kind") == "shadow_fill":
-            out.append({**r, "marks": marks.get(r["sid"], {})})
+            sid = r["sid"]
+            kept = marks.get(sid, {})
+            if missing is not None:
+                missing.update(nomid.pop(sid, set()) - kept.keys())
+            out.append({**r, "marks": kept})
     return out
 
 
@@ -190,13 +271,15 @@ def build(run: dict) -> dict:
     p = run["params"]
     man = run["manifest"]
     dropped: Counter = Counter()
-    every = fills_of(run, dropped)
+    missing: Counter = Counter()
+    every = fills_of(run, dropped, missing)
     ghosts = [f for f in every if kpi.is_ghost(f)]  # kill switch 9: outside every KPI (M14)
     fills = [f for f in every if not kpi.is_ghost(f)]
     wins = windows_of(run)
-    attempts = (
-        len(_ev(run, "placed")) + len(_ev(run, "rejected")) + len(_ev(run, "postonly_reject"))
-    )
+    # A post-only cross reported on a private frame (source private_ws) came back with a 200, so
+    # its create is already in `placed`; only the HTTP 4xx crosses add attempts (2026-12-08).
+    postonly_http = [r for r in _ev(run, "postonly_reject") if r.get("source") != "private_ws"]
+    attempts = len(_ev(run, "placed")) + len(_ev(run, "rejected")) + len(postonly_http)
     placed = _ev(run, "placed")
     contracts = sum(f["qty"] for f in fills)
     qt = quote_time(run)
@@ -301,15 +384,22 @@ def build(run: dict) -> dict:
     cand = sum(1 for r in _ev(run, "rejected") if r.get("post_only_candidate"))
     rx = re.compile(p.get("postonly_reject_re", "cross|participat|post.?only"), re.I)
     matched = sum(v for (s, pdi, body), v in rej.items() if pdi and rx.search(body))
+    # post-only crosses: the HTTP 4xx ones and the ones a private frame reported after a 200
+    # (source private_ws, Dec 8: 34 of them, never counted before)
     postonly_total = len(_ev(run, "postonly_reject"))
+    matched += sum(1 for r in _ev(run, "postonly_reject")
+                   if r.get("source") == "private_ws" and rx.search(r.get("body") or ""))
     genuine = len(_ev(run, "rejected"))
     # fees, rebates and P&L three ways
     app_net = sum(w.get("net_usd", 0.0) for w in wins)
     fee = sum(w.get("fee_usd", 0.0) for w in wins)
     rebate = sum(w.get("rebate_usd", 0.0) for w in wins)
-    ledger_now = sum(float(r.get("cash_usd", 0.0)) for r in run["ledger"])
+    # the run's own ledger cash: the rows written during the run, not the whole file (which
+    # holds every later run too, W7-2). No expected-cash baseline means no ledger was attached.
+    ledger_rows = ledger_rows_of(run)
     ledger_start = man.get("start", {}).get("ledger_expected_cash")
-    ledger_delta = None if ledger_start is None else ledger_now - ledger_start
+    ledger_delta = None if ledger_start is None or ledger_rows is None else sum(
+        float(r.get("cash_usd", 0.0)) for r in ledger_rows)
     venue_delta = None if not run["summary"] else run["summary"].get("venue_delta_usd")
     tol = p.get("balance_tol_usd", 0.02)
     unexplained = len(_ev(run, "position_mismatch"))
@@ -317,7 +407,8 @@ def build(run: dict) -> dict:
     # VERIFY answers
     verify = verify_items(run, rx)
     # shadow edge and counterfactual cost
-    sh = shadow_of(run)
+    shadow_missing: Counter = Counter()
+    sh = shadow_of(run, shadow_missing)
     shd = [
         {
             "slug": s["slug"],
@@ -331,16 +422,18 @@ def build(run: dict) -> dict:
         }
         for s in sh
     ]
-    shadow_curve = kpi.markout_table(
-        shd, by=lambda f: f"{f['anchor']}|k{f['offset']}|size {f['size']:g}"
-    )
+    shadow_curve = kpi.markout_table(shd, by=_slot)
     blocked = kpi.markout_table(shd, by=lambda f: f["blocked"])
+    # the counterfactual edge is read on one ladder slot only (W2-15): the touch quote, offset 0,
+    # one contract. Summing every slot's size and distance gives a USD figure that is not an edge.
     blocked_cost = {}
     for reason in sorted({f["blocked"] for f in shd}):
-        rows = [f for f in shd if f["blocked"] == reason and "settle" in f["marks"]]
+        rows = [f for f in shd if f["blocked"] == reason and _slot(f) == LADDER_SLOT
+                and "settle" in f["marks"]]
         qty = sum(f["qty"] for f in rows)
         pnl = sum(f["qty"] * f["marks"]["settle"] for f in rows)
         blocked_cost[reason] = {
+            "slot": LADDER_SLOT,
             "fills": len(rows),
             "contracts": round(qty, 3),
             "settle_c_per_contract": None if not qty else round(pnl / qty, 3),
@@ -407,6 +500,20 @@ def build(run: dict) -> dict:
     hot["ws_lag_ms_p99_median_per_minute"] = statistics.median(
         [r["ws_lag_ms_p99"] for r in lag_rows if r.get("ws_lag_ms_p99") is not None] or [0.0]
     )
+    # fields the app writes from its own counters: each is None for a run that predates it
+    stats = (run["summary"] or {}).get("stats") or {}
+    two_s = _app_field(run, "two_sided_s")
+    two_up = _app_field(run, "two_sided_uptime")
+    nomid_seen = "marks_no_mid" in stats or any(
+        r.get("kind") == "mark" and _no_mid(r) for r in run["streams"]["fills"]
+    )
+    marks_missing = None if not nomid_seen else {
+        **{str(h): 0 for h in kpi.HORIZONS}, **dict(missing)}
+    shadow_nomid_seen = any(
+        r.get("kind") == "mark" and _no_mid(r) for r in run["streams"]["shadow"]
+    )
+    shadow_marks_missing = None if not shadow_nomid_seen else {
+        **{str(h): 0 for h in kpi.HORIZONS}, **dict(shadow_missing)}
     comp = [r for r in run["streams"]["competition"] if r.get("kind") == "penny"]
     roll = rolling_of(run) or {}
     cap = roll.get("capital", {})
@@ -461,6 +568,10 @@ def build(run: dict) -> dict:
         "quote_s": round(quote_s, 1),
         "live_s": round(live_s, 1),
         "uptime": None if live_s <= 0 else quote_s / live_s,
+        "two_sided_s": two_s,
+        "two_sided_uptime": two_up,
+        "cooldown_skips": stats.get("cooldown_skips"),
+        "marks_missing_no_mid": marks_missing,
         "inventory_abs_q": inv,
         "s_e_bp": {
             "n": len(s_e),
@@ -516,6 +627,7 @@ def build(run: dict) -> dict:
         "halts": len(_ev(run, "kill_switch")),
         "verify": verify,
         "shadow_curve": shadow_curve,
+        "shadow_marks_missing_no_mid": shadow_marks_missing,
         "blocked_markout": blocked,
         "blocked_cost": blocked_cost,
         "regime": regime,
@@ -532,11 +644,44 @@ def build(run: dict) -> dict:
     }
 
 
+def _horizon_key(h: str) -> tuple:
+    """Numeric horizons in order, then the settlement mark."""
+    return (0, int(h), "") if h.isdigit() else (1, 0, h)
+
+
+def _private_postonly_texts(run: dict, rx) -> Counter:
+    """The venue's text for each order a private frame reports rejected as a post-only cross
+    (the execution beside the REJECTED order record, Dec 8 raw log), once per order id. Other
+    rejections are not post-only and are left out."""
+    seen: set[tuple[str, str]] = set()
+
+    def walk(obj) -> None:
+        if isinstance(obj, dict):
+            o = obj.get("order")
+            if isinstance(o, dict) and str(o.get("state") or "").endswith("REJECTED"):
+                for holder in (obj, o):
+                    text = str(holder.get("text") or "")
+                    reason = str(holder.get("orderRejectReason") or "")
+                    if rx.search(text) or reason == "ORD_REJECT_REASON_EXCHANGE_OPTION":
+                        seen.add((str(o.get("id")), (text or reason)[:200]))
+                        break
+            for v in obj.values():
+                walk(v)
+        elif isinstance(obj, list):
+            for x in obj:
+                walk(x)
+
+    for r in run["streams"]["raw/private"]:
+        with contextlib.suppress(Exception):
+            walk(loads(r.get("raw", "")))
+    return Counter(text for _, text in seen)
+
+
 def verify_items(run: dict, rx) -> dict:
     """Answers the wire can settle: the VERIFY list in docs/mvp_live_us.md."""
     out: dict = {}
     venue = run["streams"]["raw/venue"]
-    # post-only reject text
+    # post-only reject text: the HTTP 4xx ones, and the ones on private frames after a 200
     texts = Counter(
         ((r.get("resp") or "")[:200])
         for r in venue
@@ -544,6 +689,7 @@ def verify_items(run: dict, rx) -> dict:
         and r.get("status", 0) >= 400
         and (r.get("body") or {}).get("participateDontInitiate")
     )
+    texts.update(_private_postonly_texts(run, rx))
     out["postonly_reject_texts"] = texts.most_common(5)
     out["postonly_regex"] = {
         "regex": run["params"].get("postonly_reject_re"),
@@ -566,12 +712,12 @@ def verify_items(run: dict, rx) -> dict:
     for r in venue:
         body = r.get("body") if isinstance(r.get("body"), dict) else None
         with contextlib.suppress(Exception):
-            walk(json.loads(r["resp"]) if r.get("resp") else None)
+            walk(loads(r["resp"]) if r.get("resp") else None)
         if body is not None:
             walk(body)
     for r in run["streams"]["raw/private"]:
         with contextlib.suppress(Exception):
-            walk(json.loads(r.get("raw", "")))
+            walk(loads(r.get("raw", "")))
     out["fee_fields_seen"] = {k: v for k, v in list(fee_keys.items())[:20]}
     # does the venue's cash balance hold back resting bids? Settled once by the app's K11
     # classifier (audit 3.3), which logs balance_reserves_classified. Comparing balance snapshots
@@ -618,7 +764,7 @@ def verify_items(run: dict, rx) -> dict:
     for r in venue:
         if r.get("path") == "/v1/portfolio/positions" and r.get("resp"):
             with contextlib.suppress(Exception):
-                for pos in (json.loads(r["resp"]).get("positions") or {}).values():
+                for pos in (loads(r["resp"]).get("positions") or {}).values():
                     net = pos.get("netPositionDecimal")
                     if net not in (None, "") and float(net) < 0:
                         signs["negative"] += 1
@@ -830,7 +976,9 @@ def gate_rows(run: dict, m: dict) -> list[dict]:
         0,
         "within tolerance + estimated rebates",
         None if gap_lv is None else abs(gap_lv) <= m["tol"] + m["rebate"],
-        note="app minus ledger: "
+        # The app counts settled windows only, so a window open at the stop shows here as a
+        # gap, not an error (audit W7-3).
+        note="app (realised, settled windows only) minus ledger: "
         + _f(None if m["ledger_delta"] is None else round(m["app_net"] - m["ledger_delta"], 4), 4),
     )
     return rows
@@ -866,7 +1014,9 @@ def render(r: dict) -> str:
         f"fills {o['fills']}  contracts {o['contracts']}  fills per quote-minute "
         f"{_f(r['fill_rate']['per_quote_minute'])}  windows quoted {r['fill_rate']['windows_quoted']}"
         f"  with a fill {r['fill_rate']['windows_with_fill']}  quoting uptime {_f(r['uptime'])}"
+        f"  two-sided uptime {_f(r['two_sided_uptime'])}"
     )
+    w(f"cooldown skips (requote cooldown, not 429s): {_f(r['cooldown_skips'])}")
     g = r["ghost_fills"]
     w(
         f"ghost fills (kill switch 9: venue fill we did not see, assumed price and time; in no "
@@ -916,6 +1066,11 @@ def render(r: dict) -> str:
         f"  marks dropped as late (lag past the horizon, or book older than 1 s at t+h): "
         f"{r['marks_dropped_late'] or 'none'}"
     )
+    mm = r["marks_missing_no_mid"]
+    for hk in (sorted(mm, key=_horizon_key) if mm is not None else ("1", "5", "30", "60")):
+        n = "-" if mm is None else mm[hk]
+        label = "settle" if hk == "settle" else f"{hk} s"
+        w(f"  {label} marks missing (no mid): {n}")
     est = r["estimated_fills"]["n"]
     w(
         f"  estimated-time fills: {est} (time is the midpoint of a reconcile interval). Their 1 s "
@@ -968,7 +1123,14 @@ def render(r: dict) -> str:
     w("\n== SHADOW LADDER (hypothetical quotes; markouts in c per contract)")
     for k, x in r["shadow_curve"].items():
         w(f"  {k:>22}: 5 s {_ci(x.get('5', {}))}  settle {_ci(x.get('settle', {}))}")
-    w("  counterfactual edge of each blocking reason (cost = -edge if positive):")
+    mm = r.get("shadow_marks_missing_no_mid")
+    horizons = sorted(mm, key=_horizon_key) if mm is not None else map(str, kpi.HORIZONS)
+    for hk in horizons:
+        n = "-" if mm is None else mm[hk]
+        label = "settle" if hk == "settle" else f"{hk} s"
+        w(f"  {label} shadow marks missing (no mid): {n}")
+    w(f"  counterfactual edge of each blocking reason, ladder slot {LADDER_SLOT} only "
+      f"(cost = -edge if positive):")
     for reason, x in r["blocked_cost"].items():
         w(
             f"    {reason:>40}: fills {x['fills']} contracts {x['contracts']} settle "

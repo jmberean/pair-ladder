@@ -23,7 +23,8 @@ from census.stats import cluster_t_ratio
 HORIZONS = (1, 5, 30, 60)
 BOOT = 2000
 SEED = 20261206
-TTC_BUCKETS = ((60.0, "<60 s"), (150.0, "60-150 s"), (300.0, "150-300 s"), (math.inf, ">300 s"))
+TTC_BUCKETS = ((60.0, "<60 s"), (150.0, "60-150 s"), (300.0, "150-300 s"), (900.0, "300-900 s"),
+               (1800.0, "900-1800 s"), (math.inf, ">1800 s"))   # the last three: 15m and 1h windows
 SHORT_HORIZONS = ("1", "5")  # an estimated-time fill's 1 s and 5 s marks are a blur (audit B3)
 LATE_BASE_S = 0.25  # an old-style mark is late when lag_s > 0.25 + 0.1 * h
 LATE_PER_H = 0.1

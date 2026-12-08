@@ -14,6 +14,8 @@ dependencies = [
     "scipy==1.16.3",
     "websockets==15.0.1",
     "cryptography==50.0.2",
+    "orjson==3.13.0",
+    "uvloop==0.23.0",
 ]
 
 [project.scripts]
@@ -21,7 +23,7 @@ pl = "cli:main"
 
 [dependency-groups]
 dev = [
-    "pytest==9.0.1",
+    "pytest==9.0.3",
     "pytest-asyncio==1.3.0",
     "ruff==0.14.6",
 ]
@@ -41,6 +43,8 @@ asyncio_mode = "auto"
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# One-off audit scratch scripts (round 8), kept for reproducibility, not held to lint.
+extend-exclude = ["scripts/audit_r8", "scripts/instrument_scan"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM"]

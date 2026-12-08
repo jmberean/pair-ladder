@@ -5,6 +5,7 @@ Every key lives in config/live_us.toml [live]; `from_config` rejects unknown key
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, fields, replace
 from datetime import datetime
@@ -44,6 +45,16 @@ class LiveParams:
     # `jump_pause_c` cents within `jump_window_ms`, or its range over `range_window_s` reaches
     # `range_pause_c` cents.
     fill_pause_s: float = 0.0
+    # Trend guard (Dec 8 win/loss analysis of 126 live fills: fills against the venue's 60 s
+    # trend lose, fills with it win, AUC 0.82): no bid while the venue mid has fallen by
+    # trend_guard_c cents or more over trend_window_s, no ask while it has risen as much.
+    # 0 = off. Tested by A/B on window parity before it is trusted.
+    trend_guard_c: float = 0.0
+    trend_window_s: float = 60.0
+    # K-side block (W1-1, 2026-12-08; A/B arm only): no bid while the index nowcast is below the
+    # fair K, no ask while it is above. Our fills with the index on the wrong side of K lost
+    # 1.9c more at 5 s (145 vs 170 fills, 36 windows). The K is the fair-value K (`_fair_k`).
+    k_side_block: bool = False
     jump_pause_c: float = 0.0
     jump_window_ms: float = 300.0
     range_pause_c: float = 0.0
@@ -59,6 +70,10 @@ class LiveParams:
     model_weight: float = 0.5           # logit blend: b1 on the model, 1 - b1 on mid
     vol_model: str = "ewma"             # "ewma" | "har5" (E6 5s HAR-RV on 1m/5m/30m/6h)
     use_kalman_nowcast: bool = False    # E5 section 7.3 Kalman nowcast filter
+    # Shadow-only weighted composite spot (round 8 replays Q2, 2026-12-08): venue -> weight. A
+    # second Kalman nowcaster runs on it and its s_e and residual go into decision rows; quoting
+    # keeps the median. Empty: off.
+    nowcast_shadow_weights: tuple[tuple[str, float], ...] = ()
     sigma_return_s: int = 5             # returns used for the EWMA variance
     sigma_halflife_s: float = 300.0
     sigma_floor_bp: float = 0.3         # per root-second
@@ -129,6 +144,9 @@ class LiveParams:
     balance_tol_usd: float = 0.02       # #11: unexplained cash tolerance
     balance_lag_s: float = 180.0        # #11: venue posting lag allowed for our flows
     balance_reserves_resting: bool = False  # VERIFY whether currentBalance holds back resting bids
+    # W2-11 (2026-12-08, user decision): kill switch 11 clears itself once the cash gap has stayed
+    # within this many USD for `balance_lag_s`. K9 (position) stays latched. 0 disables it.
+    k11_auto_release_usd: float = 0.10
     # calendar (7.6, 7.7): maintenance, macro releases, missing next window
     calendar_tz: str = "America/New_York"
     maintenance_weekday: int = 3        # Thursday
@@ -140,6 +158,12 @@ class LiveParams:
     next_window_lead_s: float = 60.0    # pause if the next window is not listed this early
     # execution (7.7)
     loop_interval_s: float = 0.05
+    # W4-2 (round 8 audit, 2026-12-08): wake the loop on a venue book frame, at least this far
+    # apart, instead of sleeping loop_interval_s (still the longest wait). 0: off (fixed sleep).
+    tick_floor_ms: float = 0.0
+    # W4-6: send both sides' creates together instead of one after the other. Off by default;
+    # an A/B key for the execution arm.
+    parallel_sides: bool = False
     reconcile_orders_s: float = 5.0
     reconcile_positions_s: float = 60.0
     min_requote_ms: float = 0.0         # per-side placement cooldown; cancels/exits never delayed
@@ -194,6 +218,10 @@ class LiveParams:
         if self.force_reconcile_min_s < 0.0:
             raise ValueError(
                 f"force_reconcile_min_s must be >= 0, got {self.force_reconcile_min_s}")
+        if not math.isfinite(self.tick_floor_ms) or not (
+                0.0 <= self.tick_floor_ms <= 1000 * self.loop_interval_s):
+            raise ValueError(
+                f"tick_floor_ms must be in [0, loop_interval_s], got {self.tick_floor_ms}")
         if self.min_requote_ms < 0.0:
             raise ValueError(f"min_requote_ms must be >= 0, got {self.min_requote_ms}")
         object.__setattr__(self, "macro_events", tuple(self.macro_events))
@@ -224,12 +252,25 @@ class LiveParams:
             raise ValueError("ack_quantile and toxicity_pull_pctile must be in [0.5, 1)")
         if self.reject_latch_n < 1:
             raise ValueError("reject_latch_n must be >= 1")
+        if not math.isfinite(self.k11_auto_release_usd) or self.k11_auto_release_usd < 0:
+            raise ValueError(f"k11_auto_release_usd must be >= 0, got {self.k11_auto_release_usd}")
         datetime.fromisoformat(self.taker_rebate_end.replace("Z", "+00:00"))
+        sw = (self.nowcast_shadow_weights.items() if isinstance(self.nowcast_shadow_weights, dict)
+              else self.nowcast_shadow_weights)
+        sw = tuple(sorted((str(k), float(v)) for k, v in sw))
+        if any(not math.isfinite(v) or v < 0 for _, v in sw) or (sw and sum(v for _, v in sw) <= 0):
+            raise ValueError(f"nowcast_shadow_weights must be >= 0 with a positive sum, got {sw}")
+        object.__setattr__(self, "nowcast_shadow_weights", sw)
         ab = self.ab.items() if isinstance(self.ab, dict) else self.ab
         ab = tuple(sorted((str(k), v) for k, v in ab))
         bad = [k for k, _ in ab if k not in AB_KEYS]
         if bad:
             raise ValueError(f"[live.ab] keys not allowed: {bad}; allowed: {sorted(AB_KEYS)}")
+        # A switch overridden on arm B must be a real bool: `k_side_block = 1` in TOML would
+        # otherwise run as True without anyone reading it as a switch (2026-12-08).
+        for k, v in ab:
+            if isinstance(getattr(self, k), bool) and not isinstance(v, bool):
+                raise ValueError(f"[live.ab] {k} is a switch: give true or false, not {v!r}")
         object.__setattr__(self, "ab", ab)
         if ab:
             replace(self, ab=(), **dict(ab))   # the B arm must validate too
@@ -267,7 +308,8 @@ class LiveParams:
         return now < end.timestamp()
 
 
-# Parameters an A/B arm may override: quoting behaviour only, never a limit or a switch.
+# Parameters an A/B arm may override: quoting behaviour only, never a risk limit or kill switch.
 AB_KEYS = frozenset({"gtd_s", "gtd_refresh_s", "toxicity_pull", "toxicity_pull_pctile",
                      "exit_min_qty", "exit_buffer", "c0", "theta", "spot_cancel_first",
-                     "min_requote_ms"})
+                     "min_requote_ms", "trend_guard_c", "k_side_block",
+                     "parallel_sides"})
