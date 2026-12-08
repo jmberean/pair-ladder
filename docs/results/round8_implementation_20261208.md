@@ -28,7 +28,7 @@ decision (not a code item: the user's or the plan's call) · rejected (the evide
 | W3-9 `close_ours` off by one | done | `app.py` `mean_prints(end - 1)` | `test_w39_*` |
 | W2-8 / W3-4 / W3-5 cold-start sigma | done: seeded from `brti_proxy_ws` at the first live print when coverage ≥ 90% and fresh | `index_feed.py` `seed`, `arm_seed`, `_settle_seed` | `test_live_seed.py` (4) |
 | W3-6 weighted composite nowcast | built as a **shadow** (**new**): R2 weights, a second Kalman nowcaster; decision rows carry `s_e_comp_bp`, `nowcast_resid_comp_bp`; quoting keeps the median | `index_feed.py` `composite`, `shadow_*`; `[live] nowcast_shadow_weights` | `test_live_shadow_composite.py` (12) |
-| W2-4 `s_e_max_bp` | decision (plan 7.3 rule): left at 0.5; the shadow log above is the evidence for it | | |
+| W2-4 `s_e_max_bp` | decided (user, Dec 8): keep 0.5 and the median; decide from shadow composite logs and markouts | | |
 
 ## Execution speed
 
@@ -62,7 +62,7 @@ decision (not a code item: the user's or the plan's call) · rejected (the evide
 | W7-6 / W2-14 uptime counts one-sided time | done: two-sided time reported | `test_w76_*` (2) |
 | W2-2 band label after one-sided check | done | `test_w22_*` |
 | W2-15 `blocked_cost` sums every slot | done: touch, offset 0, size 1 | `test_pilot_report_scope.py` |
-| W7-7 gates set by window count | decision (plan): state P5 as a power target | |
+| W7-7 gates set by window count | decided (user, Dec 8): P5 restated as a power target in plan section 12; kill criterion 8 and `pilot_report.py` P5.net to follow | plan text |
 
 ## Security (W6)
 
