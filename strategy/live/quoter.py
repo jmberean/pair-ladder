@@ -1,6 +1,7 @@
 """Quoter (plan 7.4): reservation price, half-spread, one level per side, no-quote rules.
 
-    r   = p_fair - gamma q p(1 - p)   (`inv_gamma`; 0 keeps the older h q / q_max)
+    r   = p_fair - gamma q p(1 - p)   (`inv_gamma`; 0 keeps the older h q / q_max). Late in
+          the window gamma ramps up to inv_gamma x late_gamma_mult (`late_ramp`, `gamma_eff`)
     h   = max(h_min, c0 + c1 x delta x sigma x sqrt(tau_gap) + c2 x toxicity)
     bid = min(floor(r - h), others' best bid + tick, others' best ask - tick)
     ask = max(ceil(r + h),  others' best ask - tick, others' best bid + tick)
@@ -85,10 +86,28 @@ def no_quote_reason(p: LiveParams, *, now: float, start: float, end: float, p_fa
     return None
 
 
+def late_ramp(p: LiveParams, left_s: float | None) -> float:
+    """0 before the ramp (or when off or left_s is None), rising linearly to 1 at stop_quoting_s."""
+    if left_s is None or p.late_inv_start_s <= 0:
+        return 0.0
+    span = p.late_inv_start_s - p.stop_quoting_s
+    return min(1.0, max(0.0, (p.late_inv_start_s - left_s) / span))
+
+
+def gamma_eff(p: LiveParams, left_s: float | None) -> float:
+    return p.inv_gamma * (1.0 + late_ramp(p, left_s) * (p.late_gamma_mult - 1.0))
+
+
+def v_max_eff(p: LiveParams, left_s: float | None) -> float:
+    f = late_ramp(p, left_s)
+    return p.v_max_usd + f * (min(p.late_v_floor_usd, p.v_max_usd) - p.v_max_usd)
+
+
 def target_quotes(p: LiveParams, p_fair: float, h: float, q: float, book: Book,
-                  own: dict[str, dict[float, float]], tick: float) -> tuple[list[Want], float]:
+                  own: dict[str, dict[float, float]], tick: float, *,
+                  left_s: float | None = None) -> tuple[list[Want], float]:
     """Quotes to have resting and the reservation price r."""
-    r = reservation(p_fair, q, h, p.q_max, p.inv_gamma)
+    r = reservation(p_fair, q, h, p.q_max, gamma_eff(p, left_s))
     bb = book.best_excluding("bid", own.get("bid", {}))
     ba = book.best_excluding("ask", own.get("ask", {}))
     if bb is None or ba is None:

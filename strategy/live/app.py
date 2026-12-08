@@ -79,6 +79,7 @@ from strategy.live.portfolio import (
 )
 from strategy.live.quoter import (
     Want,
+    gamma_eff,
     half_spread,
     keep_resting,
     no_quote_reason,
@@ -1854,26 +1855,27 @@ class LiveApp:
             h *= p.ack_widen_factor
         q = self.q.get(w.slug, 0.0)
         own = self._own(w.slug)
-        ext = self._exit(q, fv_base.p, h, book, own, now)
+        left = w.end - now
+        ext = self._exit(q, fv_base.p, h, book, own, now, left)
         reason = no_quote_reason(p, now=now, start=w.start, end=w.end, p_fair=fv.p, mid=book.mid,
                                  delta_c_per_bp=fv.delta_c_per_bp, sigma_bp=sigma_bp, h=h,
                                  nowcast_ok=nowcast_ok,
                                  resting=any(o.slug == w.slug and not o.exit and not o.ghost
                                              and o.cancel_acked is None
                                              for o in self.orders.values()))
-        r_now = reservation(fv.p, q, h, p.q_max, p.inv_gamma)
+        r_now = reservation(fv.p, q, h, p.q_max, gamma_eff(p, left))
         if reason:
             return Decision(reason=reason, fair=fv, h=h, r=r_now, exit=ext)
         if tox_why := self.tox.reason(now, self._spot_move(now, 1.0)):
             return Decision(reason=tox_why, fair=fv, h=h, r=r_now, exit=ext)
-        wants, r = target_quotes(p, fv.p, h, q, book, own, w.tick)
+        wants, r = target_quotes(p, fv.p, h, q, book, own, w.tick, left_s=left)
         if self.conv not in ("yes", "no"):   # short intents need the verified convention
             wants = [x for x in wants if not ((x.side == "ask" and q <= 0)
                                               or (x.side == "bid" and q < 0))]
         rb = sum(own["bid"].values())
         ra = sum(own["ask"].values())
         blocked = self.risk.blocked_sides(q, fv.p, fv.delta_c_per_bp, resting_bid=rb,
-                                          resting_ask=ra, size=p.size)
+                                          resting_ask=ra, size=p.size, left_s=left)
         wants = [x for x in wants if x.side not in blocked]
         if p.fill_pause_s > 0:
             for side in ("bid", "ask"):
@@ -1889,8 +1891,12 @@ class LiveApp:
         reasons = [f"{side} blocked: {reason}" for side, reason in blocked.items()]
         if p.k_side_block and i_hat != k:
             side = "bid" if i_hat < k else "ask"
-            wants = [want for want in wants if want.side != side]
-            reasons.append(f"k-side block: {side}")
+            reduces = (side == "ask" and q > 1e-9) or (side == "bid" and q < -1e-9)
+            if reduces:
+                reasons.append(f"k-side block: {side} (kept: reduces q)")
+            else:
+                wants = [want for want in wants if want.side != side]
+                reasons.append(f"k-side block: {side}")
         why = "; ".join(reasons) or None
         return Decision(wants=wants, exit=ext, reason=why, fair=fv, h=h, r=r,
                         throttle=self.switches.active(K8_THROTTLE))
@@ -1941,7 +1947,8 @@ class LiveApp:
             return f"venue jump pause ({until - now:.0f} s)"
         return None
 
-    def _exit(self, q: float, p_fair: float, h: float, book, own: dict, now: float) -> Exit | None:
+    def _exit(self, q: float, p_fair: float, h: float, book, own: dict, now: float,
+              left: float | None = None) -> Exit | None:
         """Exit decision with the stale-book guard: the book's age is measured against the
         time of the spot nowcast the fair value uses."""
         p = self.p
@@ -1953,7 +1960,7 @@ class LiveApp:
             q, p_fair, h, p.q_max, book.best_excluding("bid", own["bid"]),
             book.best_excluding("ask", own["ask"]), self._taker_theta(), p.taker_rebate,
             buffer=p.exit_buffer, min_qty=p.exit_min_qty, fee_unrebated=p.exit_fee_unrebated,
-            book_age_s=age, max_book_age_s=p.exit_book_max_age_s, gamma=p.inv_gamma)
+            book_age_s=age, max_book_age_s=p.exit_book_max_age_s, gamma=gamma_eff(p, left))
 
     def _own(self, slug: str) -> dict[str, dict[float, float]]:
         own: dict[str, dict[float, float]] = {"bid": {}, "ask": {}}

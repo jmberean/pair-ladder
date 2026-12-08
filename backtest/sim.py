@@ -70,6 +70,7 @@ from strategy.live.fair import fair, propagate, spot_propagated_mid
 from strategy.live.params import LiveParams
 from strategy.live.quoter import (
     Want,
+    gamma_eff,
     half_spread,
     keep_resting,
     no_quote_reason,
@@ -859,7 +860,7 @@ def simulate_window(
                 fee_unrebated=p.exit_fee_unrebated,
                 book_age_s=book_age,
                 max_book_age_s=p.exit_book_max_age_s,
-                gamma=p.inv_gamma,
+                gamma=gamma_eff(p, float(window_end) - now),
             )
 
         if ext is not None and (active_exit is None or active_exit.done):
@@ -886,7 +887,8 @@ def simulate_window(
             cancel_all(t_ms)
             return
 
-        wants, r = target_quotes(p, fv.p, h, inventory, seen_book, empty_own, cfg.tick)
+        wants, r = target_quotes(p, fv.p, h, inventory, seen_book, empty_own, cfg.tick,
+                                 left_s=float(window_end) - now)
         if cfg.use_risk_manager:
             # Resting quantities as app.py `_own` sums them: every order we still have up,
             # pending or not yet cancel-acked.
@@ -895,6 +897,7 @@ def simulate_window(
             blocked = risk_mgr.blocked_sides(
                 inventory, fv.p, fv.delta_c_per_bp,
                 resting_bid=rest_bid, resting_ask=rest_ask, size=p.size,
+                left_s=float(window_end) - now,
             )
             wants = [w for w in wants if w.side not in blocked]
         else:

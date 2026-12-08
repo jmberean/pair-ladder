@@ -2331,3 +2331,50 @@ def test_wind_down_before_the_venue_checks_stops_without_placing_their_orders(ch
     run(app, clock)
     assert app.stop_request and app.exit_reason == WIND_DOWN_DONE
     assert venue.created == [] and not app.checks
+
+
+# ---- late inventory ramp and the R1 fix (council 2026-12-08) -----------------------------------
+def _decide_env(tmp_path, monkeypatch, **p_over):
+    clock = [T0 + 100]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    venue, books, app = make_app(tmp_path, clock, config_conv="yes")
+    app.p = replace(app.p, **p_over)
+    app.risk.p = app.p
+    frame(books, clock)
+    asyncio.run(app._windows(clock[0]))
+    app.k[SLUG], app.k_ours[SLUG] = K, K
+    return clock, books, app
+
+
+def test_k_side_block_keeps_the_reducing_quote(tmp_path, monkeypatch):
+    clock, books, app = _decide_env(tmp_path, monkeypatch, model_weight=0.0, k_side_block=True)
+    w = app.window
+    app.feed.level = K + 5                      # index above K: R1 blocks the ask
+    app.q[SLUG] = 0.0
+    d = app._decide(w, clock[0])
+    assert {x.side for x in d.wants} == {"bid"} and "k-side block: ask" in d.reason
+    app.q[SLUG] = 2.0                           # long: the ask reduces q, so it stays
+    d = app._decide(w, clock[0])
+    assert "ask" in {x.side for x in d.wants}
+    assert "(kept: reduces q)" in d.reason
+    app.feed.level = K - 5                      # index below K: R1 blocks the bid
+    app.q[SLUG] = -2.0                          # short: the bid reduces q, so it stays
+    d = app._decide(w, clock[0])
+    assert "bid" in {x.side for x in d.wants} and "(kept: reduces q)" in d.reason
+
+
+def test_late_budget_blocks_adding_bid_in_decide(tmp_path, monkeypatch):
+    clock, books, app = _decide_env(tmp_path, monkeypatch, late_inv_start_s=250.0,
+                                    late_v_floor_usd=0.30, v_max_usd=1.5, stop_quoting_s=5.0,
+                                    delta_latency_frac=1e6)
+    w = app.window
+    app.q[SLUG] = 1.0
+    app.feed.level = K                          # fair near 0.5: sd of x = 2 is about 1.0
+    early = app._decide(w, clock[0])            # 200 s left: budget 1.26, the bid is kept
+    assert "bid" in {x.side for x in early.wants}, early.reason
+    clock[0] = w.end - 75.0                     # 75 s left: budget 0.62 against sd 1.0
+    frame(books, clock)
+    app.feed.level = K                          # fair near 0.5: sd of x = 2 is about 1.0
+    late = app._decide(w, clock[0])
+    assert late.reason is not None and "late terminal sd" in late.reason, late.reason
+    assert "bid" not in {x.side for x in late.wants}

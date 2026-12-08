@@ -153,6 +153,12 @@ tick_floor_ms = 0.0           # W4-2: >0 wakes the loop on a book frame, at leas
 parallel_sides = false        # W4-6: send both sides' creates together (an A/B key; off for the A/A)
 d_max_usd_per_bp = 1.0
 v_max_usd = 5.0
+# Late-window inventory ramp (council 2026-12-08, run 37863: residual inventory at the stop):
+# from 180 s before close the terminal-sd budget falls linearly to 0.60 and the skew rises to
+# inv_gamma x 4 by stop_quoting_s. 0 = off.
+late_inv_start_s = 180.0
+late_v_floor_usd = 0.60
+late_gamma_mult = 4.0
 l_w_usd = 3.0                 # worst-case loss per window: blocks the adding side; kill switch 14 stops the window.
                               # Was 5; 3 on Dec 8 (user) so one window cannot pass the $3 session stop
 l_d_usd = 15.0                # daily loss, kill switch 14 stops the day ($75 scaled as l_w was).
@@ -275,6 +281,7 @@ trend_guard_c = 0.0
 # sides off after a venue jump or wide range, smaller inventory. Starting guesses, untuned.
 [live_alt]
 horizon = "5m"
+late_inv_start_s = 0.0        # the late ramp is a BTC 5m change; alts unchanged
 c0 = 0.005
 c1 = 0.0                      # h = h_min = 1 tick: joins the touch on a 2c book
 delta_latency_frac = 1.0      # no quote while delta x sigma x sqrt(0.15 s) reaches h (BTC: h/2)
@@ -295,6 +302,7 @@ range_window_s = 10.0
 jump_pause_s = 15.0
 
 [live_1h]
+late_inv_start_s = 0.0        # the late ramp is a BTC 5m change; 1h unchanged
 # 1-hour windows (`--horizon 1h`, on top of [live] or [live]+[live_alt]); docs/plan_1h_test.md.
 # Starting guesses, to be set from the Gate B replay. The census edge is at settlement, so
 # positions are held (exits stay off below exit_min_qty = 5).

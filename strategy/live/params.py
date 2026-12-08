@@ -92,6 +92,12 @@ class LiveParams:
     # risk (7.6), scaled to $10
     d_max_usd_per_bp: float = 1.0
     v_max_usd: float = 5.0
+    # Late-window inventory ramp (council 2026-12-08): from late_inv_start_s before close to
+    # stop_quoting_s the terminal-sd budget falls linearly to late_v_floor_usd and the inventory
+    # skew rises to inv_gamma x late_gamma_mult. 0 = off.
+    late_inv_start_s: float = 0.0
+    late_v_floor_usd: float = 0.60
+    late_gamma_mult: float = 1.0
     l_w_usd: float = 5.0                # worst-case loss per window (block, and kill switch 14)
     l_d_usd: float = 15.0               # daily loss: kill switch 14 stops the day ($75 scaled)
     markout_breaker_c: float = -1.0
@@ -260,6 +266,14 @@ class LiveParams:
             raise ValueError(f"session_stop_usd must be >= 0, got {self.session_stop_usd}")
         if not math.isfinite(self.k11_auto_release_usd) or self.k11_auto_release_usd < 0:
             raise ValueError(f"k11_auto_release_usd must be >= 0, got {self.k11_auto_release_usd}")
+        if self.late_inv_start_s < 0:
+            raise ValueError(f"late_inv_start_s must be >= 0, got {self.late_inv_start_s}")
+        if self.late_inv_start_s > 0 and self.late_inv_start_s <= self.stop_quoting_s:
+            raise ValueError("late_inv_start_s must exceed stop_quoting_s (or be 0 for off)")
+        if not self.late_v_floor_usd > 0:
+            raise ValueError(f"late_v_floor_usd must be > 0, got {self.late_v_floor_usd}")
+        if not self.late_gamma_mult >= 1.0:
+            raise ValueError(f"late_gamma_mult must be >= 1, got {self.late_gamma_mult}")
         datetime.fromisoformat(self.taker_rebate_end.replace("Z", "+00:00"))
         sw = (self.nowcast_shadow_weights.items() if isinstance(self.nowcast_shadow_weights, dict)
               else self.nowcast_shadow_weights)
