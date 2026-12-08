@@ -306,40 +306,97 @@ class ReconApp(FakeApp):
         super().__init__()
         self.resets = 0
         self.fail = fail
+        self.notes = []
 
-    def reset_recon_freeze(self):
+    def reset_recon_freeze(self, approved_by="operator", note=""):
         if self.fail:
             raise ValueError("open orders not reconciled")
         self.resets += 1
+        self.notes.append((approved_by, note))
 
 
 def test_reset_recon_is_token_guarded_and_guarded_by_getattr():
     app = FakeApp()   # no reset_recon_freeze: the endpoint is harmless
 
     async def check(ui, port):
-        code, _ = await _req(port, "POST", "/api/reset-recon", ui.token)
+        code, _ = await _req(port, "POST", "/api/reset-recon", ui.token, note_body("checked"))
         assert code == 404
     serve(app, check)
 
     app = ReconApp()
 
     async def check2(ui, port):
-        code, _ = await _req(port, "POST", "/api/reset-recon")
+        code, _ = await _req(port, "POST", "/api/reset-recon", None, note_body("checked"))
         assert code == 403 and app.resets == 0
-        code, _ = await _req(port, "POST", "/api/reset-recon", "wrong")
+        code, _ = await _req(port, "POST", "/api/reset-recon", "wrong", note_body("checked"))
         assert code == 403 and app.resets == 0
-        code, out = await _req(port, "POST", "/api/reset-recon", ui.token)
+        code, out = await _req(port, "POST", "/api/reset-recon", ui.token, note_body("checked"))
         assert code == 200 and json.loads(out)["ok"] and app.resets == 1
+        assert app.notes == [("dashboard", "checked")]
         assert ("operator", {"action": "reset_recon"}) in app.logged
     serve(app, check2)
+
+
+def test_reset_recon_needs_a_note_like_the_halt_resets():
+    app = ReconApp()
+
+    async def check(ui, port):
+        code, out = await _req(port, "POST", "/api/reset-recon", ui.token)     # no body
+        assert code == 400 and "note" in json.loads(out)["error"]
+        code, out = await _req(port, "POST", "/api/reset-recon", ui.token, b"{}")
+        assert code == 400 and "note" in json.loads(out)["error"]
+        code, _ = await _req(port, "POST", "/api/reset-recon", ui.token, note_body("   "))
+        assert code == 400
+        code, _ = await _req(port, "POST", "/api/reset-recon", ui.token, b"[1, 2]")
+        assert code == 400
+        assert app.resets == 0 and app.notes == []
+    serve(app, check)
 
 
 def test_reset_recon_refusal_is_reported():
     app = ReconApp(fail=True)
 
     async def check(ui, port):
-        code, out = await _req(port, "POST", "/api/reset-recon", ui.token)
+        code, out = await _req(port, "POST", "/api/reset-recon", ui.token, note_body("checked"))
         assert code == 409 and "reconciled" in json.loads(out)["error"] and app.resets == 0
+    serve(app, check)
+
+
+async def _head(port, method, path, token=None):
+    """The status line and headers of one response, as text."""
+    r, w = await asyncio.open_connection("127.0.0.1", port)
+    hdr = f"Host: 127.0.0.1:{port}\r\nContent-Length: 0\r\n"
+    hdr += f"X-Token: {token}\r\n" if token is not None else ""
+    w.write(f"{method} {path} HTTP/1.1\r\n{hdr}\r\n".encode())
+    await w.drain()
+    data = await r.read()
+    w.close()
+    return data.partition(b"\r\n\r\n")[0].decode("latin-1")
+
+
+def test_every_response_carries_the_framing_and_sniffing_headers():
+    app = FakeApp()
+
+    async def check(ui, port):
+        for method, path, token in (("GET", "/", None), ("GET", "/api/state", None),
+                                    ("POST", "/api/stop", None), ("POST", "/api/stop", ui.token),
+                                    ("GET", "/nope", None)):
+            head = await _head(port, method, path, token)
+            assert "X-Frame-Options: DENY" in head, (method, path)
+            assert "Content-Security-Policy: frame-ancestors 'none'" in head, (method, path)
+            assert "X-Content-Type-Options: nosniff" in head, (method, path)
+    serve(app, check)
+
+
+def test_a_non_ascii_token_is_refused_with_403_not_an_exception():
+    app = HaltApp()
+
+    async def check(ui, port):
+        # the request is sent as UTF-8; the server reads headers as latin-1 and compares bytes
+        code, _ = await _req(port, "POST", "/api/stop", "tökén-\u00e9\u4e2d", note_body("x"))
+        assert code == 403
+        code, _ = await _req(port, "POST", "/api/stop", ui.token)
+        assert code == 200
     serve(app, check)
 
 
@@ -571,3 +628,21 @@ def test_flatten_button_needs_the_token_and_sets_the_request():
         code, page = await _req(port, "GET", "/")
         assert b'id="btnFlatten"' in page and b"/api/flatten" in page
     serve(FakeApp(), check)
+
+
+def test_wind_down_needs_the_token_and_resume_cancels_it():
+    app = FakeApp()
+
+    async def check(ui, port):
+        code, _ = await _req(port, "POST", "/api/wind-down")                # no token
+        assert code == 403 and not getattr(app, "wind_down", False)
+        code, body = await _req(port, "POST", "/api/wind-down", ui.token)
+        assert code == 200 and app.wind_down is True and json.loads(body)["ok"]
+        assert ("operator", {"action": "wind_down"}) in app.logged
+        code, page = await _req(port, "GET", "/")
+        assert b'id="btnWind"' in page and b"/api/wind-down" in page
+        assert b"RESUME cancels the wind-down" in page
+        code, _ = await _req(port, "POST", "/api/resume", ui.token)
+        assert code == 200 and app.wind_down is False
+        assert app.logged[-1] == ("operator", {"action": "resume", "wind_down_cancelled": True})
+    serve(app, check)

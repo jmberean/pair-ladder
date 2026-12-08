@@ -108,7 +108,7 @@ def test_maker_fills_are_post_only_and_exits_pay_the_taker_fee(ledger_env):
     _, qty = quote_and_fill(clock, venue, books, app)
     maker = rows(ledger, "fill")[0]
     assert maker["liquidity"] == "maker" and maker["intent"] == "ORDER_INTENT_BUY_LONG"
-    assert (maker["fee_usd"], maker["rebate_usd"], maker["fee_theta"]) == ("0", "0", "0.0695")
+    assert (maker["fee_usd"], maker["rebate_usd"], maker["fee_theta"]) == ("0", "0", "0.11")
     # the exit sells the position at 0.60 into the bid: a taker fill at once
     asyncio.run(app._place(app.window, Want("ask", 0.60, qty), 0.60, exit=True))
     clock[0] += app.p.reconcile_orders_s + 0.1
@@ -117,11 +117,12 @@ def test_maker_fills_are_post_only_and_exits_pay_the_taker_fee(ledger_env):
     taker = rows(ledger, "fill")[-1]
     assert taker["liquidity"] == "taker" and taker["side"] == "ask"
     assert taker["intent"] == "ORDER_INTENT_SELL_LONG"
-    # fee: 0.0695 x 3 x 0.60 x 0.40 = 0.05004, rounded per order to 0.05; rebate 70% of it
+    # fee at the window's coefficient (0.11, as charged on Dec 7): 0.11 x 3 x 0.60 x 0.40 =
+    # 0.0792, rounded per order to 0.08; rebate 70% of it (this test's LiveParams default)
     assert (taker["fee_theta"], taker["fee_expected_usd"], taker["fee_usd"]) == \
-        ("0.0695", "0.05", "0.05")
-    assert taker["rebate_usd"] == "0.035"
-    assert taker["cash_usd"] == "1.785"               # 1.80 proceeds - 0.05 fee + 0.035 rebate
+        ("0.11", "0.08", "0.08")
+    assert taker["rebate_usd"] == "0.056"
+    assert taker["cash_usd"] == "1.776"               # 1.80 proceeds - 0.08 fee + 0.056 rebate
     assert ledger.position(SLUG) == 0
 
 

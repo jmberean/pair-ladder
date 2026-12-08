@@ -6,9 +6,79 @@ date and a pointer to the evidence. When an entry turns out wrong, strike it thr
 say what replaced it. Longer write-ups live in `docs/results/`; the plan's status table
 tracks state, this file tracks knowledge.
 
+## Status (2026-12-08, ~05:20 UTC)
+
+Resumed after the conclusion below: recorders restarted ~04:30 UTC; live pilots on BTC 5m under the
+$10 guard with the trend guard on A/B arm B; latest run `20261208T045750Z-77893`. Retest the trend
+guard vs logistic / index-vs-K / favourite-side filter after 3 to 5 days of books.
+
+## Conclusion (2026-12-08, ~01:45 UTC)
+
+The user asked to stop everything and conclude: `docs/results/conclusion_20261208.md`. All
+recorders (`us-record`, `stream-brti`, `record-signals`), both 1h paper runs (stopped after 1.4 h:
+XRP 1h 12 fills, ETH 1h 19 fills, one window each) and the in-session jobs are stopped; data has a
+gap from ~01:40 UTC Dec 8. The handoff below describes the state just before; its "Running"
+list no longer holds. The K9 lag fix has not had its paper smoke.
+
+## Handoff (2026-12-08, ~01:30 UTC, fourth session)
+
+**Where we are.** BTC 5m making at our speed stays structurally disadvantaged (tape: the venue
+leads every feed; ~99.5% of our price improvements are beaten within ~240 ms), though the live
+loss figure rests mostly on one whipsaw window (17:35 Dec 7). Direct access is for qualifying
+entities only (ECP, participant agreement; FIX needs 0.075% volume share). The user chose to test
+the 1h markets: `docs/plan_1h_test.md`. Tick-rule census: XRP 1h makers +4.1c, ETH 1h +1.8c at
+settlement, SOL/BTC 1h flat. 1h build done (`--horizon 1h`), fill model calibrated on live orders
+(half credit: 70 vs 68 fills), quote replay built (`scripts/replay_alt_quotes.py`).
+
+**Running (detached):** `us-record` (now incl. 1h and 1d), `stream-brti`, `record-signals`; 24 h
+paper on XRP 1h (`20261208T000714Z-49858`, port 8767) and ETH 1h (`20261208T000854Z-50153`, port
+8768), both end ~00:08 UTC Dec 9. In-session only: a daily job (18:52 local) that pulls the day's
+Time & Sales and reruns Gates A/B, and a watcher for the Dec 8 file.
+
+**Next.** Gates A (quote-rule census, `--sides exact`) and B (replay, `--queue half` and
+`strict`) on 1h once the Dec 8 file lands (~23:30 UTC Dec 8); decision ~Dec 10 with ~70 windows
+per coin. Then Gate C review of the paper runs vs the replay, then Gate D live (user starts it).
+Pending for the user: a -$0.05 ledger correction for the two K9 ghosts of run
+`20261208T002653Z-51490` (venue +$0.23, ledger +$0.28); commit and push (nothing committed since
+`ddf4cd5`). Leads parked: XRP 5m step-inside (positive on Dec 6 to 7 complete fills, needs 3+ days);
+BTC 5m 04:00 to 08:00 UTC (tick-rule only); the quote filter retested on the live placement rule.
+
+## Decision (2026-12-07, ~23:55 UTC)
+
+The user chose to test making on the 1h Up/Down markets (XRP and ETH) instead of BTC 5m:
+`docs/plan_1h_test.md` (gates A quote-rule census, B calibrated replay of our quotes, C paper,
+D live under the $10 cap). BTC 5m live making is paused.
+
+## Handoff (2026-12-07, ~22:20 UTC, third session)
+
+**Where we are.** BTC 5m market making at our speed looks structurally adverse: Polymarket's
+book leads every feed we have (fastest exchange book by ~100 to 200 ms), so our resting quotes
+fill mainly when stale (live 30 s markout ~~-5 to -7c over 71 fills~~ -3.3c mean over 68 maker fills, bids -6.8c, asks +0.6c, Dec 7 export; -5 to -7c was the two busiest runs). The edge on every product
+goes to the maker at the front of the touch. An alt-coin mode (`--asset eth|sol|xrp`) was built
+and paper-tested for an hour per coin: inconclusive per contract with 7 to 8 windows (30 s:
+XRP -6.1c, ETH -2.0c, SOL +1.3c, intervals ±6 to 12c), and mechanically we still fill behind one
+fast maker, so no live alt test on that design. PR #3 merged to `main`; branch `alt-coin-test`
+holds 6 commits since (not pushed): stream unsubscribe fix, z-space spot shift, gamma p(1 - p)
+skew and exits (`inv_gamma = 0.02`), cluster-t run intervals, Student-t link (null), alt paper
+results. 815 unit tests and 71 fault drills pass. Recorders running detached: `us-record`,
+`stream-brti`, `record-signals` (now also ETH/SOL/XRP-USD). chrony fixed (polls 16 to 64 s).
+
+**Open decision (the user's):** one more narrow paper attempt ("quote only when we'd be first":
+step inside 3c+ spreads or only with ~0 queue ahead), or adopt Gemini's stop criteria and stop
+market making on these products. Gemini round 7 (our problem and conclusion, asking for
+solutions) is drafted for the user to paste; its answer lands in `gemini_resp.md`; vet every
+claim against code and data before acting (rounds 1 to 6 verdicts in
+`docs/results/gemini_review_assessment_20261207.md`; it made checkable errors in rounds 2, 5, 6).
+
+**Next.** Push `alt-coin-test` and open a PR when the user asks. A live run to confirm the
+netting fix on the wire (any live run under the $10 guard; netting caused both Dec 7 K11
+trips). Resume the alt settle fetch only if the alt census still matters. Pending smaller items:
+pause calibration by marginal markout (needs a strict trade-through replay), Crypto.com alt
+books, the BTC-jump cross trigger for alts.
+
 ## Handoff (2026-12-07, ~17:30 UTC, second session)
 
-**Done this session (uncommitted on `pre-pilot-audit`):** K7 times the venue wire only;
+**Done this session (merged to `main` as PR #3; now on `alt-coin-test`):** K7 times the venue wire only;
 moneyness band float-edge fix and 2c keep hysteresis (`band_hysteresis = 0.02`); paper order
 ids unique per session; `analytics/tape.py`, `analytics/leadlag.py`, `analytics/fair_filter.py`
 with tests. Results: Polymarket's book leads all our feeds (fastest single book by ~100 to 200 ms,
@@ -82,13 +152,21 @@ Updated after every run from its `report.txt` (`scripts/collect_run.py`). The fi
 the running total for live; the run tables keep one row per run, newest first. Gate
 thresholds are in `scripts/pilot_report.py`; at pilot sizes most read `insufficient-n`.
 
-**Live totals (as of 2026-12-07, 6 runs):** 408 quotes placed, 71 fills (incl. 1 recovered by
-K9 and 2 operator flattens), venue cash $34.4736 (-$0.54 since the first run's $35.0136), 0
-rejects, 0 post-only rejects, 0 429s since the rate fix. Halts: K9 once (cancel-all bug,
-fixed), K11 three times (short margin, then venue netting twice; both fixed).
+**Live totals (as of 2026-12-08, 13 runs):** 322 fills (2 K9 ghosts on Dec 8 excluded), venue cash
+$38.7144 (+$3.70 since the first run's $35.0136), app = ledger = venue on the last run, 0 rejects, 0
+429s since the rate fix. Halts: K9 twice (cancel-all bug; REST positions lag, both fixed), K11 five
+times (all fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261208T150030Z-85164` | reconcile fix (first live), dirty | 10 | 160 | 18 | 23% | - | 64 / 82 | 1.09 avg | +$0.53 app = ledger = venue | paused by operator at 15:09, STOP after the 15:05 window settled flat (no taker); 4 k3_nowcast trips, no K9/K11; requests: 2 order lookups and 35 positions reads (81211: 336 and 233), limiter wait p50 0.3 ms (was 181); markouts 5 s +0.1c, 30 s -4.3c, settle +2.9c (2 windows, too few) |
+| `20261208T052827Z-81211` | same as 77893 (reconcile fix not yet in) | 27 | 207 | 63 | 21% | - | 61 / 82 | 1.07 avg | +$1.63 venue = ledger (app +$2.14 omits 05:50, short 3 at the stop, Up won: about -$0.51) | dashboard stop, flat; FLATTEN found nothing to close; 12 k1_feed and 6 k3_nowcast trips, no K9/K11; markouts 5 s -0.7c, 30 s +1.6c, settle +3.7c (5 windows, all intervals span 0) |
+| `20261208T045750Z-77893` | carryover fix, trend guard A/B | 26 | 196 | 48 | 18% | 1.5 s | 64 / 84 | 1.06 avg, 3.5 peak | +$0.88 (app = ledger = venue) | dashboard stop, flat; carryover booked 04:05 and 04:45 at start; risk-limit churn in 05:15 (fixed after); 30 s +2.7c, settle +1.8c (5 windows); A/B over 73487+77893: A 4 windows +$0.19, B 5 windows +$1.50 (tiny n) |
+| `20261208T042707Z-73487` | trend guard A/B, new breaker | 20 | 166 | 42 | 22% | - | - | - | +$0.81 on 4 settled windows; cash -$0.41 with short 1 in 04:45 unsettled ($1 margin held) | dashboard stop; flatten refused (no touch); no K9/K11, no stage errors; 30 s +1.7c, settle +2.2c |
+| `20261208T033852Z-68280` | same as previous (old breaker settings) | 30 | 183 | 36 | 19% | - | - | - | +$0.56 venue before the 04:05 window settles (app +$0.86 on 5 settled windows) | duration; flatten refused (no bid), long 3 left to settle at 04:10; no K9/K11/breaker; 30 s -2.1c, settle +2.8c (5 windows) |
+| `20261208T031559Z-66676` | K9 lag fix, causal fit | 23 | 90 | 20 | 8% | - | - | - | +$0.78 app = ledger (venue at next start) | Ctrl-C; markout breaker paused quoting 03:24 to 03:39 (-1.20c over 20 fills); one reconcile timed out on the limiter during two fills (stage isolated, fills booked); no K9/K11; 30 s +1.0c, settle +3.9c (2 windows) |
+| `20261208T002653Z-51490` | two-fill fix (dirty) | ~30 | 122 | 19 (+2 ghosts) | 14% | - | - | - | +$0.23 venue (app/ledger +$0.28: ghosts +$0.05) | dashboard stop; K9 00:41:52 false trip (REST positions lag, fixed after), K11 on the ghosts; 30 s markout +2.2c, settle +1.3c (4 windows); netting held on several close-out fills |
+| `20261207T223754Z-40866` | pre two-fill fix | 4 | 2 | 2 | - | - | 71 / 103 | - | +$0.04 | K11 false trip (two fills in one reconcile, fixed); stopped by us |
 | `20261207T174826Z-19848` | band fix, dirty | 4.5 | 31 | 12 | 21% | - | 69 / 84 | - | +$0.28 cash | dashboard stop; K11 latched 17:51:50 (venue netting, fixed) |
 | `20261207T172759Z-18009` | band + K7 fix, dirty | 18 | 181 | 47 (incl. flatten) | 23% | - | 69 / 91 | - | -$0.63 cash (app -$0.32) | Ctrl-C + flatten; K11 latched 17:45:21 (venue netting, fixed). 5 s markout +1.0c [0.7, 1.5], 30 s -5.7c [-11.7, +3.2]; one whipsaw window -$1.22 |
 | `20261207T161708Z-8647` | `748c565` | 7.6 | 66 | 7 (incl. flatten) | 15% | 1.0 s | 63 / 85 | 1.1 avg, 2.7 peak 60 s | -$0.19 | Ctrl-C; K11 latched 16:22 (short margin) |
@@ -98,13 +176,70 @@ fixed), K11 three times (short margin, then venue netting twice; both fixed).
 
 | Run (paper) | Code | Min | Placed | Fills | Uptime | Quote life p50 | 5 s markout c | Net c/contract | P&L | Note |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261208T172137Z-24070` | round 8 final, `tick_floor_ms` 10 and `parallel_sides` on (config restored after start) | 7 | 91 | 7 | - | - | - | - | +$0.04 paper | smoke: vol seeded at start (age 8 s, coverage 0.997, HAR active from the first print); no mismatches or stage errors; composite shadow s_e median 0.45 bp vs median-nowcast 0.60 (892 of 901 rows), as the replay found; 18 create pairs sent within 20 ms; ~21 loops/s vs ~18 with the fixed sleep |
+| `20261208T171044Z-21684` | round 8 waves 1 and 2 (A/A labels, own K) | 10 | 93 | 13 | - | - | - | - | +$2.05 paper | smoke: no mismatches, stage errors, K9/K11; both arms ran (A 562, B 427 decision rows); K source `ours` once our grid covered K (diff +0.02 and +0.105 bp), `venue` on the mid-window first window; 5 post-only rejects counted; vol seeding refused (last print 17 s old, limit was 5 s: fixed to 90 s); startup watchdog 6.8 s during the venue checks |
+| `20261208T041229Z-72572` | trend guard (A/B arm B), new breaker settings | 10 | 154 | 41 | - | - | - | - | - | check: both arms ran (A 662, B 463 decision-seconds); guard blocked bids 33 s and asks 117 s, arm B only; no mismatches, stage errors or rejects |
+| `20261208T030142Z-65381` | K9 REST-lag fix, causal fit, ghost correction | 10 | 77 | 18 | - | - | - | - | -$0.42 | pre-pilot check: no K9/K11, no mismatches or stage errors; only K1/K3 pauses |
+| `20261207T235252Z-47416` | 1h build (`--asset xrp --horizon 1h`) | 10 | 67 | 0 | 20% | - | - | - | $0.00 | smoke: finds 1h windows, no errors or mismatches; 428 s waiting for a suitable book (the 23:00 window was decided), K1 1 s book-age pauses ~25 s |
+| `20261207T224512Z-42283` | K11 two-fill fix | 5 | 2 | 0 | - | - | - | - | $0.00 | smoke: clean; fix not exercised (no fills) |
 | `20261207T164228Z-13124` | K7 wire-time change | 4 | 20 | 4 | - | - | - | - | +$0.18 app | smoke: clean for K7; 1 fill unbooked (paper id collision, fixed) |
+| `20261207T205730Z-32366` | alt mode, SOL | 60 | 356 att | 15 | - | - | -1.9 | -10.9 settle | -$0.28 | clean hour; jump pause 6c/40c |
+| `20261207T205728Z-32352` | alt mode, ETH | 60 | 180 att | 17 | - | - | +0.1 | -7.9 settle | -$0.99 | clean hour |
+| `20261207T205726Z-32338` | alt mode, XRP | 60 | 215 att | 14 | - | - | -1.5 | -3.5 settle | -$0.73 | clean hour |
 | `20261207T160827Z-7706` | `5bc99f8` | 4 | 6 | 2 | - | - | - | - | - | smoke: clean, flat at stop |
 | `20261207T160030Z-6669` | `1310211` | 4 | - | 2 | - | - | - | - | - | smoke: spurious late_fill (fixed) |
 | `20261207T152043Z-1421` | `f620d03` | 10 | 166 | 20 (19 ct) | 29% | 1.06 s | +2.2 [1.9, 2.6] | +2.9 [1.2, 5.9] | +$0.55 app | 2 windows; paper fills optimistic |
 
 ## Polymarket US venue (seen on the wire)
 
+- **2026-12-08 · The markets WebSocket caps open subscription requests at 10 per connection.** The
+  11th open request gets "max subscriptions per connection reached"; the cap counts requests, not
+  slugs (112 slugs in one set accepted, 116 refused), trade and book requests count together, and an
+  unsubscribe frees a slot. 25 refusals on Dec 8 (00:23 to 16:23 UTC), none Dec 6 to 7: the 1h and 1d
+  products added Dec 7 pushed one socket to 12 to 13 open requests (trade requests open 10 min before
+  a window, so each lives ~17 min). Refused requests stayed in the resend list and were refused
+  again at each reconnect. Fix (built, not yet running): `recorder/us_stream.py` shards over up to 4
+  connections of at most 10 requests, BTC 5m first on connection 0, and logs and re-places a refusal
+  (`subscribe_rejected` / `subscribe_retried`); Dec 8 replays need 3 at peak. VERIFY: whether the
+  venue caps sockets per key (the live app opens 2 market sockets on the same key). The other half
+  of the Dec 7 to 8 gaps is the Mac sleeping: 111 `gap` events despite `caffeinate -i`.
+
+- **2026-12-08 · Post-only rejections are asynchronous; the taker fee is 0.11.** (1) A crossing
+  post-only create returns HTTP 200, then a private frame `ORDER_STATE_REJECTED`,
+  `ORD_REJECT_REASON_EXCHANGE_OPTION`, "Order may participate but not initiate in the market"
+  (34 on Dec 8, 2 on Dec 7). The app counts post-only rejections only on a 4xx and ignores
+  private frames for ids it hasn't stored yet, so the post-only breaker has never seen one. (2)
+  The Dec 7 17:47 taker flatten (2 at 0.62) was charged $0.05: 0.11 x C x p(1-p), the market's
+  `feeCoefficient`, not the documented API Theta 0.0695 ($0.03). This settles that VERIFY item; the
+  70% rebate hasn't been seen credited yet. The app still uses 0.0695 for exits and fees, and the
+  tail-taker $0.00-fee band is p <= 0.048 / >= 0.952, not 0.078. Both found by Gemini's
+  post-pilot audit, checked in `docs/results/gemini_post_pilot_audit_check_20261208.md`.
+
+- **2026-12-08 · Direct access (Institutional API) is for entities, not individuals.** Docs
+  (`trader-guide/onboarding.md`): entity account with ECP status and a signed Participant
+  Agreement, apply at institutional.polymarketexchange.com/register (1 to 3 business days).
+  Tier 1 has gRPC but no FIX and 30 req/s order entry; FIX needs Tier 2, a 0.075% trailing
+  30-day volume share. FIX over AWS PrivateLink in use1 zones (likely us-east-1, inferred); no
+  colocation or access fees documented; no Cloudflare mentioned.
+- **2026-12-07 · Longer crypto markets are live: 1h and 1d Up/Down for all four coins, plus
+  hourly/daily/weekly Above/Below and Range ladders** (~1,500 crypto markets; list with
+  `GET /v1/markets?categories=crypto`, the unfiltered listing is mostly sports). 1h windows are
+  hour-aligned; 1d windows run 22:00 to 22:00 UTC (17:00 ET). In Time & Sales since at least Dec 4.
+  Dec 4 to 6: BTC 1h ~$47k a window ($1.1M a day), Roll spread ~1c like 5m; BTC 1d ~$51k a day;
+  ETH/SOL/XRP 1h $0.4k to $1.4k a window with Roll spreads 3 to 4c. `us-record` now records
+  1h and 1d (config `[record] horizons`, restarted 23:35 UTC); its lookahead aligns 1d to
+  00:00 UTC, so 1d windows are found through the listing instead (harmless misses).
+- **2026-12-07 · A 15m window and its third 5m window settle on the same number.** All 2,125
+  settled pairs (BTC, ETH, SOL, XRP) have identical `settlementPrice`, so K15 < K5 means Up15 >= Up5
+  always (0 violations). The books respect it to within fees: net-positive strict inversions in
+  2 to 5 of ~55 W3 windows per coin, mostly 1 to 2c and under 1 s, dK under 2 bp. Not an edge at
+  our speed (`scripts/r7_w3_parity*.py`, round 7 in `docs/results/gemini_review_assessment_20261207.md`).
+- **2026-12-07 · Alt books reprice with BTC 5m, not after it.** On ~1,600 BTC 5m jumps of 4c+,
+  ETH/SOL/XRP 5m mids show 45 to 67% of their 1 s move at t0 and 82 to 94% by +100 ms
+  (`scripts/r7_btc_alt_lead.py`). A BTC-jump pull on alts cannot beat it; no cross-asset lead.
+- **2026-12-07 · New windows open already priced.** BTC 5m mid at t = 1 s tracks our model (corr
+  0.97, mean gap 1.9c) though 60% of windows open 4c+ from 0.50; no rollover-K edge
+  (`scripts/r7_rollover.py`).
 - **2026-12-07 · The venue nets opposite positions in a market, releasing short margin.** A bid
   (BUY_LONG) that fills while we are short moves `currentBalance` by -p and releases $1 of
   `marginRequirement` per contract, so cash moves +(1 - p), not -p; likewise an ask that fills
@@ -161,7 +296,233 @@ fixed), K11 three times (short margin, then venue netting twice; both fixed).
 - **2026-12-06 · Crypto Up/Down markets can halt without notice** (all of them from 22:44:50
   UTC on Dec 6).
 
+- **2026-12-08 · Instrument scan: no proven edge anywhere; BTC 1h is the cheapest next test.**
+  Two full Time & Sales days (every US market) plus crypto books (`docs/results/instrument_scan_20261208.md`,
+  `scripts/instrument_scan/`). Shortlist: (1) BTC 1h, 1 c spread, census settle +0.38 c [-0.32, +1.07],
+  45 windows, tick-rule; Gate A of `docs/plan_1h_test.md` needs only the Dec 9 to 10 files. (2) NFL/CFB
+  game-winner moneylines: $15M and $6.5M a day, calm (4 to 6% of volume before a 3 c jump), but
+  80 to 93% in-play, only 6 to 13 settled games, and no fair value (licensed odds needed; The Odds
+  API allows research use, SportsDataIO needs a commercial licence). (3) NFL/NBA spreads and totals,
+  mostly pre-game but about $1k to $3k a day per market. Ruled out: BTC 15m (-0.08 c, 183 windows, 96% one
+  tick), SOL 15m, thin tennis/esports (17 to 33% of volume before jumps), the 15m-vs-5m parity
+  trade (inversions below the 0.11 two-leg gross fee; taker anyway). Sports are 51 to 61% of US
+  notional; `crossd-` hashed markets are 15 to 17% and not on the public endpoint. Its power
+  numbers are census budgets, not our own P&L (see the report's lead's check).
+
 ## Our app (lessons from runs)
+
+
+- **2026-12-08 · Round 8 vetted item by item and finished (Claude, ~17:30 UTC).** Every audit
+  finding and replay verdict is mapped to code and a test in
+  `docs/results/round8_implementation_20261208.md`. Built in this pass: K14 counts a position
+  carried in by a restart (W5-5); the weighted composite nowcast runs as a shadow beside the
+  median (`nowcast_shadow_weights`, R2 weights; decision rows `s_e_comp_bp`,
+  `nowcast_resid_comp_bp`), as the replays asked before any live change; `tick_floor_ms` (W4-2)
+  and `parallel_sides` (W4-6) built and off, for a later execution arm; the report labels the
+  app P&L as realised (W7-3). Still the user's or the plan's call: `s_e_max_bp` (W2-4), cooldown
+  500 ms (W4-5 ii, after a rate-budget replay), W7-7 (state P5 as a power target).
+- **2026-12-08 · Vol seeding never fired: the freshness limit was below the recorder's flush.**
+  `stream-brti` writes every 60 s, so its newest print on disk is 0 to ~65 s old when the app
+  starts; `SEED_MAX_AGE_S` was 5 s and refused the seed in paper run `20261208T171044Z-21684`
+  (17 s, coverage 0.992). Now 90 s; a short gap only drops a few returns.
+- **2026-12-08 · Codex recovered the interrupted round 8 implementation.** Wave 2 had no
+  completed regression tests. The own-K helper and K-side parameter were disconnected from
+  quoting, the config retained the old trend experiment, startup seeding used a stale read and
+  counted duplicate seconds, and no-successor settlement enrollment was incomplete. The K11
+  release deferred its cash re-anchor until the following balance read, which could conceal
+  a fresh loss. These are under repair before the paper smoke. ~~under repair~~ Done (Claude, ~19:30 UTC): all five checked fixed in code with tests; the one remaining failure was a stale test still expecting fees at 0.0695 instead of the window's feeCoefficient. 971 unit, 72 fault, lint clean. Recorder PID 73670 was verified,
+  stopped and replaced at 16:54:54 UTC with sharding and `caffeinate -ims`
+  (`data/logs/us_record_20261208T165454Z.log`). Existing `data/live_us` permissions were
+  restricted with `chmod -R go-rwx`.
+- **2026-12-08 · Replay verdicts returned after Claude's limit.** Keep K3 at 2.0 bp.
+  Raising it to 2.5 recovers only 0.38% quote-eligible time and admits one suspected feed
+  break. Keep the current median nowcast. Weighted tracking improves at 60 s, but a frozen
+  high-weight Crypto.com feed worsens residual exceedances. Shadow evaluation is the next
+  research step (`docs/results/round8_replays_20261208.md`).
+- **2026-12-08 · PyArrow advisory applicability clarified.** The prior wave-1 note flags
+  CVE-2026-25087 against the installed version. The advisory states that its C++ IPC
+  pre-buffering API is unavailable through Python bindings, so Python bindings are unaffected.
+  Dependency upgrade is maintenance rather than an immediate trading prerequisite.
+  [Advisory](https://github.com/advisories/GHSA-rgxp-2hwp-jwgg).
+
+
+- **2026-12-08 · Round 8 fixes built (wave 1; not yet run live or paper).** App: no fill is booked
+  from absence (a missing order is kept 3 s young / 10 s otherwise, then dropped with positions
+  forced); old-window orders are reconciled after the roll and late fills reach their settlement;
+  WIND DOWN never flattens on any stop; a busted fill can rebook; reads forced only by fills,
+  terminal frames or rejects, with a 60 s idle backstop; no re-cancel while a terminal frame stands,
+  and a cancel-acked order settles on its terminal frame at once (`cancel_settled`); the kpi window
+  row keeps its own A/B arm; no-mid marks are written and counted; two-sided uptime
+  (`two_sided_uptime`); band before one-sided in no-quote labels. Report: ledger scoped to the run,
+  `blocked_cost` on touch|k0|size 1 only. Security: guard rejects NaN and out-of-range prices,
+  preview goes through the guard, only 2xx is success on writes, dashboard frame/CSP headers, note
+  required to clear K9, byte token compare, umask 077, websockets logger at WARNING, llama
+  subagent jail tightened. Paper charges the market's feeCoefficient. uvloop 0.23.0 and orjson
+  3.13.0 pinned (uvloop policy set in `cli.py`), pytest 9.0.3. Left: pyarrow 22.0.0
+  CVE-2026-25087 (needs a polars check), `chmod -R go-rwx data/live_us` for existing files.
+  955 unit, 72 fault tests pass.
+- **2026-12-08 · Decisions after the round 8 audit (user).** (1) Fair value uses our own K (proxy's
+  `mean_prints(start - 1)`) when present, else the venue K plus a rolling own-minus-venue offset, so K
+  and the close come from the same source (W3-7: venue K + proxy close overstated Up by 1 to 1.5c in
+  the last minute). (2) End the trend-guard A/B; next runs: a 2 h A/A, then "no bid when index < K, no
+  ask when index > K" on arm B, judged on 5 s markouts (~56 fill windows per arm). (3) The user left
+  the relaxations to the lead: K11 auto-releases when |gap| <= $0.10 for `balance_lag_s` (K9 stays
+  latched); seed EWMA/HAR from the recorded proxy at start; K3 2.5 bp and the weighted nowcast
+  composite are replayed offline first, no live change until a replay supports them.
+
+- **2026-12-08 · WIND DOWN, async post-only rejects, fee and summary fixes built (not yet run live).**
+  Dashboard WIND DOWN (`/api/wind-down`): stops quoting, cancels resting quotes, books fills on
+  orders in flight, holds any position to settlement, then stops by itself with exit reason
+  "wind-down complete (dashboard)" and never flattens (even with `--flatten-on-stop`); RESUME
+  cancels it. Same thing we did by hand on run `20261208T150030Z-85164` (pause, wait for the 15:05
+  settlement, STOP). Private-frame post-only rejects are now counted once per order and reach
+  the breaker (`Risk.on_async_postonly` relabels the create's "ok"); frames that beat the create
+  response are held 5 s and replayed. Taker fees use the window's `feeCoefficient` (0.11), and
+  `taker_rebate = 0.0` in `config/live_us.toml` until a rebate is seen credited. The summary is
+  written in a `finally`. Hot log has `book_age_at_wire_ms`. Left open: `pl us-paper` still charges
+  the 0.0695 fallback (`cli.py` passes `api_taker_theta` to `PaperClient`); `_gone` books the whole
+  leaves as a fill when no cumQuantity is known at all, which a REJECTED frame without
+  cumQuantity would trigger (Dec 8 frames carry cumQuantity 0, so not today). 858 unit, 71 fault
+  tests pass; ruff clean.
+- **2026-12-08 · Gemini's post-pilot audit: four real bugs, one dangerous fix.** Confirmed: async
+  post-only rejections miss the breaker, taker fee 0.0695 vs 0.11, `book_age_at_send_ms` leaves out
+  the ~181 ms p50 limiter wait (real book-to-wire about 235 ms), and the summary is lost when
+  `_shutdown` gets a `CancelledError`. Also true but minor: `har5` never runs in a 30 min run
+  (`HAR_WARMUP_S` 1800), and all 32 Dec 8 `k1_feed` trips were on pinned 0.99/none books.
+  Rejected: adding own cancels to `cancelled` (drops the order without reading `cumQuantity`,
+  so a fill racing the cancel is lost) and gating requote cancels by `min_requote_ms`.
+  `docs/results/gemini_post_pilot_audit_check_20261208.md`.
+
+- **2026-12-08 · Every routine cancel costs about three REST reads, and creates wait on them.** Run
+  `20261208T045750Z-77893` (24 min): 526 open-order reads, 294 order lookups (17 were 404s), 206
+  positions reads for 197 creates. `_cancel()` doesn't add the id to `cancelled`, so the next
+  reconcile looks the order up with `_gone()`. Dropping it sets `rc.changed`, which forces a
+  positions read. Creates share the 4 req/s bucket (2.6 tokens needed), so `limiter_wait_ms` was
+  p50 182 ms and p95 381 ms against a 63 ms wire ack. `decision_to_send_ms` excludes that wait.
+  The venue's private CANCELED frame arrived a median 6 ms after the cancel ack (131 of 147
+  cancels), well inside the 1 s forced-reconcile gap. Fix (built 2026-12-08; first live run `20261208T150030Z-85164`: order lookups 336 -> 2,
+  positions reads 233 -> 35, limiter wait p50 181 -> 0.3 ms per create):
+  a terminal private frame stands in for the lookup, and a dropped order forces a positions read
+  only when it booked a fill or nothing explains it (a 404 with no terminal frame: then positions
+  are the only check against a fill that raced the cancel). Tests in `test_live_app.py`; see
+  `docs/results/gemini_latency_review_assessment_20261208.md`, item 1a.
+
+- **2026-12-08 · A fair value jittering across a risk limit churned quotes.** Run
+  `20261208T045750Z-77893`, q = 5: p_fair 0.825 to 0.835 against the $5 window worst case placed and
+  cancelled a bid every few hundred ms. Fix: a new quote must clear each limit by 3%
+  (`LIMIT_PLACE_MARGIN`); a resting one is held to the limit. Test in `test_live_app.py`.
+- **2026-12-08 · A window still open when a run stops never reached the ledger, and the dashboard
+  marked it at a stale price.** Run `20261208T033852Z-68280` stopped long 3 in the 04:05 window;
+  the venue settled it (Down, $0) after the run, the ledger still held it, and the next run showed
+  "unrealized +$1.97". Session P&L also left out positions in ended-but-unsettled windows, so a
+  short's $1 margin showed as a loss. Fixed: at start, positions the venue still holds in other
+  windows go through the normal settlement; positions only the ledger holds get a ledger-only
+  settlement (`settled_carryover`); session P&L marks every open position; settlement lookups
+  capped at 3 per pass (12 at once timed out on paper). Paper check cleared 12 stale paper positions.
+- **2026-12-08 · When we win: fills with the venue's 60 s trend, not against it.** 126 live maker fills,
+  18 windows (`docs/results/win_loss_analysis_20261208.md`): the strongest separator of winners from
+  losers at settlement is the 60 s venue trend relative to our side (AUC 0.82 [0.65, 0.96], BH q<0.001,
+  both days agree, survives dropping the worst window); index vs K at fill is similar (AUC 0.88) but
+  partly mechanical. The Dec 7 "instant fills lose" finding was one window (17:35): refuted. Candidate
+  rule: no quote on the side against a 60 s venue trend of 3c+ (+$2.7 [-0.5, +6.2] on these fills;
+  overlaps the K-side and spot rules). ~640 fills per group needed to confirm a 5c difference. Also:
+  58 of 124 fills had the index on the wrong side of K with model edge +2c but settled -7c (check
+  quote timing vs the model); flattened windows are missing from the app's window rows.
+  Built Dec 8: the trend guard (`trend_guard_c` 3c over `trend_window_s` 60 s) on A/B arm B (odd
+  windows); arm A unchanged. The P3 dead-man A/B (gtd_s 30) it replaced ran Dec 7 to 8 runs.
+- **2026-12-08 · The markout breaker was too twitchy and its pause protected nothing.** Calibration
+  on complete BTC 5m fills with book/stream sides (14 to 17 open hours; `docs/results/markout_breaker_calibration_20261208.md`):
+  after a trip, maker 5 s markouts are no worse than baseline at 0 to 60 min; a 20-fill average
+  swings ~1.5c, so -1.0c tripped ~1 per open hour by chance; the 900 s pause cost ~$0.06 per open
+  hour. Now -2.0c over 40 fills, 120 s pause (a backstop). Also fixed: taker exits/flattens and marks
+  from a book frame older than 2 s no longer feed the breaker. Per-contract (not per-fill) markouts
+  were worse 2 to 5 min after a trip: revisit before any size increase.
+- **2026-12-08 · ~~Root cause of the 51490 ghosts was REST positions lag~~ Wrong root cause (round 8
+  audit W5-1, checked):** order E6FR032G15P2 was booked as an estimated full fill 1.0 s after its
+  create because `GET /v1/order` 404'd and the open listing didn't show it yet; the listing showed it
+  resting 1 s and 1.8 s later. `_gone` books `o.leaves` when no cumQuantity is known at all. That
+  phantom fill caused the K9 and K11 trips. The positions-lag grace below stays (harmless) but did
+  not fix the cause. `docs/results/gemini_audit_round8_20261208.md`.
+- **2026-12-08 · The REST positions listing can lag a fill by 1.5 s+.** Live run
+  `20261208T002653Z-51490`, 00:41:52 UTC: the order record (cumQuantity) and the private POSITION
+  frame showed our 0.11 bid filled (+1 -> +2); three positions reads over 1.5 s still said +1, so
+  K9 booked a ghost sell, then a ghost buy when the listing caught up, and K11 latched on their
+  -$0.05. Fix: a listing that still shows the pre-fill position (or disagrees with a newer private
+  POSITION frame that matches our books) is a lag for up to `POS_LAG_GRACE_S` = 10 s, rechecked
+  each tick; K9 still latches if it persists. Tests in `test_live_app.py`.
+- **2026-12-08 · Our fill model is calibrated on live orders.** Replaying the 404 Dec 7 live quote
+  orders: counting half of each unexplained drop in displayed size at our level as queue
+  progress gives 70 fills vs 68 real and 30 s markout -2.9c vs -3.5c; prints-only gives 54 (lower
+  bound). The displayed queue churns by hundreds of contracts between frames with no prints.
+  `docs/results/gate_b_prep_20261208.md`. The alt join-the-touch rule replayed on XRP/ETH 5m
+  (Dec 7) loses -1.4 to -2.4c at settlement.
+- **2026-12-07 · One window carries the whole live loss.** Of 68 live maker fills, the 17:35 BTC 5m
+  window holds 23 and -285c at 30 s (bids at 0.77 to 0.80, a whipsaw; they settled +20 to +23c).
+  Without it: 45 fills, 9 windows, +1.3c (bids -1.3c, asks +4.2c). Fills within 0.5 s of placing
+  are the bad ones (-10.8c, n = 18, vs -0.7c). So the live numbers are weak evidence either way;
+  the case against BTC making rests on the tape studies. `reports/live_fills_20261207.csv`, round 8
+  in `docs/results/gemini_review_assessment_20261207.md`.
+- **2026-12-07 · Fills booked in one reconcile must net against each other.** Live run
+  `20261207T223754Z-40866`: a bid at 0.26 and an ask at 0.30 filled a second apart, both booked
+  in one reconcile. `self.q` moved only at its end, so the ask was booked against q = 0 as a new
+  short (-0.70) instead of closing the long (+0.30), and K11 latched on +1.00. The venue was right
+  to the cent ($34.4736 -> $34.5136); its netting is now confirmed on the wire. Fix: `_q_now()` adds
+  fills booked since `self.q` was set; test `test_two_fills_in_one_reconcile_net_against_each_other`;
+  the test venue now nets like the real one.
+- **2026-12-07 · The ledger must net fills too.** It booked trade cash by intent and paid only the
+  net position at settlement, so each netted contract left it $1 low (live ledger: 2 fills, -$2.00,
+  17:50 and 22:35 windows). Now `_netted_trade_cash` books by position before the fill; test
+  `test_fills_net_against_the_window_position_like_the_venue`. Old rows corrected by one +$2.00
+  `adjustment` row (ref `netting_correction:E69W5JC035P2:1+E6DZJX5015P5:1`); ~5c ledger-vs-venue gap left, unexplained.
+- **2026-12-07 · Fat tails don't show in settled windows: keep Phi.** A Student-t link
+  p = F_t(z / c; nu) against Phi(c z), leave-one-day-out on 54,307 samples (4,293 BTC 5m windows,
+  Nov 21 to Dec 6): t-link 0.00013 nats better, 95% window-clustered interval [-0.00043,
+  +0.00010]; fitted nu ~13 (10.6 to 18.3 across folds). Gemini's round 6 Student-t correction
+  is not supported. Side finding: the best normal scale is c = 1.06 (z slightly too wide, live
+  p slightly too flat), worth ~0.0002 nats; not applied. `scripts/fit_t_link.py`, `model/t_link.py`
+
+- **2026-12-07 · Run-level intervals are now cluster-t, not a pairs bootstrap** (`kpi.ratio_ci`,
+  `census.stats.cluster_t_ratio`; round 6). With 3 to 15 windows the bootstrap under-covered
+  (3 windows of +1, +2, +3 gave about [+1, +3] against the t interval [-0.5, +4.5]). Reports
+  mark fewer than 10 windows as descriptive. `pilot_report.py`'s P5.net gate reads the lower
+  bound, so small runs now fail it more often (intended). A Webb wild bootstrap was added too
+  but is not wider than the pairs bootstrap here; the t interval is the one to use.
+
+- **2026-12-07 · Spot propagation now shifts in z, not logit** (round 6 math audit, checked): on a
+  probit model the logit shift over-amplified moves whenever the model sat further in the tail
+  than the mid (mid 0.90, model 0.995, a 0.3 z move: 0.796 vs 0.837). Also from round 6: our
+  run-level intervals from a pairs cluster bootstrap over 3 to 15 windows were too narrow (use a
+  cluster t or wild bootstrap; treat under 10 windows as descriptive); exits and skew should use
+  gamma p(1 - p) per the plan, not h. Verdicts in `docs/results/gemini_review_assessment_20261207.md`.
+
+- **2026-12-07 · Alt paper hour, corrected: per contract and with honest intervals it is
+  inconclusive, not "negative on all three".** The entry below averaged markouts per fill; some
+  paper fills were fractional. Per contract, with a cluster-t 95% interval over 7 to 8 windows
+  (descriptive only): 30 s markout XRP -6.1c [-17.8, +5.7], ETH -2.0c [-7.5, +3.6], SOL +1.3c
+  [-5.2, +7.7]; settlement XRP -6.6c, ETH -6.9c, SOL -2.3c (intervals ±15 to 30c). Leaning
+  negative on XRP and ETH, nothing for SOL. The decision against a live alt test on this design
+  still stands on the mechanism (we fill behind the fast maker), not on these numbers.
+- ~~**2026-12-07 · Alt paper hour (clean, 20:57 to 21:57 UTC): negative on all three, even on paper**~~
+  (`scripts/alt_fingerprints.py`; paper is optimistic). XRP 14 fills: 5 s -1.5c, 30 s -4.3c,
+  settle -3.5c/ct, -$0.73. ETH 17: +0.1c, -1.9c, -7.9c/ct, -$0.99. SOL 15: -1.9c, -5.2c,
+  -10.9c/ct, -$0.28. 57 to 76% of fills within 2 s of placement. Small samples (30 s sd ~5c,
+  so roughly ±2.5c), but every coin is negative at 30 s and at settlement, and XRP and SOL
+  fail Gemini's 5 s kill rule outright. The stream screen's +1 to +2c belongs to the maker at
+  the front (one ~20-contract maker repricing with spot); a joiner behind it fills when prints
+  exceed the queue ahead, i.e. on the bigger, informed trades, the same pattern as BTC. No live
+  alt test on this design.
+- **2026-12-07 · Stream subscriptions piled up until the venue stopped sending frames.** The app
+  subscribed every window's book and trades and never unsubscribed. In the hour-long alt paper
+  runs (`20261207T195506Z-27624` and two others) the count reached 12 per connection by 20:20
+  UTC; from then on every connection stalled 60 s after connecting while the recorder (same key)
+  kept receiving. Only the first ~25 minutes counted. Fixed: ended windows are unsubscribed 120 s
+  after their end. It would have broken any live run longer than ~25 minutes; Dec 7 BTC runs
+  were 18 minutes or less. Paper reruns started 20:57 UTC (`20261207T205726Z-32338` XRP,
+  `...205728Z-32352` ETH, `...205730Z-32366` SOL).
+- **2026-12-07 · First alt paper read (19:55 to 20:20 only, too few fills to judge):** XRP 9
+  fills, 5 s markout +1.2c, 30 s -0.2c; ETH 8, +2.1c, +2.2c; SOL 7, -1.9c, -3.9c. 75 to 100% of
+  fills came within 2 s of placement (Gemini's sniping fingerprint, though paper fills on prints
+  at our price may inflate it). Quoting time 8 to 19% of decisions. `scripts/alt_fingerprints.py`
 
 - **2026-12-07 · Alt books move several cents a second; BTC-style jump pauses fire nonstop.** On
   XRP/ETH/SOL 5m in band, a 2c move within 300 ms is 15% of frames, the median 10 s mid range
@@ -297,6 +658,10 @@ fixed), K11 three times (short margin, then venue netting twice; both fixed).
 
 ## Operations
 
+- **2026-12-07 · Detached recorders ignore Ctrl-C (SIGINT).** Started with `nohup bash -c ... &`,
+  they inherit SIGINT as ignored, and `us-record` has no SIGTERM handler, so a stop loses up to
+  `flush_s` (300 s) of parsed tables; raw frames lose at most 15 s and are the source of truth.
+  Add a SIGTERM flush before the next planned restart.
 - **2026-12-07 · chrony with default polling let the clock drift ~10 ms in an hour.** Default
   maxpoll 10 (1024 s); the selected Apple source went 64 min without a sample while `chronyc
   tracking` still read 0.0005 ms. Five NTP servers agreed on -8 to -10 ms; K12 held the first
@@ -321,7 +686,80 @@ fixed), K11 three times (short margin, then venue netting twice; both fixed).
 
 ## Open questions
 
+- **2026-12-08 · Correction (external review): the "skip 25%" comparison below was not like for like.**
+  The test cutoff was frozen at the training quantile, so the logistic skipped 33.5% of test fills and
+  the trend 23.3%. At an exact 25% skip per block the scorers are within ~0.2c of each other
+  (logistic +2.1c, index-vs-K +2.0c, trend +1.9c per fill, intervals overlapping). Re-check its
+  table before relying on it. Also: the trend guard is blind for the first 60 s of each window
+  (no history yet); window 05:10 lost -$0.74 there. Add a shorter early trend to the challengers.
+- **2026-12-08 · A fill-outcome model beats the trend rule only marginally, and not on our fills.**
+  840k BTC 5m maker fills with book/stream sides (Dec 6 to 7), walk-forward 3 h blocks
+  (`docs/results/fill_outcome_model_20261208.md`): skipping the worst 25% of fills by a logistic
+  model gains +3.5c per fill [0.8, 6.2] vs +1.7c [0.0, 3.4] for the trend guard; the logistic beats
+  the trend in 4 of 6 blocks; boosted trees no better. Most stable input: index vs K in z units, then
+  30/60 s trend. On our 76 in-band live fills the trend guard does not help (-2.0c, wide) while
+  index-vs-K (+3.6c) and a favourite-side price rule (+4.0c [1.0, 6.9]) do; our longshot-side fills
+  averaged -4.5c, favourite-side +4.3c. Decision: keep the trend guard A/B, retest logistic,
+  index-vs-K and a favourite-side quote filter after 3 to 5 more days of books.
+- **2026-12-08 · Tail taking in the $0.00-fee band: FAIL on calibration.** (`docs/results/tail_taker_test_20261208.md`.)
+  A 1-contract taker fee is $0.00 for p <= 0.078 or >= 0.922 (1 contract at 0.93 to 0.95, 7 at 0.99). On
+  3,132 walk-forward BTC 5m windows, calibrated win rates are below the price for 0.93 to 0.99
+  ([0.93, 0.97): 0.947 [0.934, 0.959]); only the >= 0.99 bins clear it (0.998), and with our proxy
+  error the lower bound drops to 0.989, under break-even; a p >= 0.995 side still loses 0.16 to 0.39%
+  of windows. The book replay (30 fills, 0 losses, +5.3c) is too thin: one loss costs ~95c.
+  Bugs found: `analytics/tape.py::_model_grid` uses the nowcast with no staleness limit (feed gaps
+  give z of -37); blend_fit's index reconstruction is two-sided (0.46 bp per print optimistic vs a
+  causal one); live feed gaps Dec 6 19:00 to 22:00 and sparse proxy Dec 7 06:00 to 14:00.
+  Fixed Dec 8: `Series.asof(max_age_ms=)` and a 2 s nowcast limit in `_model_grid`; `fit-blend`
+  causal by default (`causal_prints`, `--two-sided` keeps the old way); -$0.05 K9-ghost correction booked.
+- **2026-12-08 · Smarter-not-faster research (round 9): the literature agrees passive 5m making
+  cannot be rescued at our speed; the one no-new-data idea is calibrated taking in the $0.00-fee
+  tails in the last 60 s** (Beta / Venn-Abers calibration, 65 ms fill replay; a taker strategy, needs
+  the user to allow it). 13 of 15 citations verified; 4 misattributed details. Round 9 in
+  `docs/results/gemini_review_assessment_20261207.md`.
+- **2026-12-08 · "When (not) to quote" classifier: no out-of-sample signal yet.** Offline on BTC 5m
+  (225 windows Dec 6 to 7, join-the-touch candidates every second, calibrated half-credit fills,
+  walk-forward 2 h blocks; `docs/results/quote_filter_test_20261208.md`): a logistic filter cuts the
+  loss per window mostly by quoting 85% less (kept placements still -0.21c); a boosted model,
+  "best moments" (top 10/25%) and stepping inside all show no ranking out of sample. Caveat: the
+  simulated candidates lose only -0.84c per fill vs -3.35c live and do not reproduce the live
+  instant-fill loss (-10.8c), because live quotes rest behind the touch and are placed while the
+  book moves. Retest on candidates that copy the live placement rule before ruling it out.
+- **2026-12-08 · Is BTC 5m maker edge better 04:00 to 08:00 UTC?** Time-of-day census
+  (`scripts/time_of_day_edge.py`, `reports/time_of_day_edge.json`, Nov 22 to Dec 7, matches
+  `pl us-census` exactly): BTC 5m hour matters (joint p 0.008, BH q 0.027) and 04-08 UTC is +0.74c
+  [+0.37, +1.11] in both weeks, ~4.7M contracts a day; but sides are ~all tick rule and the joint
+  test fails without them (p 0.65, week 2 only). No reliable hour pattern on btc-15m, eth-5m or
+  any 1h product (xrp-1h significant but driven by thin-book outliers). Recheck with quote-rule
+  sides once books cover a few weeks; no scheduling until then.
+- **2026-12-08 · Answered: not reliably.** Out of sample (Nov 8 to 21) ETH 1h -0.2c, XRP 1h +5.8c
+  [-1.2, +13.5], SOL 1h +4.5c; XRP rests on a few large fills (top 1% = 62% of P&L, one 175-lot burst
+  at 0.50 on Dec 4). Only a broad ~+2c alt-1h maker pattern survives, on tick-rule sides. 1h plan
+  closed. `docs/results/conclusion_20261208.md` addendum.
+- **2026-12-07 · Do XRP and ETH 1h makers really earn?** Tick-rule census, Nov 22 to Dec 6 (~358
+  windows each): all makers at resolution XRP 1h +2.84c [+1.18, +4.81], ETH 1h +1.06c [+0.33,
+  +1.75], SOL and BTC 1h flat; 30 s markouts flat everywhere, so the edge is at settlement.
+  Sides are 100% tick rule (77% right on 5m). Check with quote-rule sides once a few days of 1h
+  books exist, then replay our own quotes. `docs/results/census_1h_20261207.md`.
+- **2026-12-07 · Three small leads from Gemini round 7, all unproven.** (1) Buy the decided side at
+  0.99 in the last 30 s when the model says p > 0.996: fee $0.00 at 1 to 7 contracts, +1.0c a
+  contract, 0 losses in 130 of 135 BTC 5m windows (`scripts/r7_tail_taker.py`); break-even loss
+  rate is 1%, so calibrate the tail on ~4,000 settled windows first; it is a taker trade. (2) RFQ
+  quotes: 400 req/s on the Retail API (docs), unexplored for crypto. (3) Re-test alt making in
+  week 1 of January 2027, when takers lose the 70% rebate. ~~Hourly/daily crypto ladders are preprod
+  only per the docs, none in production on Dec 7.~~ Wrong: they are in production (see venue notes).
+- **2026-12-08 · Update: it holds on complete fills for Dec 6 to 7.** Time & Sales replay (166 XRP 5m
+  windows): age 1.5 s 30 s +2.29c [+0.52, +4.06], 0.71 fills a window; age 3 s +2.96c [+0.85, +5.07],
+  0.48; settlement inconclusive (+1.4 to +7.6c, intervals cross 0). SOL 5m/15m, XRP 15m, ETH 5m
+  still around 0 or negative. Needs 3+ days before a paper run.
+- **2026-12-07 · Does "step inside a stale 3c+ spread" on XRP 5m hold on complete fills?** Replay on
+  stream prints: 30 s markout +3.7c [+1.3, +6.0], 0.44 fills a window, 74 fills, 68 of them Dec 7;
+  stream misses 45 to 85% of alt volume and this is one of ~24 variants. Check on Time & Sales:
+  `pl us-tns --day 2026-12-07`, then `scripts/r7_maker_postures.py --prints tns`; pass = 30 s lower
+  bound > +0.3c and 0.5+ fills a window over 3+ days. Everything else in Gemini round 7 failed
+  or is already queued (round 7 table in `docs/results/gemini_review_assessment_20261207.md`).
 - Cloudflare limit window and scope (per key or per IP); does `us-record` on the same IP
   count against it?
-- Post-only reject text (none seen yet) and whether `postonly_reject_re` matches it.
+- ~~Post-only reject text (none seen yet) and whether `postonly_reject_re` matches it.~~ Answered
+  2026-12-08: it comes on the private WebSocket, not as HTTP 4xx (see the venue section).
 - Why other makers improve on us so fast, and whether resting behind the touch still fills.

@@ -394,7 +394,9 @@ def test_cluster_interval_resamples_windows_not_fills():
         b["hi"], abs=1e-9
     )
     assert a["lo"] <= a["value"] <= a["hi"]
-    assert kpi.ratio_ci(rows_few, boot=0)["lo"] is None
+    # boot is unused now (cluster-t interval): boot=0 gives the same interval, not None
+    assert kpi.ratio_ci(rows_few, boot=0)["lo"] == pytest.approx(a["lo"], abs=1e-12)
+    assert kpi.ratio_ci(rows_few)["lo"] is not None
 
 
 def test_lead_lag_finds_the_lagged_series():

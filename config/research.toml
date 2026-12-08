@@ -140,3 +140,28 @@ raw_flush_s = 15
 flush_s = 60
 stall_s = 30
 user_agent = "client/1.0"
+
+# 1-hour Up/Down (added Dec 7: longer-tenor maker check; listed in production since at least Dec 4)
+[products.btc-1h]
+asset = "btc"
+slug_prefix = "btc-updown-1h"
+tenor_s = 3600
+time_edges = [0, 600, 1200, 1800, 2400, 3000, 3300, 3600]
+
+[products.eth-1h]
+asset = "eth"
+slug_prefix = "eth-updown-1h"
+tenor_s = 3600
+time_edges = [0, 600, 1200, 1800, 2400, 3000, 3300, 3600]
+
+[products.sol-1h]
+asset = "sol"
+slug_prefix = "sol-updown-1h"
+tenor_s = 3600
+time_edges = [0, 600, 1200, 1800, 2400, 3000, 3300, 3600]
+
+[products.xrp-1h]
+asset = "xrp"
+slug_prefix = "xrp-updown-1h"
+tenor_s = 3600
+time_edges = [0, 600, 1200, 1800, 2400, 3000, 3300, 3600]

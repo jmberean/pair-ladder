@@ -1,7 +1,10 @@
 """Exit manager (plan 7.5): hold, reduce passively, or exit as a taker; never entry price.
 
-    hold value per contract = p_fair - gamma p(1 - p) q,  gamma p(1 - p) = h / q_max
-    aggressive: exit x when  touch - fee - buffer >= p_fair - (h / q_max)(q - x/2)   (long Up)
+    hold value per contract = p_fair - k q,  k = gamma p(1 - p) (`gamma` > 0, plan 7.5) or h / q_max
+    aggressive: exit x when  touch - fee - buffer >= p_fair - k (q - x/2)   (long Up)
+    With gamma, holding risk is settlement variance p(1 - p), not quoting latency h: in a vol
+    spike h widens and the h form fired taker exits though the position's risk had not changed
+    (external review round 6).
                 touch = best bid for a long; fee = the US taker fee per contract, net of the
                 API rebate unless `fee_unrebated`
     forced:     beyond q_max, exit the excess at the touch whatever the price
@@ -40,7 +43,8 @@ def net_fee_per_contract(theta: float, rebate: float, qty: float, price: float) 
 def exit_decision(q: float, p_fair: float, h: float, q_max: float, bid: float | None,
                   ask: float | None, theta: float, rebate: float, *,
                   buffer: float = 0.0, min_qty: float = 0.0, fee_unrebated: bool = False,
-                  book_age_s: float = 0.0, max_book_age_s: float | None = None) -> Exit | None:
+                  book_age_s: float = 0.0, max_book_age_s: float | None = None,
+                  gamma: float = 0.0) -> Exit | None:
     """Others' best bid and ask (our own quotes are cancelled before any exit).
 
     The keyword arguments default to the original rule (no buffer, no minimum, rebated fee,
@@ -60,7 +64,7 @@ def exit_decision(q: float, p_fair: float, h: float, q_max: float, bid: float | 
     if abs(q) + 1e-9 < min_qty:
         return None
     rate = 0.0 if fee_unrebated else rebate
-    skew = h / q_max
+    skew = gamma * p_fair * (1.0 - p_fair) if gamma > 0 else h / q_max
     for x in sorted({round(abs(q), 2), 1.0}, reverse=True):
         if x > abs(q) + 1e-9 or x <= 0:
             continue

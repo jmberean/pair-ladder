@@ -94,6 +94,7 @@ def make_run(
     summary = {
         "run_id": RUN,
         "exit_reason": "duration reached",
+        "ended": 10.0,
         "venue_delta_usd": 0.0,
         "capture": {"failed": None, "dropped": 0, "records": {}},
     }
@@ -400,7 +401,7 @@ def test_root_takes_a_paper_run_directory_and_its_own_ledger(tmp_path, report, c
         fills=[fill_row("p:1", "bid", 0.40, 1.0)],
         marks=[mark_row("p:1", "settle", 60.0)],
         windows=[{**WIN, "net_usd": 0.6}],
-        ledger=[{"type": "fill", "cash_usd": "-0.40"}],
+        ledger=[{"type": "fill", "cash_usd": "-0.40", "local_ts": 2.0}],
     )
     # the live ledger sits beside it and must not be read for a paper run
     live_ledger = tmp_path / "ledger" / "live_us.jsonl"

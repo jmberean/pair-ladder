@@ -373,3 +373,20 @@ def test_environment_name_selects_the_file(tmp_path):
     assert led.path == tmp_path / "paper.jsonl"
     with pytest.raises(ValueError):
         Ledger(tmp_path, environment="Live US")
+
+
+def test_fills_net_against_the_window_position_like_the_venue(tmp_path):
+    """Live run 20261207T223754Z-40866: long 1 at 0.26, then a BUY_SHORT ask at 0.30 closed it.
+    The venue moved +0.04 in all; intent-based cash booked -0.96 and the net-zero settlement
+    paid nothing, leaving the ledger $1 short."""
+    led = Ledger(tmp_path)
+    fill(led, "b", price="0.26", qty="1")
+    fill(led, "a", intent=SHORT_BUY, side="ask", price="0.30", qty="1")
+    assert led.expected_cash() == Decimal("0.04")
+    led.record_settlement(SLUG, "down", venue_position=0, local_ts=NOON)
+    assert led.expected_cash() == Decimal("0.04")
+    # beyond flat it opens: short 1 then a 3-lot bid at 0.40 closes 1 (+0.60), opens 2 (-0.80)
+    led2 = Ledger(tmp_path / "2")
+    fill(led2, "s", intent=SHORT_BUY, side="ask", price="0.50", qty="1")
+    fill(led2, "b", price="0.40", qty="3")
+    assert led2.expected_cash() == Decimal("-0.50") + Decimal("0.60") - Decimal("0.80")

@@ -192,7 +192,7 @@ open the Polymarket US app and cancel every resting order, then check the last
    - `raw/venue_<day>.jsonl` and `raw/private_<day>.jsonl`, only the rows of the run, if any
      reject, unknown state, kill switch or mismatch needs reading
    - the ledger CSV
-   - Before sending: `grep -rl "$(security find-generic-password -a pair-ladder -s pair-ladder.pm-us.prod.key-id -w)" reports/` must find nothing.
+   - Before sending: `grep -rlF -f <(security find-generic-password -a pair-ladder -s pair-ladder.pm-us.prod.key-id -w) reports/` must find nothing.
      The key ID should not appear in any file; the check is cheap insurance.
 
 ## Known gaps (read before drawing conclusions)

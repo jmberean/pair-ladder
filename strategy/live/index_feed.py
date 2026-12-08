@@ -24,6 +24,9 @@ import math
 import statistics
 import time
 from collections import deque
+from collections.abc import Iterable
+
+import polars as pl
 
 from index.stream_recorder import StreamRecorder, StreamStats
 from index.ws_feeds import run_deep_supplement, run_feed, snapshot_all
@@ -41,6 +44,16 @@ HAR5_300S_FIT = HarFit(
 )
 HAR_WARMUP_S = 1800    # fall back to EWMA 5s until 30 min of 5s returns exist
 HAR_MIN_KEEP_S = 22000  # retain > 6 h (21600 s) of prints for the 6 h HAR window
+# Warm start from the recorded proxy (W2-8, W3-4, W3-5; lead's decision, 2026-12-08). Cold, the
+# EWMA is noisy for about 3 min (ratio to warm sigma 0.68 at +60 s) and HAR never activates in
+# a 30 min run. Recorded prints seed volatility and supply the proxy's historical price grid.
+SEED_SPAN_S = 2100          # 35 min: HAR needs 30 min of 5 s returns, plus a margin
+SEED_MIN_COVERAGE = 0.9     # share of the span's whole seconds that must be recorded
+# The last recorded print must be under this old at the first live print. `stream-brti` flushes
+# every 60 s (`flush_s`), so on disk its newest print is 0 to ~65 s old at our first print: the
+# first limit, 5 s, refused the seed in the Dec 8 paper smoke (17 s, coverage 0.992). A gap this
+# short only drops a few returns; K's grid is then incomplete and falls back (`_fair_k`).
+SEED_MAX_AGE_S = 90.0
 
 
 class IndexFeed(StreamRecorder):
@@ -74,10 +87,32 @@ class IndexFeed(StreamRecorder):
         self.nowcaster: IndexNowcaster | None = (
             IndexNowcaster(NowcastParams(calibrated=True)) if self.use_kalman_nowcast else None
         )
+        # Warm start (see SEED_SPAN_S): the recorded prints waiting for the first live print,
+        # the decision once it arrives, and why nothing was loaded (for the `vol_seeded` event).
+        # Shadow composite nowcast (round 8 replays Q2): logged, never quoted on.
+        self.shadow_weights: dict[str, float] = {}
+        self.shadow_nc: IndexNowcaster | None = None
+        self.shadow_val: float | None = None
+        self._seed_prints: list[tuple[int, float]] | None = None
+        self._seed_error: str | None = None
+        self.seed_report: dict | None = None
 
     def configure(self, *, vol_model: str | None = None,
-                  use_kalman_nowcast: bool | None = None) -> None:
+                  use_kalman_nowcast: bool | None = None,
+                  shadow_weights: dict[str, float] | None = None) -> None:
         """Apply optional live vol/nowcast settings after construction."""
+        if shadow_weights is not None and not shadow_weights:   # an empty set turns it off
+            self.shadow_weights, self.shadow_nc, self.shadow_val = {}, None, None
+        if shadow_weights:
+            ws = list(shadow_weights.values())
+            if any(not math.isfinite(w) or w < 0 for w in ws) or sum(ws) <= 0:
+                raise ValueError(f"nowcast_shadow_weights must be >= 0 with a positive sum: "
+                                 f"{shadow_weights}")
+            unknown = set(shadow_weights) - set(self.books)
+            if unknown:
+                raise ValueError(f"nowcast_shadow_weights: unknown venues {sorted(unknown)}")
+            self.shadow_weights = dict(shadow_weights)
+            self.shadow_nc = IndexNowcaster(NowcastParams(calibrated=True))
         if vol_model is not None:
             if vol_model not in ("ewma", "har5"):
                 raise ValueError(f"unknown vol_model {vol_model!r}; expected 'ewma' or 'har5'")
@@ -151,6 +186,14 @@ class IndexFeed(StreamRecorder):
                   for n, (url, parse) in self.deep.items()]
         try:
             await asyncio.sleep(warmup_s)
+            if self.seed_report is None and self._seed_prints is None and self.last_print_t is None:
+                # Read after the warmup so it doesn't consume the seed's freshness budget.
+                # Keep Parquet I/O off the loop and fall back to a cold start on read failure.
+                try:
+                    recorded = await asyncio.to_thread(self.load_recorded, time.time())
+                    self.arm_seed(recorded)
+                except Exception as e:  # noqa: BLE001 - the feed must run whatever the files hold
+                    self.arm_seed([], error=f"{type(e).__name__}: {e}")
             if self.nowcast_ms > 0:
                 tasks.append(asyncio.create_task(self._nowcast_loop(stop)))
             start = time.time()
@@ -187,7 +230,23 @@ class IndexFeed(StreamRecorder):
         row = super().nowcast(t)
         if row is not None:
             self.on_nowcast(t, float(row["nowcast"]))
+            if self.shadow_nc is not None:
+                comp = self.composite(row)
+                if comp is not None:
+                    self.shadow_val = comp
+                    self.shadow_nc.on_spot(t, comp)
         return row
+
+    def composite(self, row: dict) -> float | None:
+        """Weighted mean of the fresh mids in a nowcast row, weights renormalised over the
+        venues present (a stale venue drops out), as `scripts/round8_replays/r8_common.py`."""
+        num = den = 0.0
+        for name, w in self.shadow_weights.items():
+            m = row.get(f"{name}_mid")
+            if m is not None and w > 0:
+                num += w * m
+                den += w
+        return num / den if den > 0 else None
 
     # ---- state updates (separate so tests can drive them) ---------------------------------
     def on_nowcast(self, t: float, v: float) -> None:
@@ -226,6 +285,11 @@ class IndexFeed(StreamRecorder):
             self.var_har = None
 
     def on_print(self, s: int, v: float) -> None:
+        if self._seed_prints is not None:
+            self._settle_seed(s)
+        if self.shadow_nc is not None:
+            sh_spot = self.shadow_val if self.shadow_nc.spot is None else None
+            self.shadow_nc.on_print(float(s), v, spot=sh_spot)
         if self.nowcaster is not None:
             spot_arg = (
                 self.now_val if (self.nowcaster.spot is None and self.now_val is not None) else None
@@ -239,19 +303,98 @@ class IndexFeed(StreamRecorder):
                 self.resid_bp.append((v - ih) / v * 1e4)
         prev = self.prints.get(s - self.ret_s)
         if prev:
-            r = math.log(v / prev)
-            a = 1.0 - 0.5 ** (1.0 / self.halflife_s)
-            x = r * r / self.ret_s
-            self.var_ewma = x if self.var_ewma is None else (1 - a) * self.var_ewma + a * x
-            self.n_ret += 1
-            if self.vol_model == "har5":
-                self._update_har(s, x)
+            self._add_return(s, prev, v)
         self.prints[s] = v
         self.last_print_t = s
         self._now_at_print = self.now_val
         if s % 60 == 0:
             for k in [k for k in self.prints if k < s - self.keep_s]:
                 del self.prints[k]
+
+    def _add_return(self, s: int, prev: float, v: float) -> None:
+        """One `ret_s` return into the EWMA variance and the HAR state. Live prints and seeded
+        prints take this same path, so a seeded EWMA is the offline `ewma_variance`."""
+        r = math.log(v / prev)
+        a = 1.0 - 0.5 ** (1.0 / self.halflife_s)
+        x = r * r / self.ret_s
+        self.var_ewma = x if self.var_ewma is None else (1 - a) * self.var_ewma + a * x
+        self.n_ret += 1
+        if self.vol_model == "har5":
+            self._update_har(s, x)
+
+    # ---- warm start from the recorded proxy (W2-8, W3-4, W3-5, 2026-12-08) -------------------
+    def seed(self, prints: Iterable[tuple[int, float]]) -> int:
+        """Load recorded whole-second prints into the prints, the EWMA variance and the HAR
+        state. Not the nowcaster, the residuals, the last print or the spot clock: seeded prints
+        are the proxy's own history, not live data, so staleness and the nowcast never see them.
+        Seconds already printed live are kept. Returns the number of returns added."""
+        added = 0
+        for s, v in sorted((int(t), float(x)) for t, x in prints):
+            if s in self.prints:
+                continue
+            prev = self.prints.get(s - self.ret_s)
+            if prev:
+                self._add_return(s, prev, v)
+                added += 1
+            self.prints[s] = v
+        if self.prints:
+            last = max(self.prints)
+            for k in [k for k in self.prints if k < last - self.keep_s]:
+                del self.prints[k]
+        return added
+
+    def load_recorded(self, now: float) -> list[tuple[int, float]]:
+        """Whole-second prints of the recorded proxy (`brti_proxy_ws`, table of the same data root
+        this feed's store sits in: `<root>/index/<product>`) in the SEED_SPAN_S seconds before
+        `now`, oldest first. Read with the pipeline's own Store reader. Empty when none exist."""
+        store = Store(self.store.base.parent.parent, "btc-usd", venue="index")
+        lo, hi = int(now) - SEED_SPAN_S - 10, int(now) + 1
+        try:
+            lf = store.scan("brti_proxy_ws", start_ts=lo, end_ts=hi)
+        except FileNotFoundError:
+            return []
+        df = (
+            lf.filter((pl.col("calc_ms") % 1000 == 0) & pl.col("value").is_not_null()
+                      & (pl.col("calc_ms") >= lo * 1000) & (pl.col("calc_ms") < hi * 1000))
+            .select("calc_ms", "value").sort("calc_ms", maintain_order=True).collect()
+        )
+        return [(int(ms) // 1000, float(v)) for ms, v in df.iter_rows()]
+
+    def arm_seed(self, recorded: Iterable[tuple[int, float]], error: str | None = None) -> None:
+        """Hold the recorded prints until the first live print decides whether to seed. Too late
+        once a live print has come: then the cold start stands, and the report says so."""
+        if self.last_print_t is not None or self.seed_report is not None:
+            if self.seed_report is None:
+                self.seed_report = {"seeded": False, "reason": "loaded after the first live print"}
+            return
+        self._seed_error = error
+        # Flushes from overlapping recorder sessions can contain the same second.
+        # Count it once and keep the last valid observation.
+        by_second = {}
+        for t, v in recorded:
+            price = float(v)
+            if math.isfinite(price) and price > 0.0:
+                by_second[int(t)] = price
+        self._seed_prints = sorted(by_second.items())
+
+    def _settle_seed(self, s: int) -> None:
+        """At the first live print `s`: seed only when the recorded proxy covers at least
+        SEED_MIN_COVERAGE of the span's seconds and its last print is under SEED_MAX_AGE_S old
+        at `s`. The report (`vol_seeded`) is kept either way."""
+        prints, self._seed_prints = self._seed_prints or [], None
+        span = [(t, v) for t, v in prints if s - SEED_SPAN_S <= t < s]
+        before = [t for t, _ in prints if t < s]
+        age = float(s - max(before)) if before else None
+        cov = len(span) / SEED_SPAN_S
+        ok = cov >= SEED_MIN_COVERAGE and age is not None and age < SEED_MAX_AGE_S
+        if ok:
+            self.seed(span)
+        self.seed_report = {
+            "seeded": ok, "coverage": round(cov, 4), "prints": len(span),
+            "span_s": SEED_SPAN_S, "last_age_s": None if age is None else round(age, 3),
+            "returns": self.n_ret, "har_active": self.har_active, "first_live_s": s,
+            **({"reason": self._seed_error} if self._seed_error and not span else {}),
+        }
 
     # ---- reads ------------------------------------------------------------------------------
     def print_at(self, t: float) -> float | None:
@@ -278,6 +421,17 @@ class IndexFeed(StreamRecorder):
             return self.nowcaster.s_e_bp()
         r = list(self.resid_bp)[-60:]
         return statistics.pstdev(r) if len(r) >= 10 else None
+
+    def shadow_s_e_bp(self) -> float | None:
+        """s_e of the shadow composite nowcast; None when it is off or not yet fitted."""
+        return self.shadow_nc.s_e_bp() if self.shadow_nc is not None else None
+
+    def shadow_resid_bp(self) -> float | None:
+        """The shadow composite's residual at the last print, bp."""
+        if self.shadow_nc is None:
+            return None
+        r = self.shadow_nc.last_residuals_bp(1)
+        return r[-1] if r else None
 
     def last_resid_bp(self, n: int = 3) -> list[float]:
         if self.nowcaster is not None:

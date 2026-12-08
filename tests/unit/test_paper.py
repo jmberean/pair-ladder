@@ -97,12 +97,13 @@ def fake_sleep(clock: Clock, hook=None):
 
 def make(clock: Clock, *, latency_ms: float = 0.0, convention: str = "yes",
          start_cash: float = 10.0, doc: dict | None = None, guard=None, hook=None,
-         events=None) -> tuple[PaperClient, Recorder]:
+         events=None, rebate: float = 0.70) -> tuple[PaperClient, Recorder]:
     rec = Recorder(doc)
     public = UsClient(settings(), transport=httpx.MockTransport(rec))
     paper = PaperClient(public, guard if guard is not None else (lambda req: None),
                         convention=convention, latency_ms=latency_ms, start_cash=start_cash,
-                        clock=clock, sleep=fake_sleep(clock, hook), events=events)
+                        clock=clock, sleep=fake_sleep(clock, hook), events=events,
+                        rebate=rebate)
     return paper, rec
 
 
@@ -283,6 +284,39 @@ def test_post_only_order_that_would_cross_is_rejected_with_the_app_s_reject_shap
     for e in (bid_cross.value, ask_cross.value):
         assert e.status == 400 and rx.search(e.body)
     assert open_ids(paper) == []
+
+
+def test_taker_fee_is_the_markets_fee_coefficient_once_its_record_is_seen():
+    # the default record has feeCoefficient 0.11, the value the venue charged on Dec 7
+    clock = Clock()
+    paper, _ = make(clock, start_cash=10.0, rebate=0.0)
+    book(paper, clock, [(0.50, 100)], [(0.62, 10)])
+    run(paper.market(SLUG))             # the app fetches each window's record (app.py)
+    run(paper.create(req(px=0.62, qty=2, post_only=False)))
+    fill = paper.fills[0]
+    assert fill["theta_src"] == "market" and fill["fee"] == 0.05
+    assert run(paper.balances())[0]["currentBalance"] == f"{10.0 - 2 * 0.62 - 0.05:.6f}"
+
+
+def test_taker_fee_falls_back_to_theta_for_a_market_whose_record_was_never_seen():
+    clock = Clock()
+    paper, _ = make(clock, start_cash=10.0, rebate=0.0)
+    book(paper, clock, [(0.50, 100)], [(0.62, 10)])
+    run(paper.create(req(px=0.62, qty=2, post_only=False)))
+    fill = paper.fills[0]
+    assert fill["theta_src"] == "fallback"
+    assert fill["fee"] == float(us_taker_fee("0.0695", "2", "0.62"))   # 0.03
+
+
+def test_a_negative_fee_coefficient_in_a_record_is_not_learned():
+    clock = Clock()
+    doc = market()
+    doc["feeCoefficient"] = -0.5
+    paper, _ = make(clock, doc=doc, start_cash=10.0, rebate=0.0)
+    book(paper, clock, [(0.50, 100)], [(0.62, 10)])
+    run(paper.market(SLUG))
+    run(paper.create(req(px=0.62, qty=2, post_only=False)))
+    assert paper.fills[0]["theta_src"] == "fallback"
 
 
 def test_taker_order_takes_the_book_and_pays_the_net_fee():

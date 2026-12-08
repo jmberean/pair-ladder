@@ -211,24 +211,24 @@ class ShadowBook:
         book,
         mid_at: Callable[[str, float], tuple[float, float] | None] | None = None,
     ) -> list[tuple[dict, str]]:
-        """Markouts at each horizon that has come due; returns (fill, horizon key) pairs."""
-        fallback = None if book is None else book.mid
+        """Markouts at each horizon that has come due; returns (fill, horizon key) pairs.
+
+        A historical lookup fixes the mark at t + h. Without a lookup, use the current book.
+        If the selected source has no mid, record None once for that horizon."""
+        fallback = book.mid if mid_at is None and book is not None else None
         out: list[tuple[dict, str]] = []
-        if mid_at is None and fallback is None:
-            return out
         still = []
         for f in self._pending:
             for h in kpi.HORIZONS:
                 key = str(h)
                 if key not in f["marks"] and now - f["t"] >= h:
+                    mid = fallback
                     if mid_at is not None:
                         hit = mid_at(f["slug"], f["t"] + h)
-                        if hit is None or hit[0] is None:
-                            continue
-                        mid = hit[0]
-                    else:
-                        mid = fallback
-                    f["marks"][key] = round(kpi.mark_c(f["side"], f["price"], mid), 3)
+                        mid = None if hit is None else hit[0]
+                    f["marks"][key] = (
+                        None if mid is None else round(kpi.mark_c(f["side"], f["price"], mid), 3)
+                    )
                     out.append((f, key))
             if len(f["marks"]) < len(kpi.HORIZONS) + 1:
                 still.append(f)

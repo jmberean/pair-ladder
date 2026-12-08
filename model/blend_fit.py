@@ -51,8 +51,30 @@ class FitConfig:
 
 # ---- data --------------------------------------------------------------------------------
 
+def load_averages(root: Path, asset: str = "btc") -> tuple[int, np.ndarray]:
+    """(t0, avg): the cached official rolling 60-print average for every second from t0."""
+    files = sorted((Path(root) / "us" / "asset_prices" / asset).glob("*.parquet"))
+    if not files:
+        raise SystemExit("no settlement series cached: run scripts/e5_settlement_check.py")
+    a = pl.concat([pl.read_parquet(f) for f in files]).unique("t").sort("t")
+    t = a["t"].to_numpy()
+    if np.any(np.diff(t) != 1):
+        raise SystemExit("settlement series has gaps; refetch the missing hours")
+    return int(t[0]), a["close"].to_numpy()
+
+
+def causal_prints(avg: np.ndarray, i: int, lookback: int) -> np.ndarray:
+    """Prints for seconds i - lookback + 1 .. i rebuilt from the averages up to second i only.
+    `reconstruct` over the whole series also uses averages after i, which contain later
+    prints: for a sample at second i that leaks the future (0.46 bp sd per print, Dec 8)."""
+    lo = max(0, i - lookback + 1)
+    return reconstruct(avg[lo:i + 1])
+
+
 def load_index(root: Path, asset: str = "btc") -> tuple[int, np.ndarray]:
-    """(t0, x): rebuilt prints for every second from t0, from the cached settlement series."""
+    """(t0, x): rebuilt prints for every second from t0, from the cached settlement series.
+    Two-sided (uses later averages too): fine for settlement checks, not for causal samples;
+    see `causal_prints` and build_samples(avg=...)."""
     files = sorted((Path(root) / "us" / "asset_prices" / asset).glob("*.parquet"))
     if not files:
         raise SystemExit("no settlement series cached: run scripts/e5_settlement_check.py")
@@ -91,7 +113,11 @@ def market_price(ts: np.ndarray, px: np.ndarray, t: float, lookback: float, n: i
 
 
 def build_samples(markets: pl.DataFrame, fills: pl.DataFrame, t0: int, x: np.ndarray,
-                  cfg: FitConfig | None = None, taus: tuple[int, ...] = TAUS) -> pl.DataFrame:
+                  cfg: FitConfig | None = None, taus: tuple[int, ...] = TAUS,
+                  avg: np.ndarray | None = None, lookback: int = 3600) -> pl.DataFrame:
+    """One sample per window and time left. With `avg` (the official averages, aligned to x),
+    each sample's prints, current index and volatility come from `causal_prints`: only
+    averages up to that second. Without it, from the two-sided x (the pre-Dec 8 behaviour)."""
     cfg = cfg or FitConfig()
     sig = ewma_sigma(x, cfg.ret_s, cfg.halflife_s)
     lo_s, hi_s = cfg.sigma_floor_bp * 1e-4, cfg.sigma_cap_bp * 1e-4
@@ -116,10 +142,24 @@ def build_samples(markets: pl.DataFrame, fills: pl.DataFrame, t0: int, x: np.nda
             pm, nf = market_price(fts, fpx, t, cfg.mkt_lookback_s, cfg.mkt_n)
             if pm is None:
                 continue
-            i_hat = float(x[t - t0])
-            s = float(np.clip(sig[t - t0], lo_s, hi_s))
+            if avg is not None:
+                seg = causal_prints(avg, t - t0, lookback)       # seconds t - len + 1 .. t
+                seg_t0 = t - seg.size + 1
+                i_hat = float(seg[-1])
+                sv = ewma_sigma(seg, cfg.ret_s, cfg.halflife_s)[-1]
+                s = float(np.clip(sv, lo_s, hi_s))
+
+                def pr(u: float, _t=t, _seg=seg, _s0=seg_t0) -> float | None:
+                    j = int(round(u)) - _s0
+                    return float(_seg[j]) if u <= _t and 0 <= j < _seg.size else None
+            else:
+                i_hat = float(x[t - t0])
+                s = float(np.clip(sig[t - t0], lo_s, hi_s))
+
+                def pr(u: float, _t=t) -> float | None:
+                    return prints(u) if u <= _t else None
             mo = moments(now=float(t), close=Grid(last=end - 1), open_=None, k=float(k),
-                         prints=lambda u, _t=t: prints(u) if u <= _t else None,
+                         prints=pr,
                          i_hat=i_hat, sigma=s, s_e=cfg.s_e_bp * 1e-4 * i_hat)
             fv = fair_value(mo, i_hat)
             rows.append({"slug": m["slug"], "window_start": start, "tau": tau,

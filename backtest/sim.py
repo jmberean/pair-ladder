@@ -859,6 +859,7 @@ def simulate_window(
                 fee_unrebated=p.exit_fee_unrebated,
                 book_age_s=book_age,
                 max_book_age_s=p.exit_book_max_age_s,
+                gamma=p.inv_gamma,
             )
 
         if ext is not None and (active_exit is None or active_exit.done):

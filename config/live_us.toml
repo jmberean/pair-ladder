@@ -71,7 +71,7 @@ max_book_age_s = 3.0     # no quotes from a book snapshot older than this (Dec 6
 [record]
 data_root = "data"         # writes data/us/<product>/{trades,books,markets}/ and data/us/raw_ws/
 assets = ["btc", "eth", "sol", "xrp"]   # ETH, SOL, XRP recorded for their own census
-horizons = ["5m", "15m"]
+horizons = ["5m", "15m", "1h", "1d"]   # 1h and 1d added Dec 7 (longer-tenor maker check)
 book_lead_s = 120          # subscribe to a window's book this long before it opens
 lookahead_s = 600          # subscribe to prints of windows starting within this
 # Lookup key for windows that have not opened yet (they are not in the open listing).
@@ -132,22 +132,37 @@ band_hysteresis = 0.02        # resting quotes stay until 0.18..0.42 (Dec 7: 15 
 # sample (b1 not reliably above 0), so by plan 7.3 quotes centre on mid and the model
 # drives only delta, the no-quote rules and risk. Refit weekly and when the band changes.
 model_weight = 0.0
+# Inventory risk as the plan states it: r = p - inv_gamma q p(1 - p), and exits value holding the
+# same way (external review rounds 1 and 6). 0.02 per contract: at p 0.25 one contract skews r by
+# 0.38c (the old h / q_max gave 0.1 to 0.3c, and widened with latency, not with the payoff risk).
+inv_gamma = 0.02
 # Volatility & nowcast upgrades (E6 5s HAR-RV + raised cap; E5 Kalman nowcast; B6 cooldown).
 vol_model = "har5"
 sigma_cap_bp = 20.0
 use_kalman_nowcast = true
+# Shadow-only weighted composite nowcast (docs/results/round8_replays_20261208.md, Q2): R2 weights,
+# fit on the official 60 s index, Dec 6 evening + Dec 7. Its s_e and residual are logged in decision
+# rows (s_e_comp_bp, nowcast_resid_comp_bp); quoting keeps the median. Delete the line to turn off.
+nowcast_shadow_weights = { coinbase = 0.25, kraken = 0.09, bitstamp = 0.05, gemini = 0.02, cryptocom = 0.46, bullish = 0.14 }
 force_reconcile_min_s = 1.0   # forced reconciles at most once a second (Dec 7 run 2: 7-9 requests per quote cycle)
 min_requote_ms = 1500.0       # was 200; per-side placement cooldown (Dec 7 run 2 churn)
+tick_floor_ms = 0.0           # W4-2: >0 wakes the loop on a book frame, at least this far apart (10 to try); 0 = fixed 50 ms sleep
+parallel_sides = false        # W4-6: send both sides' creates together (an A/B key; off for the A/A)
 d_max_usd_per_bp = 1.0
 v_max_usd = 5.0
 l_w_usd = 5.0                 # worst-case loss per window: blocks the adding side; kill switch 14 stops the window
 l_d_usd = 15.0                # daily loss, kill switch 14 stops the day ($75 scaled as l_w was).
                               # Inert under the $10 guard (max_loss_usd = 10); kept at the scaled value.
-markout_breaker_c = -1.0      # average 5 s markout over 20 fills: pause 15 min
+markout_breaker_c = -2.0      # average 5 s markout over markout_n fills: pause markout_pause_s
+markout_n = 40                # Dec 8 calibration (docs/results/markout_breaker_calibration_20261208.md):
+markout_pause_s = 120.0       # post-trip BTC 5m markouts are no worse than baseline; -1.0c / 20 tripped
+                              # ~1 per open hour by chance and the 900 s pause cost ~$0.06/h for nothing
 losing_windows = 6            # in a row: pause 1 h
 spot_shock_sigma = 4.0        # 5 s move above 4 sigma: cancel all
-api_taker_theta = 0.0695
-taker_rebate = 0.70           # API taker rebate, to Dec 31, 2026
+api_taker_theta = 0.0695      # fallback only: a window's feeCoefficient (0.11 on Dec 7 and 8) is used
+# The 70% API taker rebate was never seen credited: the Dec 7 flatten was charged the gross fee up
+# front (2026-12-08). Book and decide on the gross fee until a credit is seen; then restore it.
+taker_rebate = 0.0            # API taker rebate, to Dec 31, 2026 (was 0.70)
 taker_rebate_end = "2027-01-01T05:00:00Z"   # `pl us-live` refuses to start after this with a rebate set (M4)
 ack_quantile = 0.95           # #7 compares this quantile of create and cancel acks (M6)
 reject_latch_n = 3            # #6: this many reject-rate pauses within an hour latch (M5)
@@ -207,6 +222,7 @@ clock_max_ms = 5.0             # halt while |offset| is above this (and before a
 clock_max_age_s = 180.0        # #12: a reading not refreshed for this long halts like no reading (3x clock_check_s)
 clock_server = "time.apple.com"
 balance_tol_usd = 0.02         # #11: unexplained cash tolerance (plus the rebate uncertainty)
+k11_auto_release_usd = 0.10   # sustained small gap for balance_lag_s; zero disables release
 balance_lag_s = 180.0          # a flow not yet on the venue's balance may lag this long
 balance_reserves_resting = false   # VERIFY: does currentBalance hold back resting bids?
 balance_reserves_classify = true   # settle it on the first quiet reconcile with a resting bid (audit 3.3)
@@ -240,13 +256,12 @@ macro_events = [
 macro_blackout_s = 120.0
 next_window_lead_s = 60.0
 
-# A/B by window parity (audit section 4): odd windows use these overrides, even windows the
-# values above, so one pilot gives a paired comparison. Allowed keys: strategy/live/params.py
-# AB_KEYS. Arm B tests P3: longer dead-man orders keep queue priority (refreshes every 25 s
-# instead of every 7 s); the dead-man exposure rises from about 10 s to 30 s, inside the guard.
+# Dec 8 decision: label even and odd windows A/B with identical settings for a two-hour A/A.
+# After the A/A, replace the trend_guard_c line with the commented R1 override. Judge the
+# K-side block on 5 s markouts, targeting about 56 fill windows per arm.
 [live.ab]
-gtd_s = 30.0
-gtd_refresh_s = 5.0
+trend_guard_c = 0.0
+# k_side_block = true
 
 # Alt coins (`pl us-live|us-paper --asset eth|sol|xrp`): [live] with these on top. Gemini review
 # round 5's minimum design for thin 2c books (docs/results/gemini_review_assessment_20261207.md):
@@ -265,10 +280,21 @@ index_stale_s = 3.0           # Coinbase prints every second while the socket is
 spot_stale_s = 3.0            # heartbeats every 1 s refresh the spot side
 spot_stale_late_s = 3.0
 fill_pause_s = 15.0           # the filled side stays flat 15 s
-jump_pause_c = 6.0            # both sides off 15 s after a 6c venue jump within 300 ms ...
+jump_pause_c = 10.0           # both sides off 15 s after a 10c venue jump within 300 ms ...
 jump_window_ms = 300.0
-range_pause_c = 40.0          # ... or a 40c range over 10 s. Both are the p99 of in-band alt
-                              # books (Dec 6 to 7): a 2c/300 ms jump is 15% of frames and the
-                              # median 10 s range is ~10c, so Gemini's 2c and 8c paused ~always
+range_pause_c = 60.0          # ... or a 60c range over 10 s. Set by share of in-band TIME paused
+                              # on recorded alt books (40 windows each): 10c/60c pauses 8 to 17%;
+                              # 6c/40c (p99 per frame, ~10 frames/s) paused 43 to 60%, and
+                              # Gemini's 2c/8c almost always
 range_window_s = 10.0
 jump_pause_s = 15.0
+
+[live_1h]
+# 1-hour windows (`--horizon 1h`, on top of [live] or [live]+[live_alt]); docs/plan_1h_test.md.
+# Starting guesses, to be set from the Gate B replay. The census edge is at settlement, so
+# positions are held (exits stay off below exit_min_qty = 5).
+horizon = "1h"
+stop_quoting_s = 120.0        # out of the last 2 minutes (delta grows as the average fixes)
+sigma_halflife_s = 1800.0     # 300 s suits 5m; a slower estimate over an hour-long window
+min_abs_moneyness = 0.0       # census target bucket: p 0.2 to 0.8
+max_abs_moneyness = 0.30

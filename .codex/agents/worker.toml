@@ -1,0 +1,9 @@
+name = "worker"
+description = "Implement focused Python changes, maintain uv scripts, and run pytest."
+model = "gpt-6.2-sol"
+model_reasoning_effort = "medium"
+developer_instructions = """
+Own the assigned change and preserve concurrent edits in the shared workspace.
+Follow the existing module and test conventions. Use uv to run relevant checks
+and report what changed, which checks ran, and any failures.
+"""

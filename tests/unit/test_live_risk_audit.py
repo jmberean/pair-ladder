@@ -131,3 +131,31 @@ def test_toxicity_samples_age_out_of_the_window():
         tox.observe(float(t), 1.0)             # quiet, 100 s later: the big ones have aged out
     # with the big moves held, the p90 would be 50 bp and a 5 bp move would not pull
     assert tox.reason(102.0, 5.0) == "toxicity pull: 1 s spot move 5.00 bp above p90 1.00 bp"
+
+
+# ---- post-only crosses reported after the create answered 200 (Dec 8) ----------------------
+def test_async_postonly_reclassifies_the_ok_entry_instead_of_adding_one():
+    r = Risk(P)
+    for i in range(3):
+        assert r.on_order(100.0 + i, True) is None
+    assert r.on_async_postonly(102.5) is None
+    assert [k for _, k in r.orders] == ["ok", "ok", "postonly"]
+    assert r.order_counts(102.5) == {"ok": 2, "error": 0, "postonly": 1}
+
+
+def test_async_postonly_without_an_ok_entry_is_recorded_as_its_own_entry():
+    r = Risk(P)
+    r.on_async_postonly(100.0)
+    assert [k for _, k in r.orders] == ["postonly"]
+
+
+def test_async_postonly_runs_the_post_only_rate_check_and_trips_its_own_pause():
+    r = Risk(P)
+    for i in range(10):
+        r.on_order(100.0 + i, True)
+    # 10 orders: 5 of them reclassified is 50%, not above postonly_reject_rate_max (0.5)
+    reasons = [r.on_async_postonly(110.0 + i) for i in range(6)]
+    assert reasons[:5] == [None] * 5
+    assert reasons[5] is not None and reasons[5].startswith("post-only rejects 6/10")
+    assert (r.paused(115.0) or "").startswith("post-only rejects")
+    assert not r.reject_latched

@@ -37,6 +37,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import signal
 import sys
 import time
@@ -261,7 +262,7 @@ def _us_client(cfg: dict, keyed: bool, *, io_log=None, scrubber=None):
     guard = Guard(Caps.from_config(cfg), cfg["us"]["short_price_convention"])
     signer = load_signer(cfg) if keyed else None
     return UsClient(UsSettings.from_config(cfg), signer, guard.check, io_log=io_log,
-                    scrubber=scrubber), guard
+                    scrubber=scrubber, guard_release=guard.release), guard
 
 
 def cmd_fit_blend(a: argparse.Namespace, cfg: dict) -> int:
@@ -269,7 +270,7 @@ def cmd_fit_blend(a: argparse.Namespace, cfg: dict) -> int:
     import numpy as np
     import polars as pl
 
-    from model.blend_fit import FitConfig, build_samples, load_index, report
+    from model.blend_fit import FitConfig, build_samples, load_averages, load_index, report
     from recorder import tns
     from recorder.us_settle import load_markets
     from strategy.live.params import LiveParams
@@ -289,7 +290,11 @@ def cmd_fit_blend(a: argparse.Namespace, cfg: dict) -> int:
             err = (x[idx] - ref["brti"].to_numpy()) / ref["brti"].to_numpy() * 1e4
             print(f"index rebuild vs {ref.height} BRTI prints: sd {err.std():.3f} bp, "
                   f"p99 |err| {np.percentile(np.abs(err), 99):.3f} bp")
-    df = build_samples(load_markets(root, a.product), tns.load(root, a.product), t0, x, fc)
+    # causal by default (Dec 8): each sample's index uses averages up to its own second only
+    avg = (None if getattr(a, "two_sided", False)
+           else load_averages(root, a.product.split("-")[0])[1])
+    df = build_samples(load_markets(root, a.product), tns.load(root, a.product), t0, x, fc,
+                       avg=avg)
     if df.is_empty():
         raise SystemExit("no samples: need settled windows, Time & Sales and the series")
     r = report(df, fc, reps=a.reps)
@@ -662,20 +667,27 @@ def _run_capture(go, capture, run_dir: Path, run_id: str, anchor, report_flag: s
     return rc if rc else (0 if capture.failed is None else 1)
 
 
-def _asset_params(cfg: dict, asset: str):
+def _asset_params(cfg: dict, asset: str, horizon: str | None = None):
     """LiveParams for `asset`: [live] as is for BTC; for an alt coin, [live] with [live_alt]
-    on top and asset set. None (with a message) if the guard does not allow the coin's slugs."""
+    on top and asset set. A horizon other than the block's own (e.g. "1h") adds
+    [live_<horizon>] on top of that, if present, and sets the horizon. None (with a message)
+    if the guard does not allow the coin's slugs."""
     from strategy.live.params import LiveParams
-    from venues.pm_us.markets import SLUG_PREFIX
+    from venues.pm_us.markets import SLUG_PREFIX, horizon_seconds
 
-    if asset == "btc":
+    live = dict(cfg.get("live", {}))
+    if asset != "btc":
+        prefix = SLUG_PREFIX[asset]
+        if prefix not in cfg["guard"]["allowed_slug_prefixes"]:
+            print(f"[guard] allowed_slug_prefixes does not include {prefix!r}: add it to "
+                  f"quote {asset.upper()}")
+            return None
+        live = {**live, **cfg.get("live_alt", {}), "asset": asset}
+    if horizon:
+        horizon_seconds(horizon)   # refuses a horizon the window lookup cannot follow
+        live = {**live, **cfg.get(f"live_{horizon}", {}), "horizon": horizon}
+    if asset == "btc" and not horizon:
         return LiveParams.from_config(cfg)
-    prefix = SLUG_PREFIX[asset]
-    if prefix not in cfg["guard"]["allowed_slug_prefixes"]:
-        print(f"[guard] allowed_slug_prefixes does not include {prefix!r}: add it to quote "
-              f"{asset.upper()}")
-        return None
-    live = {**cfg.get("live", {}), **cfg.get("live_alt", {}), "asset": asset}
     return LiveParams.from_config({**cfg, "live": live})
 
 
@@ -711,7 +723,7 @@ def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
     if kill.exists():
         print(f"kill file {kill} exists: remove it to start")
         return 2
-    p = _asset_params(cfg, getattr(a, "asset", "btc"))
+    p = _asset_params(cfg, getattr(a, "asset", "btc"), getattr(a, "horizon", None))
     if p is None or _rebate_expired(p):
         return 2
     live_dir = Path(cfg["data_root"]) / "live"
@@ -794,7 +806,7 @@ def cmd_us_paper(a: argparse.Namespace, cfg: dict) -> int:
     if paper_kill.exists():
         print(f"kill file {paper_kill} exists: remove it to start")
         return 2
-    p = _asset_params(cfg, getattr(a, "asset", "btc"))
+    p = _asset_params(cfg, getattr(a, "asset", "btc"), getattr(a, "horizon", None))
     if p is None or _rebate_expired(p):
         return 2
     anchor = _open_day_anchor(paper_dir)
@@ -1549,6 +1561,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "check or the kill file)")
     ul.add_argument("--asset", choices=("btc", "eth", "sol", "xrp"), default="btc",
                     help="coin to quote; eth/sol/xrp use [live_alt] and the coin's Coinbase spot")
+    ul.add_argument("--horizon", choices=("5m", "15m", "1h"),
+                    help="window length (default: the config's); 1h adds [live_1h]")
     ul.add_argument("--skip-doc-check", action="store_true",
                     help="start without the venue docs and notices pre-flight (plan 7.2)")
     ul.add_argument("-v", "--verbose", action="store_true")
@@ -1559,6 +1573,8 @@ def build_parser() -> argparse.ArgumentParser:
     up_.add_argument("--ui-port", type=int, default=8766)
     up_.add_argument("--asset", choices=("btc", "eth", "sol", "xrp"), default="btc",
                      help="coin to quote; eth/sol/xrp use [live_alt] and the coin's Coinbase spot")
+    up_.add_argument("--horizon", choices=("5m", "15m", "1h"),
+                    help="window length (default: the config's); 1h adds [live_1h]")
     up_.add_argument("--latency-ms", type=float, default=150.0,
                      help="simulated round trip of every order request (default 150, E4 p95)")
     up_.add_argument("--start-cash", type=float, default=10.0,
@@ -1639,6 +1655,9 @@ def build_parser() -> argparse.ArgumentParser:
     fb.add_argument("--product", default="btc-5m")
     fb.add_argument("--reps", type=int, default=400, help="window bootstrap replicates")
     fb.add_argument("--json", help="also write the full report as JSON here")
+    fb.add_argument("--two-sided", action="store_true",
+                    help="rebuild the index from the whole series (pre-Dec 8; leaks later "
+                         "averages into each sample)")
     fb.add_argument("-v", "--verbose", action="store_true")
     e10 = sub.add_parser("e10-replay",
                          help="replay recorded Intl/US markets through rule-change monitor (E10)")
@@ -1690,6 +1709,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # files this process creates (account data, logs, the ledger) are owner-only (audit W6-10)
+    os.umask(0o077)
+    # the async commands run on uvloop when it is installed; the app runs the same without it
+    try:
+        import uvloop
+    except ImportError:
+        pass
+    else:
+        asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
     ap = build_parser()
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO if getattr(a, "verbose", False) else logging.WARNING,

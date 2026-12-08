@@ -1,6 +1,6 @@
 """Quoter (plan 7.4): reservation price, half-spread, one level per side, no-quote rules.
 
-    r   = p_fair - gamma q p(1 - p),  gamma such that the skew is h at |q| = q_max
+    r   = p_fair - gamma q p(1 - p)   (`inv_gamma`; 0 keeps the older h q / q_max)
     h   = max(h_min, c0 + c1 x delta x sigma x sqrt(tau_gap) + c2 x toxicity)
     bid = min(floor(r - h), others' best bid + tick, others' best ask - tick)
     ask = max(ceil(r + h),  others' best ask - tick, others' best bid + tick)
@@ -43,7 +43,10 @@ def half_spread(p: LiveParams, delta_c_per_bp: float, sigma_bp: float,
     return max(p.h_min, p.c0 + lat + p.c2 * tox + widen)
 
 
-def reservation(p_fair: float, q: float, h: float, q_max: float) -> float:
+def reservation(p_fair: float, q: float, h: float, q_max: float, gamma: float = 0.0) -> float:
+    """r = p - gamma q p(1 - p) (plan 7.4); with gamma 0, the older h q / q_max."""
+    if gamma > 0:
+        return p_fair - gamma * q * p_fair * (1.0 - p_fair)
     return p_fair - h * q / q_max
 
 
@@ -63,14 +66,19 @@ def no_quote_reason(p: LiveParams, *, now: float, start: float, end: float, p_fa
         return "late zone"
     if not nowcast_ok and left < p.late_window_s and near_50:
         return f"nowcast off near 50c, last {p.late_window_s:g} s"
-    if mid is None:
-        return "one-sided book"
+    # The band is checked before the one-sided book (2026-12-08, W2-2): time outside it is labelled
+    # so, not hidden under "one-sided book" (the audit found 16.5% of the one-sided label's time
+    # outside the band). A one-sided book has no mid, so the band is judged on the fair value
+    # there. Either label means no quote: only the label changes, never the decision.
+    ref = p_fair if mid is None else mid
     # Rounded: abs(0.70 - 0.5) is 0.19999999999999996 in floats, which put a 0.70 mid outside
     # a 0.20 band edge while 0.30 was inside (Dec 7 live decision rows).
-    m = round(abs(mid - 0.5), 9)
+    m = round(abs(ref - 0.5), 9)
     margin = p.band_hysteresis if resting else 0.0
     if not p.min_abs_moneyness - margin <= m <= p.max_abs_moneyness + margin:
         return "outside moneyness band"
+    if mid is None:
+        return "one-sided book"
     if (abs(delta_c_per_bp) / 100 * sigma_bp * math.sqrt(p.our_reaction_p95_s)
             >= p.delta_latency_frac * h):
         return "delta/latency rule"
@@ -80,7 +88,7 @@ def no_quote_reason(p: LiveParams, *, now: float, start: float, end: float, p_fa
 def target_quotes(p: LiveParams, p_fair: float, h: float, q: float, book: Book,
                   own: dict[str, dict[float, float]], tick: float) -> tuple[list[Want], float]:
     """Quotes to have resting and the reservation price r."""
-    r = reservation(p_fair, q, h, p.q_max)
+    r = reservation(p_fair, q, h, p.q_max, p.inv_gamma)
     bb = book.best_excluding("bid", own.get("bid", {}))
     ba = book.best_excluding("ask", own.get("ask", {}))
     if bb is None or ba is None:

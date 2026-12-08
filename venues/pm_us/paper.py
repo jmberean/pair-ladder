@@ -39,7 +39,9 @@ Venue model, in Up terms (venues/pm_us/orders.py):
   The default, 150 ms, is the E4 cancel-ack p95 that strategy/live/params.py documents
   (`our_reaction_p95_s`, New York); no order-create latency is recorded.
 - Taker fees: us_taker_fee(theta, qty, price) per execution, net of the API rebate as
-  strategy/live/cash.py books them. Maker fills pay no fee (docs).
+  strategy/live/cash.py books them. theta is the market's feeCoefficient, read from the market
+  records this client returns (markets, market). A market whose record was never seen pays the
+  `theta` argument instead, and its fills say so (theta_src "fallback"). Maker fills pay no fee.
 - Settlement: the first time `market()` returns a RESOLVED record, resting orders on that market
   are cancelled and the net position pays 1 per winning contract (cash.py `payout`).
 - Venue checks are not skipped. The good-till-date and short-convention checks
@@ -54,6 +56,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -175,6 +178,7 @@ class PaperClient:
         self.convention = convention
         self.latency_s = latency_ms / 1000.0
         self.theta, self.rebate = theta, rebate
+        self._fee_coef: dict[str, float] = {}     # market slug -> feeCoefficient, from records
         self._events = events
         self._clock = clock
         self._sleep = sleep
@@ -216,12 +220,34 @@ class PaperClient:
     # ---- public reads (the only network calls; no auth headers) ----------------------------
 
     async def markets(self, **params: Any) -> list[dict]:
-        return await self._pub.markets(**params)
+        out = await self._pub.markets(**params)
+        for m in out:
+            self._learn_fee(m)
+        return out
 
     async def market(self, slug: str) -> dict:
         m = await self._pub.market(slug)
+        self._learn_fee(m)
         self._maybe_settle(slug, m)
         return m
+
+    def _learn_fee(self, record: Any) -> None:
+        """Keep a market's feeCoefficient from its record: the taker fee of its fills (Dec 7 live:
+        0.11 on BTC Up/Down, the value the venue charged)."""
+        if not isinstance(record, dict) or record.get("slug") is None:
+            return
+        try:
+            coef = float(record["feeCoefficient"])
+        except (KeyError, TypeError, ValueError):
+            return
+        if math.isfinite(coef) and coef >= 0:
+            self._fee_coef[str(record["slug"])] = coef
+
+    def _theta_of(self, slug: str) -> tuple[float, str]:
+        """The taker fee coefficient of `slug`, and where it came from."""
+        if slug in self._fee_coef:
+            return self._fee_coef[slug], "market"
+        return self.theta, "fallback"
 
     async def book(self, slug: str) -> dict:
         return await self._pub.book(slug)
@@ -475,14 +501,17 @@ class PaperClient:
         flow = position_flow(self._pos.get(o.slug, 0.0), o.side, px, qty)
         self._cash += flow
         fee = 0.0
+        theta_src = None
         if taker:
-            gross = float(us_taker_fee(f"{self.theta}", f"{qty}", f"{px:.2f}"))
+            theta, theta_src = self._theta_of(o.slug)
+            gross = float(us_taker_fee(f"{theta}", f"{qty}", f"{px:.2f}"))
             fee = gross * (1.0 - self.rebate)     # net of the rebate, as strategy/live/cash.py
             self._cash -= fee
         self._pos[o.slug] = self._pos.get(o.slug, 0.0) + (qty if o.side == "bid" else -qty)
         row = {"t": now, "order": o.id, "slug": o.slug, "intent": o.intent, "side": o.side,
                "px": px, "qty": qty, "taker": taker, "fee": round(fee, 6),
-               "cash": round(flow, 6), "queue_ahead": round(o.queue_ahead, 6)}
+               "theta_src": theta_src, "cash": round(flow, 6),
+               "queue_ahead": round(o.queue_ahead, 6)}
         self.fills.append(row)
         if o.leaves <= EPS:
             o.leaves = 0.0
@@ -495,7 +524,8 @@ class PaperClient:
                                        "price": {"value": f"{px:.2f}", "currency": "USD"},
                                        "quantity": qty}})
         self._log("paper_fill", order=o.id, slug=o.slug, side=o.side, px=px, qty=qty,
-                  taker=taker, fee=round(fee, 6), left=round(o.leaves, 6))
+                  taker=taker, fee=round(fee, 6), theta_src=theta_src,
+                  left=round(o.leaves, 6))
 
     def _close(self, o: _Order, state: str, now: float) -> None:
         o.state = state
