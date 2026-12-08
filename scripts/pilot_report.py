@@ -788,6 +788,7 @@ def p5_net_status(value: float | None, lo: float | None, hi: float | None) -> st
 
 def gate_rows(run: dict, m: dict) -> list[dict]:
     """The plan's gates beside their thresholds (plan 12 Phase 5 and 13, and the B4 rule)."""
+    l_w = float(run.get("params", {}).get("l_w_usd", 25.0))
     rows = []
 
     def add(gid, name, value, ci, n, min_n, threshold, passed, note="", manual=False):
@@ -856,8 +857,8 @@ def gate_rows(run: dict, m: dict) -> list[dict]:
         None,
         m["n_windows"],
         0,
-        "> -$25 (L_w)",
-        None if m["worst"] is None else m["worst"] > -25.0,
+        f"> -${l_w:g} (L_w, this run's config)",
+        None if m["worst"] is None else m["worst"] > -l_w,
     )
     add(
         "P5.unrec",

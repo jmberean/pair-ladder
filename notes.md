@@ -152,13 +152,14 @@ Updated after every run from its `report.txt` (`scripts/collect_run.py`). The fi
 the running total for live; the run tables keep one row per run, newest first. Gate
 thresholds are in `scripts/pilot_report.py`; at pilot sizes most read `insufficient-n`.
 
-**Live totals (as of 2026-12-08, 14 runs):** 345 fills (2 K9 ghosts on Dec 8 excluded), venue cash
-$34.6944 (-$0.32 since the first run's $35.0136; -$4.02 in run 27707), app = ledger = venue on the last run, 0 rejects, 0
+**Live totals (as of 2026-12-08, 15 runs):** 386 fills (2 K9 ghosts on Dec 8 excluded), venue cash
+$33.8244 (-$1.19 since the first run's $35.0136; -$4.02 in run 27707, -$0.87 in run 37863), app = ledger = venue on the last run, 0 rejects, 0
 429s since the rate fix. Halts: K9 twice (cancel-all bug; REST positions lag, both fixed), K11 five
 times (all fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261208T194235Z-37863` | round 8 + $3 stops (A/A) | 24.9 | 182 | 41 | 0.168 (two-sided 0.138) | - | 68/97 | - | -$0.87 venue (34.69 to 33.82) | dashboard STOP by the operator, clean (flat, 0 open); windows 0, +0.22, +1.06, -0.54, -1.62, +0.01; markout 30 s +2.17c [+1.09, +3.25] but settle -2.26c: leftover 1 to 3 contracts at the 60 s stop set every window's sign; K error sd 0.11 bp; composite s_e under 0.5 on 56% of rows; `docs/results/live_aa_37863_20261208.md` |
 | `20261208T174421Z-27707` | round 8 merged (A/A, own K, seeding) | 8.4 | 141 | 23 | - | - | - | - | -$4.02 venue (38.71 to 34.69) | kill file under the user's new $3 loss rule; 17:45 window -$3.59 (15 fills: long 5 at 0.82 to 0.86 in 40 s as Up slid from 0.90, index crossed K with 30 s left, Down won), 17:50 -$0.43 flat; no K9/K11, no mismatches; vol seeded (48 s old); K source ours from 17:50 (diff +0.32 bp); median s_e under 0.5 0% of rows vs composite 86% |
 | `20261208T150030Z-85164` | reconcile fix (first live), dirty | 10 | 160 | 18 | 23% | - | 64 / 82 | 1.09 avg | +$0.53 app = ledger = venue | paused by operator at 15:09, STOP after the 15:05 window settled flat (no taker); 4 k3_nowcast trips, no K9/K11; requests: 2 order lookups and 35 positions reads (81211: 336 and 233), limiter wait p50 0.3 ms (was 181); markouts 5 s +0.1c, 30 s -4.3c, settle +2.9c (2 windows, too few) |
 | `20261208T052827Z-81211` | same as 77893 (reconcile fix not yet in) | 27 | 207 | 63 | 21% | - | 61 / 82 | 1.07 avg | +$1.63 venue = ledger (app +$2.14 omits 05:50, short 3 at the stop, Up won: about -$0.51) | dashboard stop, flat; FLATTEN found nothing to close; 12 k1_feed and 6 k3_nowcast trips, no K9/K11; markouts 5 s -0.7c, 30 s +1.6c, settle +3.7c (5 windows, all intervals span 0) |
@@ -313,6 +314,12 @@ times (all fixed).
 ## Our app (lessons from runs)
 
 
+- **2026-12-08 · Fills are profitable short-term; leftover inventory at the stop decides each window.**
+  Run `20261208T194235Z-37863` (25 min, -$0.87): 30 s markout +2.17c [+1.09, +3.25], settlement
+  -2.26c. 20:00 made eight round trips and lost on the long 3 still held at the 60 s stop.
+  `inv_gamma = 0.02` leans quotes only ~1c at q = 3, too little to flatten before the stop; a
+  stronger or time-scaled gamma late in the window is a candidate arm after R1/R2.
+  `docs/results/live_aa_37863_20261208.md`.
 - **2026-12-08 · First A/A live run lost $4.02 in 8 min; new $3 loss stop (user rule).** Run
   `20261208T174421Z-27707`: one window (17:45) took -$3.59. The bids kept refilling as Up slid
   from 0.90 to 0.82 (5 fills in 40 s, long 5); BTC has no same-side fill pause (`fill_pause_s` 0,
@@ -714,6 +721,16 @@ times (all fixed).
   rows, ledger and report into `data/live_us/runs/<env>/<run>/`.
 - **2026-12-07 · The kill file stops a run cleanly** (`touch data/live_us/KILL`) and must be
   removed before the next start.
+- **2026-12-08 · Peer agents from Claude Code: the user-level `council` skill**
+  (`~/.claude/skills/council/`, script `scripts/ask_peer.py --to codex|agy|council`). The old
+  `gemini` CLI is dead ("no longer supported", moved to Antigravity); `agy` works headless
+  (`-p`, `--output-format json`, `--conversation ID` resumes). Headless agy auto-denies any tool
+  without an allow-rule and then returns an empty reply, so the skill grants `read_file(<repo>)`
+  plus read-only commands in plan mode. Checked: it found all 7 callers of `reconstruct` and
+  cited `Guard` at `risk/guard.py:59` correctly. Codex runs read-only; untested end to end
+  because the ChatGPT quota was exhausted on Dec 8 until 16:41 ET. `--tier` pins matched
+  intelligence (top = codex high, AA index 55, + agy XHigh, 54); `--cross` makes each peer
+  critique the other. Transcripts in `~/.claude/council/pair-ladder-*/`.
 
 ## Open questions
 
