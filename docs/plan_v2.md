@@ -563,7 +563,7 @@ Gates are in windows. For a 15m product, windows accumulate three times slower; 
 | 2. Fair value | Nowcast, discrete model, vol (E6), calibration, blend, toxicity (E7) | 2 weeks | On held-out days (4,000+ windows): model-centered quotes beat mid-centered by 0.2c per contract or more in simulated markout P&L, lower bound above 0; calibration error 2 pp or less per bucket; log loss no worse than mid. If not met, center on mid and use the model only for no-quote rules |
 | 3. Simulator | Backtester (7.10) with E4 latency | 2 weeks | Net P&L above 0 at measured p95 latency in every weekly block; at least -0.1c per contract at p99; deflated Sharpe above 0 and PBO below 0.2 |
 | 4. Paper | Shadow quotes on PM-US | 2 weeks | Paper vs simulated fill counts within 25%; 5 s markouts within 0.3c of simulation; 2,000+ windows |
-| 5. Small live | E9, then maker-only BTC with q_max 50, 10 contracts per quote, at most $2k | until the net interval is tight (below) | Net per contract, window-clustered 95% interval, run until its half-width is at most 0.3c (about 13,000 windows, ~45 days of 5m windows, at the Dec 8 dispersion: SE 0.32c at 3,000 windows; per-contract sd falls with size, so recheck at Phase 5 size), then pass if the lower bound is above 0 (restated Dec 8 from "+0.2c with lower bound above -0.1c at 3,000 windows", which passes +0.5c of true edge only 46% of the time: round 8 audit W7-7, user decision; `scripts/pilot_report.py` P5.net still applies the old rule); live 5 s markout no more than 0.3c worse than paper; zero unreconciled positions; worst window under $25; kill-switch drills passed; E10 passed |
+| 5. Small live | E9, then maker-only BTC with q_max 50, 10 contracts per quote, at most $2k | until the net interval is tight (below) | Net per contract, window-clustered 95% interval, run until its half-width is at most 0.3c (about 13,000 windows, ~45 days of 5m windows, at the Dec 8 dispersion: SE 0.32c at 3,000 windows; per-contract sd falls with size, so recheck at Phase 5 size), then pass if the lower bound is above 0 (restated Dec 8 from "+0.2c with lower bound above -0.1c at 3,000 windows", which passes +0.5c of true edge only 46% of the time: round 8 audit W7-7, user decision); live 5 s markout no more than 0.3c worse than paper; zero unreconciled positions; worst window under $25; kill-switch drills passed; E10 passed |
 | 6. Scale | Raise size; second asset only after its own census | Ongoing | At most 2x size per step, each after 2,000+ windows at the previous size with edge per contract down no more than 30% |
 
 ---
@@ -579,7 +579,7 @@ Stop the project if any holds:
 5. Best p95 reaction time above 300 ms from every region and no edge outside the late near-50c zone.
 6. A fee, rebate or delay change pushes the census edge below 0.3c per contract.
 7. Product flow below 10% of the international BTC 5m level (about $2.3k taker notional per window) for two consecutive weeks.
-8. Live, after 3,000 windows: net edge per contract below 0 with lower bound below -0.1c, or live markouts more than 0.5c worse than the census.
+8. Live, once the net interval is tight (half-width at most 0.3c, as the Phase 5 gate): its upper bound below 0, or live markouts more than 0.5c worse than the census. (Restated Dec 8: the old "point below 0 with lower bound below -0.1c after 3,000 windows" fires about half the time at zero edge; round 8 audit W7-7.)
 9. Any loss-of-funds security incident or unexplained balance change.
 
 ---

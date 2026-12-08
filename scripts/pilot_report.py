@@ -52,6 +52,9 @@ DEFAULT_ROOT = DEFAULT_DATA / "live"
 
 
 # ---- loading ------------------------------------------------------------------------------
+
+P5_HALF_WIDTH_C = 0.3   # plan 12 Phase 5 net gate: interval half-width target, cents
+
 def loads(text: str | bytes):
     """orjson when it is installed (the same values as json, and faster on the raw logs), else
     json. orjson refuses NaN and Infinity literals, which the app's json writer can emit, so a
@@ -772,6 +775,17 @@ def verify_items(run: dict, rx) -> dict:
     return out
 
 
+def p5_net_status(value: float | None, lo: float | None, hi: float | None) -> str:
+    """Plan 12 Phase 5 net gate as a power target (Dec 8, W7-7): no data without a value;
+    insufficient-n until the 95% interval exists and its half-width is at most P5_HALF_WIDTH_C;
+    then pass if the lower bound is above 0, else fail."""
+    if value is None:
+        return "no data"
+    if lo is None or hi is None or (hi - lo) / 2 > P5_HALF_WIDTH_C + 1e-12:
+        return "insufficient-n"
+    return "pass" if lo > 0 else "fail"
+
+
 def gate_rows(run: dict, m: dict) -> list[dict]:
     """The plan's gates beside their thresholds (plan 12 Phase 5 and 13, and the B4 rule)."""
     rows = []
@@ -795,17 +809,23 @@ def gate_rows(run: dict, m: dict) -> list[dict]:
         )
 
     net = m["net"]
-    lo = net.get("lo")
+    lo, hi = net.get("lo"), net.get("hi")
+    # Plan 12 Phase 5, restated Dec 8 as a power target (round 8 audit W7-7, user decision): run
+    # until the window-clustered 95% interval's half-width is at most P5_HALF_WIDTH_C, then pass
+    # if its lower bound is above 0. A wider interval is insufficient-n whatever the window count.
+    half = None if lo is None or hi is None else (hi - lo) / 2
     add(
         "P5.net",
         "net per contract (c), 95% lower bound",
         net.get("value"),
         None if lo is None else round(lo, 3),
         m["n_windows"],
-        3000,
-        ">= +0.2c and lower bound > -0.1c",
-        None if net.get("value") is None else (net["value"] >= 0.2 and (lo or -1e9) > -0.1),
+        0,
+        f"interval half-width <= {P5_HALF_WIDTH_C}c, then lower bound > 0",
+        None if net.get("value") is None else (lo is not None and lo > 0),
+        note="" if half is None else f"half-width {half:.3f}c",
     )
+    rows[-1]["status"] = p5_net_status(net.get("value"), lo, hi)
     mk5 = m["mk5"]
     add(
         "P5.mk5",

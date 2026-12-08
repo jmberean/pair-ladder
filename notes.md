@@ -324,8 +324,8 @@ times (all fixed).
 - **2026-12-08 · User decisions on round 8 plan rules.** W2-4: keep `s_e_max_bp` 0.5 and the
   median nowcast; collect shadow composite logs, then decide on markouts. W7-7: Phase 5's net gate
   restated as a power target (run until the window-clustered interval half-width is at most 0.3c,
-  pass if the lower bound is above 0; plan section 12). Open: kill criterion 8 has the same flaw
-  (fires half the time at zero edge), and `pilot_report.py` P5.net still uses the old rule.
+  pass if the lower bound is above 0; plan section 12). Kill criterion 8 restated the same way (upper
+  bound below 0 once the interval is tight), and `pilot_report.py` P5.net applies the new rule.
 - **2026-12-08 · A 500 ms requote cooldown fits the 4 req/s budget (paper).** Paper
   `20261208T184424Z-31156` (500 ms) vs `20261208T180604Z-30171` (1500 ms), 8 min each: peak 4 vs 4
   requests in a second, minimum headroom 0.35 vs 0.17, deferred 1 vs 10, no K8 trips, two-sided

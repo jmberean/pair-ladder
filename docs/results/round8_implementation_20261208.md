@@ -62,7 +62,7 @@ decision (not a code item: the user's or the plan's call) · rejected (the evide
 | W7-6 / W2-14 uptime counts one-sided time | done: two-sided time reported | `test_w76_*` (2) |
 | W2-2 band label after one-sided check | done | `test_w22_*` |
 | W2-15 `blocked_cost` sums every slot | done: touch, offset 0, size 1 | `test_pilot_report_scope.py` |
-| W7-7 gates set by window count | decided (user, Dec 8): P5 restated as a power target in plan section 12; kill criterion 8 and `pilot_report.py` P5.net to follow | plan text |
+| W7-7 gates set by window count | done (user decision, Dec 8): P5 and kill criterion 8 restated as a power target (plan 12, 13); `pilot_report.py` `p5_net_status` | `test_pilot_report_p5.py` |
 
 ## Security (W6)
 
