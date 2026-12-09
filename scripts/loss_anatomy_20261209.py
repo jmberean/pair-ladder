@@ -1,4 +1,4 @@
-# ruff: noqa: E501
+# ruff: noqa: E501, E702, B905
 """Anatomy of losing windows under the live posture (lock 1c + ramp 8c + band exception + T-90 flatten).
 
 Per traded window from the sim (Dec 7 and 8): P&L, fills, peak inventory, whether the T-90 flatten
