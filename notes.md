@@ -339,6 +339,14 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 7:00 PM ET · Dec 9 holdout read (pre-registered at 6:46 PM): band 0.28-0.44 passes, barely on the
+  mean, clearly on the tail.** Fixed sim, Dec 9 (189 windows): live mean -0.08c, sd 17.9c, worst-10% mean -40.6c,
+  worst -115c, win 71%; band +0.16c, sd 11.9c, worst-10% -27.5c, worst -63c, win 69%; band + mid cap 10c adds nothing
+  (-0.02c). Paired Dec 8 + Dec 9: band +1.7c [-0.3, +3.9], Dec 9 alone +0.2c. Decision: live A/B of the band alone on odd
+  windows (`[live.ab]`), replacing the model-weight A/B (stopped unread at 27/30 traded windows; its sim case was
+  look-ahead). Read sd and worst-10% at 60 traded windows per arm, the mean at 120+. `reports/bench_dec9_holdout_20261209/`,
+  `reports/tail_check_dec9_20261209.txt`.
+
 - **2026-12-09 6:46 PM ET · Pre-registered before reading Dec 9 (the first true holdout):** variants frozen: band
   0.28-0.44, and band + cap 10c from the mid, on the fixed sim (`live_cadence`, no queue credit), paired vs live posture.
   Pass on Dec 9 = paired mean diff > 0 AND window-bootstrap 95% lower bound > -1c AND the variant's left tail no worse
