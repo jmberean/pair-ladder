@@ -809,6 +809,17 @@ def cmd_us_paper(a: argparse.Namespace, cfg: dict) -> int:
     p = _asset_params(cfg, getattr(a, "asset", "btc"), getattr(a, "horizon", None))
     if p is None or _rebate_expired(p):
         return 2
+    if getattr(a, "step_inside", False):
+        p = dataclasses.replace(p, **cfg.get("live_step", {}))
+        print(f"step-inside mode: {cfg.get('live_step')}")
+    if getattr(a, "ab", None):
+        extra = dict(p.ab)
+        for kv in a.ab:
+            k, _, v = kv.partition("=")
+            val = {"true": True, "false": False}.get(v.strip().lower())
+            extra[k.strip()] = val if val is not None else float(v)
+        p = dataclasses.replace(p, ab=tuple(sorted(extra.items())))   # validated in __post_init__
+        print(f"paper A/B arm B overrides: {dict(p.ab)}")
     anchor = _open_day_anchor(paper_dir)
     if anchor is None:
         return 2
@@ -1583,6 +1594,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="short price convention of the paper venue, used only while "
                           "[us] short_price_convention is unverified")
     up_.add_argument("--no-browser", action="store_true", help="do not open the dashboard")
+    up_.add_argument("--step-inside", action="store_true",
+                     help="quote one tick inside stale wide spreads ([live_step] on top)")
+    up_.add_argument("--ab", action="append", default=[], metavar="KEY=VALUE",
+                     help="paper only: add an A/B arm-B override (an AB_KEYS key; true/false "
+                          "or a number), e.g. --ab reduce_outside_band=true")
     up_.add_argument("--flatten-on-stop", action="store_true",
                      help="as for us-live: close the window's position at an orderly stop")
     up_.add_argument("-v", "--verbose", action="store_true")

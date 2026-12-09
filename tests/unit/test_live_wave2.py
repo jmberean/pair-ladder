@@ -71,7 +71,8 @@ def test_k_side_blocks_only_adverse_makers_and_uses_model_k(env):
 def test_aa_and_boolean_r1_override():
     p = LiveParams.from_config(loader.load("live_us"))
     arm, b = p.arm(p.horizon_s)
-    assert p.arm(0)[0] == "A" and arm == "B" and p == b
+    # arm B is the base plus the configured [live.ab] overrides (an A/A when they change nothing)
+    assert p.arm(0)[0] == "A" and arm == "B" and b == replace(p, **dict(p.ab))
     r1 = replace(p, ab={"k_side_block": True})
     assert r1.arm(0)[1].k_side_block is False
     assert r1.arm(p.horizon_s)[1].k_side_block is True

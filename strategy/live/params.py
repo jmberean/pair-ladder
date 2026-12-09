@@ -55,6 +55,26 @@ class LiveParams:
     # fair K, no ask while it is above. Our fills with the index on the wrong side of K lost
     # 1.9c more at 5 s (145 vs 170 fills, 36 windows). The K is the fair-value K (`_fair_k`).
     k_side_block: bool = False
+    # Reduce outside the band (2026-12-09; A/B arm or paper first): outside the moneyness band,
+    # with inventory held, keep quoting the side that reduces it (every other no-quote rule
+    # still applies, band widened to 0..0.5). Sim, paired by window: per-window sd 0.55 to 0.37
+    # (Dec 7) and 0.56 to 0.41 (Dec 8), mean unchanged; live trapped inventory caused all of run
+    # 57641's loss. Same rule as `backtest/sim.py` `reduce_outside_band`.
+    reduce_outside_band: bool = False
+    # Flatten at T-x (2026-12-09, user-approved; breaks maker-only on purpose): at `flatten_at_s`
+    # before the close, stop quoting the window and close any position with one taker order at
+    # the touch (the FLATTEN path: fresh reconcile, guard). Sim with reduce_outside_band, Dec 6 to
+    # 8: T-90 per-window sd $0.39 to $0.25, mean unchanged, fees ~0.5c a window. 0 = off.
+    flatten_at_s: float = 0.0
+    # Step inside a stale wide spread (2026-12-09, XRP 5m paper test): when the book's spread (our
+    # own quotes excluded) has been >= step_inside_min_spread for step_inside_age_s and the mid has
+    # moved <= step_inside_mid_c over the last 3 s, quote one tick inside on each side; pull when
+    # that stops holding or a quote has rested step_inside_life_s. Replay (Dec 6 to 8, 308 XRP 5m
+    # windows): 30 s markout +2.38c [+1.08, +3.67]. 0 = off (normal quoting).
+    step_inside_min_spread: float = 0.0
+    step_inside_age_s: float = 1.5
+    step_inside_mid_c: float = 0.01
+    step_inside_life_s: float = 10.0
     jump_pause_c: float = 0.0
     jump_window_ms: float = 300.0
     range_pause_c: float = 0.0
@@ -335,4 +355,4 @@ class LiveParams:
 AB_KEYS = frozenset({"gtd_s", "gtd_refresh_s", "toxicity_pull", "toxicity_pull_pctile",
                      "exit_min_qty", "exit_buffer", "c0", "theta", "spot_cancel_first",
                      "min_requote_ms", "trend_guard_c", "k_side_block",
-                     "parallel_sides"})
+                     "parallel_sides", "reduce_outside_band"})

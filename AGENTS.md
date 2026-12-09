@@ -24,6 +24,8 @@ Follow the gates in `docs/plan_v2.md`. When tracked state changes, update “Sta
 
 ## Subagents
 
-Use subagents when helpful. Delegate repository, Parquet, and log scans to `explorer`, edits and tests to `worker`, and maker-only or lookahead audits to `reviewer`. Roles live in `.codex/agents/`.
+Do **not** spawn Codex subagents unless explicitly requested in the prompt. Handle file reads, edits, and tests directly in the main thread.
 
-For bounded read-only work on the local model, use `uv run python .agents/scripts/llama_subagent.py --task "..."`. Send one request at a time to port 8080. Read the cited code, including cleanup paths, before acting on findings. See `GEMINI.md` for server setup and flags.
+For bounded read-only scans (repository, Parquet, or log analysis), prefer the local model first: `uv run python .agents/scripts/llama_subagent.py --task "..."` (one request at a time on port 8080; see `GEMINI.md` for server setup and flags). Read the cited code, including cleanup paths, before acting on findings.
+
+If subagents are explicitly requested, roles live in `.codex/agents/` (`explorer`, `worker`, `reviewer`).

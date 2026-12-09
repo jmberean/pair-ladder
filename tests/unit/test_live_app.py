@@ -2083,42 +2083,126 @@ def test_wind_down_with_nothing_open_stops_on_its_own(env):
     assert len(venue.created) == n                # no quote and no taker order on the way out
 
 
-def test_wind_down_holds_a_position_to_settlement_and_stops_after_it_is_booked(
-        tmp_path, monkeypatch):
+def test_wind_down_keeps_only_a_reducing_quote_for_an_open_position(tmp_path, monkeypatch):
+    """Wind-down opens nothing new (user, 2026-12-09): long 1, it may only offer to sell <= 1."""
     clock, venue, books, app = _long_one(tmp_path, monkeypatch)
     app.wind_down = True
-    assert _tick_until(app, clock, books, lambda: not app.orders)
-    assert app._wind_down_wait() == f"waiting: position 1 in {SLUG} to settle"
     n = len(venue.created)
-    for _ in range(3):                           # the held long: nothing quoted, nothing sold
-        clock[0] += 1.1
+    for _ in range(4):
+        clock[0] += 1.6
         frame(books, clock)
         run(app, clock)
-    assert len(venue.created) == n and not app.stop_request and app.q[SLUG] == 1.0
-    # the window ends; the venue resolves the old window when it is ready
-    slug2 = "cpc-btc-updown-5m-2026-11-29-1018z"
-    settled = {}
-
-    async def market_for(slug):
-        if slug == SLUG and SLUG in settled:
-            return market(resolved_up=settled[SLUG])
-        return venue.market_doc
-    venue.market = market_for
-    clock[0] = T0 + 350.0
-    venue.market_doc = market(slug=slug2, start=T0 + 300, end=T0 + 600)
-    frame(books, clock, slug=slug2)
-    run(app, clock)
-    assert app.window.slug == slug2 and len(venue.created) == n    # the new window: not quoted
-    assert app._wind_down_wait() == f"waiting: settlement of {SLUG}"
+    d = app._decide(app.window, clock[0])
+    assert all(x.side == "ask" and x.qty <= 1.0 for x in d.wants)
+    assert "winding down: reduce only" in (d.reason or "")
+    new = venue.created[n:]
+    assert all(r["intent"] == "ORDER_INTENT_SELL_LONG" and float(r["quantity"]) <= 1.0 for r in new)
     assert not app.stop_request
-    settled[SLUG] = True
-    venue.cash += 1.0                            # Up won: the long pays $1 a contract
-    clock[0] += 20.0
-    frame(books, clock, slug=slug2)
+
+
+def test_wind_down_flattens_what_is_still_open_at_the_stop(tmp_path, monkeypatch):
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    app.wind_down = True
+    clock[0] = app.window.end - app.p.stop_quoting_s + 1.0
+    n = len(venue.created)
+    frame(books, clock)
     run(app, clock)
-    assert app.results[-1]["slug"] == SLUG and app.results[-1]["up_won"] is True
-    assert _tick_until(app, clock, books, lambda: app.stop_request, slug=slug2)
-    assert app.exit_reason == WIND_DOWN_DONE and len(venue.created) == n
+    takers = [r for r in venue.created[n:] if r["participateDontInitiate"] is False]
+    assert len(takers) == 1 and takers[0]["intent"] == "ORDER_INTENT_SELL_LONG"
+    assert app.flatten_result["ok"] is True and "wind-down" in app.flatten_result["why"]
+    assert venue.pos == 0.0
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.q.get(SLUG, 0.0) == 0.0
+    assert app._wind_down_wait() in (None, f"waiting: settlement of {SLUG}")
+
+
+def test_flatten_at_t90_closes_the_position_and_keeps_running(tmp_path, monkeypatch):
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    app.p = replace(app.p, flatten_at_s=90.0)
+    app.risk.p = app.p
+    d = app._decide(app.window, app.window.end - 100)
+    assert not (d.reason or "").startswith("flatten zone")
+    clock[0] = app.window.end - 89.0
+    n = len(venue.created)
+    frame(books, clock)
+    run(app, clock)
+    takers = [r for r in venue.created[n:] if r["participateDontInitiate"] is False]
+    assert len(takers) == 1 and takers[0]["intent"] == "ORDER_INTENT_SELL_LONG"
+    assert "flatten at T-90" in app.flatten_result["why"]
+    assert app.manual_pause is False and not app.stop_request      # keeps running
+    clock[0] += app.p.reconcile_orders_s + 0.1
+    frame(books, clock)
+    run(app, clock)
+    assert app.q.get(SLUG, 0.0) == 0.0
+    assert app._decide(app.window, clock[0]).reason.startswith("flatten zone")
+    m = len(venue.created)
+    clock[0] += 1.6
+    frame(books, clock)
+    run(app, clock)
+    assert len(venue.created) == m                                  # no quotes in the zone
+
+
+def test_flatten_at_t90_off_by_default_and_flat_sends_nothing(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    app.p = replace(app.p, flatten_at_s=90.0)
+    clock[0] = app.window.end - 80.0
+    n = len(venue.created)
+    frame(books, clock)
+    run(app, clock)
+    assert not [r for r in venue.created[n:] if r["participateDontInitiate"] is False]
+
+
+def test_step_inside_quotes_one_tick_inside_a_stale_wide_spread(tmp_path, monkeypatch):
+    clock, books, app = _decide_env(tmp_path, monkeypatch, model_weight=0.0,
+                                    delta_latency_frac=1e6, min_abs_moneyness=0.0,
+                                    max_abs_moneyness=0.5, band_hysteresis=0.0,
+                                    step_inside_min_spread=0.03, step_inside_age_s=1.5,
+                                    reduce_outside_band=False, flatten_at_s=0.0)
+    w = app.window
+    app.q[SLUG] = 0.0
+    frame(books, clock, bid=0.40, ask=0.44)          # 4c spread appears
+    assert app._decide(w, clock[0]).wants == []      # not stale yet
+    for _ in range(4):
+        clock[0] += 0.5
+        frame(books, clock, bid=0.40, ask=0.44)
+        d = app._decide(w, clock[0])
+    assert {(x.side, x.price) for x in d.wants} == {("bid", 0.41), ("ask", 0.43)}
+    clock[0] += 0.5
+    frame(books, clock, bid=0.42, ask=0.43)          # someone narrows it: pull
+    assert app._decide(w, clock[0]).wants == []
+
+
+def test_step_inside_pulls_a_quote_after_its_life(tmp_path, monkeypatch):
+    clock, books, app = _decide_env(tmp_path, monkeypatch, model_weight=0.0,
+                                    delta_latency_frac=1e6, min_abs_moneyness=0.0,
+                                    max_abs_moneyness=0.5, band_hysteresis=0.0,
+                                    step_inside_min_spread=0.03, step_inside_age_s=1.0,
+                                    step_inside_life_s=3.0, reduce_outside_band=False,
+                                    flatten_at_s=0.0)
+    w = app.window
+    app.q[SLUG] = 0.0
+    for _ in range(4):
+        frame(books, clock, bid=0.40, ask=0.44)
+        d = app._decide(w, clock[0])
+        clock[0] += 0.5
+    assert len(d.wants) == 2
+    for _ in range(8):
+        clock[0] += 0.5
+        frame(books, clock, bid=0.40, ask=0.44)
+        d = app._decide(w, clock[0])
+    assert d.wants == []
+
+
+def test_wind_down_flat_quotes_nothing(env):
+    clock, venue, books, app = env
+    frame(books, clock)
+    run(app, clock)
+    app.wind_down = True
+    assert app._decide(app.window, clock[0]).reason == "winding down"
 
 
 def test_wind_down_run_loop_stops_by_itself_and_never_sends_a_taker_order(env):
@@ -2361,6 +2445,34 @@ def test_k_side_block_keeps_the_reducing_quote(tmp_path, monkeypatch):
     app.q[SLUG] = -2.0                          # short: the bid reduces q, so it stays
     d = app._decide(w, clock[0])
     assert "bid" in {x.side for x in d.wants} and "(kept: reduces q)" in d.reason
+
+
+def test_reduce_outside_band_quotes_only_the_reducing_side(tmp_path, monkeypatch):
+    clock, books, app = _decide_env(tmp_path, monkeypatch, model_weight=0.0,
+                                    delta_latency_frac=1e6, band_hysteresis=0.0)
+    w = app.window
+    m = abs(app.books.get(SLUG).mid - 0.5)
+    band = dict(min_abs_moneyness=round(m + 0.05, 6), max_abs_moneyness=0.5)
+    app.p = replace(app.p, **band)               # the current mid is now outside the band
+    app.q[SLUG] = 2.0
+    assert app._decide(w, clock[0]).reason == "outside moneyness band"   # switch off: no quote
+    app.p = replace(app.p, reduce_outside_band=True)
+    app.q[SLUG] = 2.0                            # long: only the ask, which reduces q
+    d = app._decide(w, clock[0])
+    assert {x.side for x in d.wants} == {"ask"} and "reduce only" in d.reason
+    app.q[SLUG] = -2.0                           # short: only the bid
+    d = app._decide(w, clock[0])
+    assert {x.side for x in d.wants} == {"bid"}
+    app.q[SLUG] = 0.0                            # flat: nothing to reduce, so no quote
+    assert app._decide(w, clock[0]).reason == "outside moneyness band"
+    app.q[SLUG] = 2.0                            # other no-quote rules still apply
+    app.p = replace(app.p, stop_quoting_s=w.end - clock[0] + 1)
+    assert app._decide(w, clock[0]).reason == "last seconds"
+
+
+def test_reduce_outside_band_is_an_ab_key():
+    from strategy.live.params import AB_KEYS
+    assert "reduce_outside_band" in AB_KEYS
 
 
 def test_late_budget_blocks_adding_bid_in_decide(tmp_path, monkeypatch):
