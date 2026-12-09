@@ -340,6 +340,14 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 · Dec 9 holdout, other reads.** (1) Lock 1c + ramp 8c vs the old posture (fixed index, old fill model):
+  win share 56% -> 76% (+36% relative), mean -1.1c [-5.0, +2.7]; lock alone 75%, +0.3c. The win-share goal holds out of
+  sample; the ramp's +0.9c on Dec 6 to 8 became -1.4c on Dec 9 (a wash). `reports/consistency_dec9_confirm.txt`.
+  (2) Real fast-feed replay of model weight (63 windows with all feeds): weight 0.25 vs 0 -11.0c [-22.2, -1.1] on our
+  nowcast feed, -1.9c on Binance.US, -3.9c on Coinbase Exchange ticks (CIs span 0). Pricing off our model is dead with
+  real feeds; the +3 to +5c sim result was the feed shift (look-ahead). The live A/B was stopped unread before this.
+  `reports/fastfeed_replay_20261209.txt`.
+
 - **2026-12-09 7:00 PM ET · Dec 9 holdout read (pre-registered at 6:46 PM): band 0.28-0.44 passes, barely on the
   mean, clearly on the tail.** Fixed sim, Dec 9 (189 windows): live mean -0.08c, sd 17.9c, worst-10% mean -40.6c,
   worst -115c, win 71%; band +0.16c, sd 11.9c, worst-10% -27.5c, worst -63c, win 69%; band + mid cap 10c adds nothing
