@@ -339,6 +339,14 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 6:46 PM ET · Pre-registered before reading Dec 9 (the first true holdout):** variants frozen: band
+  0.28-0.44, and band + cap 10c from the mid, on the fixed sim (`live_cadence`, no queue credit), paired vs live posture.
+  Pass on Dec 9 = paired mean diff > 0 AND window-bootstrap 95% lower bound > -1c AND the variant's left tail no worse
+  (worst-10% window mean not below live's). Win share reported, not gated (outside review; the goal's win share is
+  already met by the lock). If it passes: live A/B, odd windows, band + mid cap 10c, replacing the model-weight A/B.
+  On the fixed sim, Dec 7 / Dec 8: band +4.1c [+1.5, +6.7] / +3.8c [+0.5, +7.3]; band + mid cap 9c +4.0c / +3.7c
+  [+0.4, +7.0]; lock off kills win share (50%). `reports/bench_fidelity_20261209/`.
+
 - **2026-12-09 · After the look-ahead fix, band 0.28-0.44 + cap is a few cents better than live on both days, not yet
   profitable.** Fixed index, paired vs live, all confirm forced: band alone +2.0c / +1.6c (Dec 7 / Dec 8), cap 9c +1.6c /
   +3.4c [-0.3, +7.1], cap 11c +1.9c / +2.8c, neighbours +1.3 to +3.4c; win share about even (73-74% vs 75% on Dec 7);
