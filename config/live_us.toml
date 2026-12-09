@@ -146,13 +146,27 @@ use_kalman_nowcast = true
 nowcast_shadow_weights = { coinbase = 0.25, kraken = 0.09, bitstamp = 0.05, gemini = 0.02, cryptocom = 0.46, bullish = 0.14 }
 force_reconcile_min_s = 1.0   # forced reconciles at most once a second (Dec 7 run 2: 7-9 requests per quote cycle)
 min_requote_ms = 1500.0       # was 200; per-side placement cooldown (Dec 7 run 2 churn)
+stop_quoting_s = 60.0         # no quotes in the last 60 s (was 5). Dec 8 replay of 338 live fills: the 12 fills
+                              # under 60 s settled -18.5c (+$2.22, 4 windows, interval spans 0); a 15 s
+                              # same-side fill pause showed no gain (scripts/r9_fill_pause_stop_replay.py)
 tick_floor_ms = 0.0           # W4-2: >0 wakes the loop on a book frame, at least this far apart (10 to try); 0 = fixed 50 ms sleep
 parallel_sides = false        # W4-6: send both sides' creates together (an A/B key; off for the A/A)
 d_max_usd_per_bp = 1.0
 v_max_usd = 5.0
-l_w_usd = 5.0                 # worst-case loss per window: blocks the adding side; kill switch 14 stops the window
+# Late-window inventory ramp (council 2026-12-08, run 37863: residual inventory at the stop):
+# from 180 s before close the terminal-sd budget drops to $1.50 and falls linearly to $0.60 (about
+# |q| <= 1 at p 0.7) by stop_quoting_s; the skew rises to inv_gamma x 4. It blocks only adding
+# quotes. r10 replay (38 live windows, fills under the 60 s stop dropped): per-window sd 0.83 ->
+# 0.52, P(24 windows touch -$3) 25% -> 8%, mean -1.5c/window [-12, +12]. 0 = off.
+late_inv_start_s = 180.0
+late_v_start_usd = 1.50
+late_v_floor_usd = 0.60
+late_gamma_mult = 4.0
+l_w_usd = 3.0                 # worst-case loss per window: blocks the adding side; kill switch 14 stops the window.
+                              # Was 5; 3 on Dec 8 (user) so one window cannot pass the $3 session stop
 l_d_usd = 15.0                # daily loss, kill switch 14 stops the day ($75 scaled as l_w was).
                               # Inert under the $10 guard (max_loss_usd = 10); kept at the scaled value.
+session_stop_usd = 3.0        # stop the run at a -$3 settled P&L (user rule, Dec 8); cancels, no flatten
 markout_breaker_c = -2.0      # average 5 s markout over markout_n fills: pause markout_pause_s
 markout_n = 40                # Dec 8 calibration (docs/results/markout_breaker_calibration_20261208.md):
 markout_pause_s = 120.0       # post-trip BTC 5m markouts are no worse than baseline; -1.0c / 20 tripped
@@ -259,6 +273,12 @@ next_window_lead_s = 60.0
 # Dec 8 decision: label even and odd windows A/B with identical settings for a two-hour A/A.
 # After the A/A, replace the trend_guard_c line with the commented R1 override. Judge the
 # K-side block on 5 s markouts, targeting about 56 fill windows per arm.
+# Variance cuts adopted by the user, Dec 9 (sim, Dec 6 to 8, 283 windows): reduce outside the
+# band, then close any position with one taker order at T-90. Per-window sd $0.56 to $0.25, windows
+# under -$1 7.4% to 0.7%, mean unchanged (scripts/flatten_sim.py). Live A/B run 22143 was clean.
+reduce_outside_band = true
+flatten_at_s = 90.0
+
 [live.ab]
 trend_guard_c = 0.0
 # k_side_block = true
@@ -270,6 +290,7 @@ trend_guard_c = 0.0
 # sides off after a venue jump or wide range, smaller inventory. Starting guesses, untuned.
 [live_alt]
 horizon = "5m"
+late_inv_start_s = 0.0        # the late ramp is a BTC 5m change; alts unchanged
 c0 = 0.005
 c1 = 0.0                      # h = h_min = 1 tick: joins the touch on a 2c book
 delta_latency_frac = 1.0      # no quote while delta x sigma x sqrt(0.15 s) reaches h (BTC: h/2)
@@ -289,7 +310,22 @@ range_pause_c = 60.0          # ... or a 60c range over 10 s. Set by share of in
 range_window_s = 10.0
 jump_pause_s = 15.0
 
+[live_step]
+# Step inside a stale wide spread (`--step-inside`, Dec 9; XRP 5m replay Dec 6 to 8: 30 s markout
+# +2.38c [+1.08, +3.67] over 308 windows, held to settlement). Applied on top of [live]/[live_alt].
+step_inside_min_spread = 0.03
+step_inside_age_s = 1.5
+step_inside_mid_c = 0.01
+step_inside_life_s = 10.0
+min_abs_moneyness = 0.0       # the replay had no band
+max_abs_moneyness = 0.5
+band_hysteresis = 0.0
+reduce_outside_band = false
+flatten_at_s = 0.0            # the replay held to settlement
+fill_pause_s = 15.0           # the replay paused the filled side 15 s
+
 [live_1h]
+late_inv_start_s = 0.0        # the late ramp is a BTC 5m change; 1h unchanged
 # 1-hour windows (`--horizon 1h`, on top of [live] or [live]+[live_alt]); docs/plan_1h_test.md.
 # Starting guesses, to be set from the Gate B replay. The census edge is at settlement, so
 # positions are held (exits stay off below exit_min_qty = 5).

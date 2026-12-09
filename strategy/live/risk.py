@@ -20,6 +20,7 @@ from collections import deque
 from dataclasses import dataclass
 
 from strategy.live.params import LiveParams
+from strategy.live.quoter import v_max_eff
 
 
 def _span(seconds: float) -> str:
@@ -167,7 +168,7 @@ class Risk:
 
     def blocked_sides(self, q: float, p_fair: float, delta_c_per_bp: float, *,
                       resting_bid: float = 0.0, resting_ask: float = 0.0,
-                      size: float = 0.0) -> dict[str, str]:
+                      size: float = 0.0, left_s: float | None = None) -> dict[str, str]:
         """Sides whose new quote would take the worst case past a limit, with the reason.
 
         Worst case counts every resting order as filled (plan 7.6): the long extreme is
@@ -187,20 +188,24 @@ class Risk:
         m_bid = 1.0 if resting_bid > 0 else 1.0 - LIMIT_PLACE_MARGIN
         m_ask = 1.0 if resting_ask > 0 else 1.0 - LIMIT_PLACE_MARGIN
         if long_x > 1e-9 and (reasons := self._limit_reasons(long_x, p_fair, delta_c_per_bp,
-                                                             m_bid)):
+                                                             m_bid, left_s)):
             out["bid"] = ", ".join(reasons)
         if short_x < -1e-9 and (reasons := self._limit_reasons(short_x, p_fair, delta_c_per_bp,
-                                                               m_ask)):
+                                                               m_ask, left_s)):
             out["ask"] = ", ".join(reasons)
         return out
 
     def _limit_reasons(self, x: float, p_fair: float, delta_c_per_bp: float,
-                       margin: float = 1.0) -> list[str]:
+                       margin: float = 1.0, left_s: float | None = None) -> list[str]:
         reasons = []
         if abs(x) * abs(delta_c_per_bp) / 100 >= self.p.d_max_usd_per_bp * margin:
             reasons.append("delta dollars")
-        if abs(x) * math.sqrt(max(p_fair * (1 - p_fair), 0.0)) >= self.p.v_max_usd * margin:
-            reasons.append("terminal sd")
+        sd = abs(x) * math.sqrt(max(p_fair * (1 - p_fair), 0.0))
+        v_eff = v_max_eff(self.p, left_s)
+        if sd >= v_eff * margin:
+            # "late" only when the ramp is what binds: the plain budget would have passed.
+            reasons.append("terminal sd" if sd >= self.p.v_max_usd * margin
+                           else "late terminal sd")
         worst = x * p_fair if x > 0 else -x * (1 - p_fair)
         if worst >= self.p.l_w_usd * margin:
             reasons.append("window worst case")

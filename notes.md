@@ -152,13 +152,18 @@ Updated after every run from its `report.txt` (`scripts/collect_run.py`). The fi
 the running total for live; the run tables keep one row per run, newest first. Gate
 thresholds are in `scripts/pilot_report.py`; at pilot sizes most read `insufficient-n`.
 
-**Live totals (as of 2026-12-08, 13 runs):** 322 fills (2 K9 ghosts on Dec 8 excluded), venue cash
-$38.7144 (+$3.70 since the first run's $35.0136), app = ledger = venue on the last run, 0 rejects, 0
+**Live totals (as of 2026-12-08, 16 runs):** 510 fills (2 K9 ghosts on Dec 8 excluded), venue cash
+$31.9602 before the 23:50 window settles (long 1; -$3.05 since the first run's $35.0136; -$4.02 in run 27707, -$0.87 in run 37863, -$1.86 in run 57641), app = ledger = venue on the last run, 0 rejects, 0
 429s since the rate fix. Halts: K9 twice (cancel-all bug; REST positions lag, both fixed), K11 five
 times (all fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261209T045307Z-65977` | `[live]` band exception + `flatten_at_s = 90` (dirty) | ~28 | - | 66 | 21% | - | - | - | +$0.39 venue (app +$0.19) | STOP by the user at ~12:20 AM ET (Dec 9); 4 windows quoted, clean, no flatten needed; 5 s markout +0.7c [-0.5, +1.8] |
+| `20261209T015444Z-22143` | A/B: `reduce_outside_band` on arm B (dirty) | 44 | - | 127 | 32% | - | - | - | +$1.86 venue (app +$1.53) | WIND DOWN by the user at 9:38 PM ET (02:38 UTC), flat, clean; arm A +$1.37 on 5 windows, arm B +$0.16 on 4 (noise at this n); K14 window-loss latch once in 02:20 (arm A, worst case $3.02, settled -$0.09); markouts 1 s -0.1c, 30 s +2.4c [1.1, 3.7], settle +1.4c |
+| `20261208T224118Z-57641` | send-time cutoff `35e14a1` (A/A) | 70 | 554 | 124 | 0.180 (two-sided 0.142) | - | 65/100 | - | -$1.70 app on 13 settled windows; venue -$1.86 with long 1 in 23:50 unsettled (+$1 if Up) | kill file at 23:51 on the user's request ("wrap it up"), clean, 0 mismatches, 0 stage errors; windows 0, +0.67, +0.19, -0.22, -1.28, -0.34, +0.90, +0.18, +0.13, -1.04, -0.04, -0.45, +0.11, -0.51; markout 1 s -0.76c [-1.29, -0.23], 5 s -0.45c, settle -1.47c; markout breaker tripped once (-2.26c over 40 fills); 13 post-only rejects (regex matched all 13); three band traps (23:00, 23:25, 23:45) cost ~$2.8 of gross; 180 s step passed live with no pull needed; first live partial fills booked right; private WS closed by venue at max age ~49 min; `docs/results/live_aa_57641_20261208.md` |
+| `20261208T194235Z-37863` | round 8 + $3 stops (A/A) | 24.9 | 182 | 41 | 0.168 (two-sided 0.138) | - | 68/97 | - | -$0.87 venue (34.69 to 33.82) | dashboard STOP by the operator, clean (flat, 0 open); windows 0, +0.22, +1.06, -0.54, -1.62, +0.01; markout 30 s +2.17c [+1.09, +3.25] but settle -2.26c: leftover 1 to 3 contracts at the 60 s stop set every window's sign; K error sd 0.11 bp; composite s_e under 0.5 on 56% of rows; `docs/results/live_aa_37863_20261208.md` |
+| `20261208T174421Z-27707` | round 8 merged (A/A, own K, seeding) | 8.4 | 141 | 23 | - | - | - | - | -$4.02 venue (38.71 to 34.69) | kill file under the user's new $3 loss rule; 17:45 window -$3.59 (15 fills: long 5 at 0.82 to 0.86 in 40 s as Up slid from 0.90, index crossed K with 30 s left, Down won), 17:50 -$0.43 flat; no K9/K11, no mismatches; vol seeded (48 s old); K source ours from 17:50 (diff +0.32 bp); median s_e under 0.5 0% of rows vs composite 86% |
 | `20261208T150030Z-85164` | reconcile fix (first live), dirty | 10 | 160 | 18 | 23% | - | 64 / 82 | 1.09 avg | +$0.53 app = ledger = venue | paused by operator at 15:09, STOP after the 15:05 window settled flat (no taker); 4 k3_nowcast trips, no K9/K11; requests: 2 order lookups and 35 positions reads (81211: 336 and 233), limiter wait p50 0.3 ms (was 181); markouts 5 s +0.1c, 30 s -4.3c, settle +2.9c (2 windows, too few) |
 | `20261208T052827Z-81211` | same as 77893 (reconcile fix not yet in) | 27 | 207 | 63 | 21% | - | 61 / 82 | 1.07 avg | +$1.63 venue = ledger (app +$2.14 omits 05:50, short 3 at the stop, Up won: about -$0.51) | dashboard stop, flat; FLATTEN found nothing to close; 12 k1_feed and 6 k3_nowcast trips, no K9/K11; markouts 5 s -0.7c, 30 s +1.6c, settle +3.7c (5 windows, all intervals span 0) |
 | `20261208T045750Z-77893` | carryover fix, trend guard A/B | 26 | 196 | 48 | 18% | 1.5 s | 64 / 84 | 1.06 avg, 3.5 peak | +$0.88 (app = ledger = venue) | dashboard stop, flat; carryover booked 04:05 and 04:45 at start; risk-limit churn in 05:15 (fixed after); 30 s +2.7c, settle +1.8c (5 windows); A/B over 73487+77893: A 4 windows +$0.19, B 5 windows +$1.50 (tiny n) |
@@ -176,6 +181,11 @@ times (all fixed).
 
 | Run (paper) | Code | Min | Placed | Fills | Uptime | Quote life p50 | 5 s markout c | Net c/contract | P&L | Note |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261209T042929Z-63819` | band exception + `flatten_at_s = 90` in `[live]` (dirty) | 20 | 240 | 66 | 25% | - | -1.3 | -2.2 settle | -$1.55 ledger (venue -$1.48) | flatten check passed: fired once (04:40, short 3 bought back at 0.67 at T-89; Up won, so holding would have lost ~$1 more), no quotes in the zone (204 rows); K14 latched once at $3.04 worst case; K11 latched on a +$0.07 paper fee gap (paper venue doesn't charge the taker fee the app books), released |
+| `20261209T005041Z-18438` | `reduce_outside_band` on arm B (`--ab`, dirty) | 60 | 680 | 88 | 28% | - | -0.4 | +3.1 settle | +$2.14 ledger = venue (app +$2.44) | clean: 0 stage errors, no kill switches, 1 reject; reduce-only quoting fired (173 decision rows); arm A +$1.69 on 6 windows, arm B +$0.75 on 6 (noise at this n); mechanics check passed |
+| `20261208T220505Z-54150` | send-time maker cutoff (`35e14a1`) | 30 | 314 | 78 | 25% | - | +0.1 | +0.9 | +$0.55 paper (app +$0.66; venue gap is the open 22:30 short: +$0.89 cash less $1 margin) | clean smoke: 0 stage errors, 0 mismatches, no K9/K11, 0 taker exits; 0 maker orders inside the last 60 s, 0 send-time refusals (decision check caught all); 3 resting bids pulled by the late budget at 115 to 108 s, all canceled clean; no resting quote breached at the 180 s step itself this run (codex's drill case still unexercised); start mismatch was a paper-only ledger carryover from run 49356 (settled ledger-only, +$1 ledger vs venue) |
+| `20261208T210537Z-49356` | late ramp + flat-gamma exits + paper precision fix (`c016a02`) | 30 | 479 | 90 | 36% | - | +0.1 | -1.7 | -$1.52 paper | clean: no K9, no mismatches, 0 taker exits, 6 windows quoted; 73 late-budget blocks; position at the 60 s stop 0, +1, -1, 0, +1, +2 (mean 0.83 vs ~1.4 live); quotes visibly sold down late (21:15 crossed zero a dozen times) |
+| `20261208T203005Z-46299` | late ramp (`a14e9d6`) | 30 | 57 | 16 | 5% | - | +0.6 | -11.0 | -$1.32 paper | K9 false trip at 20:32:24 (paper venue wrote positions with 6 digits; fixed `c016a02`), halted 27 min; one window, long 2 into a Down settle |
 | `20261208T172137Z-24070` | round 8 final, `tick_floor_ms` 10 and `parallel_sides` on (config restored after start) | 7 | 91 | 7 | - | - | - | - | +$0.04 paper | smoke: vol seeded at start (age 8 s, coverage 0.997, HAR active from the first print); no mismatches or stage errors; composite shadow s_e median 0.45 bp vs median-nowcast 0.60 (892 of 901 rows), as the replay found; 18 create pairs sent within 20 ms; ~21 loops/s vs ~18 with the fixed sleep |
 | `20261208T171044Z-21684` | round 8 waves 1 and 2 (A/A labels, own K) | 10 | 93 | 13 | - | - | - | - | +$2.05 paper | smoke: no mismatches, stage errors, K9/K11; both arms ran (A 562, B 427 decision rows); K source `ours` once our grid covered K (diff +0.02 and +0.105 bp), `venue` on the mid-window first window; 5 post-only rejects counted; vol seeding refused (last print 17 s old, limit was 5 s: fixed to 90 s); startup watchdog 6.8 s during the venue checks |
 | `20261208T041229Z-72572` | trend guard (A/B arm B), new breaker settings | 10 | 154 | 41 | - | - | - | - | - | check: both arms ran (A 662, B 463 decision-seconds); guard blocked bids 33 s and asks 117 s, arm B only; no mismatches, stage errors or rejects |
@@ -191,6 +201,12 @@ times (all fixed).
 | `20261207T152043Z-1421` | `f620d03` | 10 | 166 | 20 (19 ct) | 29% | 1.06 s | +2.2 [1.9, 2.6] | +2.9 [1.2, 5.9] | +$0.55 app | 2 windows; paper fills optimistic |
 
 ## Polymarket US venue (seen on the wire)
+
+- **2026-12-08 · Fee page changed (approved 22:41 UTC).** From 1:00 PM ET Dec 10 the combo taker
+  fee adds `0.60 × p^8 × C × p × (1 - p)`; straights unchanged, and we never trade combos. The API
+  taker rebate (70%) still "runs through December 31, 2026", but the line "We intend to extend the
+  program" was removed: plan for it to end (`[live] taker_rebate_end` already refuses after it).
+  Caught by `us-live`'s start-up doc check, which refused the A/A launch until `pl check-docs --approve`.
 
 - **2026-12-08 · The markets WebSocket caps open subscription requests at 10 per connection.** The
   11th open request gets "max subscriptions per connection reached"; the cap counts requests, not
@@ -311,7 +327,238 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 · Adopted for live (user): band exception + flatten at T-90 in `[live]`; XRP step-inside
+  mode built for paper.** `flatten_at_s` (live app: no quotes after T-90, any position closed by the
+  FLATTEN path, operator pause state kept) and `step_inside_*` with `[live_step]` / `--step-inside`
+  on `pl us-paper`. Tests in `tests/unit/test_live_app.py` (1,044 pass, 72 fault drills). Paper:
+  BTC flatten check `20261209T042929Z-63819` (20 min), XRP step-inside `20261209T043251Z-64296`
+  (60 min). Alt mode inherits `[live]`, so `[live_step]` turns the band and flatten off for the
+  XRP replay posture.
 
+- **2026-12-09 · Band exception + flatten, run inside the sim, confirms the replay.** Taker order walks
+  the recorded book with 150 ms latency; 283 windows Dec 6 to 8. Vs live: flatten at T-120 sd
+  $0.56 to $0.22, worst -$1.91 to -$1.27, P(window < -$1) 7.4% to 0.7%; T-90 sd $0.25, worst -$1.25,
+  0.7%; T-60 sd $0.31, 1.4%. Vs the band exception alone the mean doesn't move (T-120 -0.0c, T-90
+  +0.2c [-3.5, +4.0], T-60 -0.2c at fee 0.11); fees ~0.5c a window at 0.11. T-90 gives nearly all
+  of T-120's cut. Sim switch `flatten_at_s`; `scripts/flatten_sim.py`.
+- **2026-12-09 · Faster orders alone don't pay (sim).** Live posture (band exception, T-90 flatten,
+  fee 0.11), order and cancel latency 5 / 50 / 150 ms, 283 windows Dec 6 to 8, books still at our
+  recorded receive time: mean -2.3c / -0.9c / -1.0c a window, sd $0.45 / $0.29 / $0.25, fills
+  3.86 / 3.45 / 3.45 a window; 5 ms vs 150 ms -1.3c [-6.4, +4.0]. Faster orders only add fills
+  that get picked off. `scripts/latency_sim_20261209.py`, `reports/latency_sim_20261209.txt`.
+- **2026-12-09 · XRP step-inside paper `20261209T043251Z-64296`: 0 fills on 14 attempts in 60 min, and
+  not a fair test.** Both causes add up. The app's gates kept it from quoting ~70% of seconds:
+  delta/latency rule 684 s, venue jump pause ~700 s, last seconds 354 s, one-sided book 140 s.
+  The replay applies none of these, only a last-60 s cutoff. And the hour was quiet: the r7 rule
+  (age 1.5 s, stream prints) on that hour's recorded books gives 4 fills in 11 windows (0.36 a
+  window), against 0.86 on Dec 8 and 0.43 on Dec 9 00:00 to 13:00 UTC. Paper therefore expected
+  ~0 to 2 fills. Next: a paper run with the gates the replay lacks turned off for `[live_step]`, or a
+  longer run. Scratch replay: `/private/tmp/claude-501/s/591208397222/scratchpad/xrp_hour.py`.
+- **2026-12-09 · XRP 5m step-inside holds on a third day.** Stale 3c+ spread, one tick inside, Time &
+  Sales fills: Dec 6 to 8, 308 windows, 0.71 fills a window, 30 s +2.38c [+1.08, +3.67], settle
+  +1.94c [-1.50, +5.37]. The only edge-positive idea at our speed. `scripts/r7_maker_postures.py`.
+
+- **2026-12-09 · Creative round 3 (go after the mean): nothing survives.** Quoting only near 0.50 +3.2c
+  [-7.0, +13.5] with wider swings; side vs index-vs-K no gap on 566 live fills (+0.30c vs +0.25c);
+  $100 BRTI lines no gap; flattening only in the tails costs ~1c vs flattening everything. The
+  synthesizer first failed on a Claude 5-hour limit; rooms now fall back to Codex.
+  `reports/brainstorm_room_creative3_20261209_converge/tests.md`.
+
+- **2026-12-09 · Flatten timing: earlier is steadier, later costs money; the session stop stays.**
+  Stop and flatten at T-x with one taker order (fee 0.11, at the touch), sim, 283 windows, on top
+  of the band rule: T-120 +0.7c [-3.0, +4.6] with sd $0.39 to $0.21 and P(window < -$1) 0.035 to
+  0.004; T-90 +0.5c, sd $0.26; T-60 +0.1c, sd $0.31; T-30 -1.6c; T-10 -1.0c [-1.8, -0.4]. 1c of
+  slippage costs ~0.4c. Flattening only losing positions cuts less sd and adds nothing. Per day
+  at T-60: Dec 7 -1.5c, Dec 8 +2.5c, which is noise. Session stop, rolling 1 to 3 h sessions on the live
+  config: windows after a -$3 stop averaged -6.5c to -11.7c (overlapping samples, a few bad
+  stretches), so no case to drop it. `scripts/flatten_explore.py`.
+
+- **2026-12-09 · Flattening leftover with one taker order at T-60 is the biggest variance cut yet (sim).**
+  On top of the band rule, 283 windows: +0.1c [-2.6, +2.8] a window at fee 0.11 (+0.3c at 0.0695),
+  sd $0.39 to $0.31, P(window < -$1) 0.035 to 0.011. It breaks maker-only (a taker exit by choice),
+  so it's the user's call. A reprice deadband (theta 3 or 5) fails; the session stop is
+  inconclusive (3 of 13 two-hour sessions hit it). `reports/brainstorm_room_creative2_20261209_converge/tests.md`.
+
+- **2026-12-09 · Creative room (outsider personas): new angles, none survived.** Windows are independent
+  (lag-1 P&L corr Dec 7 -0.00, Dec 8 -0.01); quarter-hour windows no different (sign flips by
+  day); fills after a ≥50% touch-depth drop no worse (pilot 57641: 5 s -0.38c vs -0.88c); a wider
+  tail band no gain. Untested leads: round-price taker fade, closing-line value as a fill yardstick,
+  steam-move pauses, randomised timing, quiet-market-only quoting.
+  `reports/brainstorm_room_creative_20261209_converge/tests.md`.
+
+- **2026-12-09 · WIND DOWN redefined (user): open nothing new, keep reducing an open position with
+  maker quotes, close any remainder with one taker order at the window's stop, then stop.** It used
+  to stop quoting and hold the position to settlement. `strategy/live/app.py` (`_decide`, the loop's
+  wind-down flatten); tests in `tests/unit/test_live_app.py`. The room's Wrap it up works the same
+  way: turns in progress finish, nothing new starts.
+
+- **2026-12-09 · A wider reducing quote inside the band (rule-compliant "resting exit") fails.** On
+  top of `reduce_outside_band`, Dec 6 to 8 paired vs it: +1c wider +0.9c [-1.5, +3.4] but sd $0.39 to
+  $0.45; +2c -0.2c, sd $0.47; +3c -1.0c, sd $0.46; round-trip P&L doesn't rise (+1.1c, +0.6c,
+  -0.2c). Fewer exits fill, so more leftover: it gives back the variance cut. Sim switch
+  `reduce_wider_c`. Also measured: RFQ events reach us ~20 ms after their venue `createdTime`
+  (p10 18, p90 25 ms, 79,877 events).
+
+- **2026-12-09 · RFQ data: no direction signal, possibly an activity signal (7-minute pilot).** After a
+  BTC-5m-leg RFQ, the BTC 5m mid moves more than at random times (|move| 7.1c vs 5.0c at 30 s,
+  1.72c vs 1.49c at 2 s) but not in the leg's direction (+0.3c at 2 s, reversed by 30 s). Events
+  cluster, so no CI yet. A real test needs days of filtered RFQ log run between live runs (a second
+  private socket on our key). `scripts/rfq_btc_flow_check.py`, `reports/brainstorm_room_rfq_20261209/tests.md`.
+
+- **2026-12-09 · The band exception trades round-trip edge for leftover: rt +3.5c to +1.4c a window,
+  net +2.6c.** It closes trapped positions at worse prices. A losing-side late-open gate barely
+  fires (the 180 s ramp already covers it). Next idea worth building: a better price for the
+  reducing fills (resting exit at fill ±2c). `reports/brainstorm_room_v2c_20261209/tests.md`.
+
+- **2026-12-09 · reduce-outside-band holds on Dec 8 (out of sample) and is now a live A/B switch.**
+  Sim paired vs live, Dec 6 to 8 (283 windows): +2.6c [-1.2, +6.4], sd $0.56 to $0.39, P(window <
+  -$1) 0.074 to 0.035; Dec 8 alone sd $0.56 to $0.41, +4.9c [-0.9, +11.0]. Gating it to losing
+  positions only, or adding reduce-only quotes to T-5, adds nothing. Built in the live app as
+  `reduce_outside_band` (off by default, an AB key; unit tests in `tests/unit/test_live_app.py`);
+  `pl us-paper --ab KEY=VALUE` sets a paper-only arm-B override. Paper A/B run
+  `20261209T005041Z-18438` started 00:50 UTC. Results: `reports/brainstorm_room_v2b_20261209/tests.md`.
+
+- **2026-12-09 · RFQ is open to our retail key and shows the whole market's RFQs; the crypto
+  flow is combos, not single-leg BTC.** Read-only log (`scripts/rfq_passive_log.py`, private
+  socket subscribed to SUBSCRIPTION_TYPE_RFQ only): the key was accepted, and RFQs from ~96
+  requesters arrived. In 5 min: ~75k RFQs, ~99% multi-leg sports parlays; only 3 single-leg crypto
+  RFQs ($500 to $1,700 cash, none traded, probably open RFQs replayed at connect); crypto-only
+  combos (BTC/ETH/SOL/XRP Up/Down legs of the same window) ~71 a minute, many 1 contract or a
+  few cents, 18 traded (~1,000 contracts). Next: a combo fair value (leg mids plus coin
+  correlation) scored against the combo trade prints before any quoting. Quoting RFQs would be
+  a third exception to the plan's order (the user asked to try a small sample, Dec 9, if the
+  edge is there). Unfiltered, the socket writes ~1 GB an hour.
+  **Result (same day, ~15 min of log, stopped on request):** 21 crypto-combo RFQ trades. Against a
+  fair value from the legs' book mids (Gaussian copula, rho 0 to 0.8, same answer), the winning
+  makers traded at -1.5c a contract qty-weighted (median +0.7c, n 19), before the combo maker
+  fee 0.03·C·p(1-p) (~0.75c at p 0.5). These are the prices that won, so we would have to quote at
+  least as tight: no edge for us at mid-based fair value. Realised outcomes: only 3 settled, too
+  few. Verdict: don't build RFQ quoting on this evidence. Script:
+  `scripts/rfq_combo_edge.py`; data `data/us/rfq/`.
+
+- **2026-12-08 · Four more variance ideas fail in the sim; only reduce-outside-band cuts sd
+  without costing mean.** Dec 7 paired vs live (140 windows): stop after the first round trip
+  -2.2c [-8.6, +3.1] (sd $0.55 to $0.40), no new risk after T-120 s -2.3c [-5.0, +0.2], a 500 ms
+  same-side cooldown -2.3c [-5.5, +0.2], and halting after two -5c fills +0.8c [-1.4, +4.1] with a
+  worse worst window. Results in `reports/brainstorm_room_v2_20261208/tests.md`.
+
+- **2026-12-08 · Pilot 57641's loss is spread across settlement outcomes, not a few jump fills.**
+  From `fills.jsonl` plus the ledger settlements (124 fills, 119 settled, -$1.70): only 1 fill
+  followed a 1 s spot move >= 3 bp; the 10 worst fills came in calm spot, had small 1 s / 5 s marks
+  and lost at settlement (40% of losing-fill dollars). Reducing and opening fills have the same 1 s
+  markout (-0.8c). Fills on quotes under 1 s old settled -5.2c a contract (46) vs +1.5c (73) for
+  older ones. Consistent with leftover inventory driving the result. Summary in
+  `reports/brainstorm_memory.md` (T3).
+
+- **2026-12-08 · Leftover inventory is ~3/4 of window variance; reduce-outside-band is a risk
+  cut, not an edge; fresh quotes, not old ones, get picked off.** On the sweep's per-window data
+  (156 windows, live config): leftover 73% of per-window P&L variance (Dec 6 78%, Dec 7 72%),
+  round trips +3.4c a window, leftover -3.5c. `reduce_outside_band` paired vs live: mean +0.7c
+  [-4.1, +5.5] (Dec 7 -0.2c [-5.2, +4.5]); sd $0.67 to $0.39 (Dec 6), $0.55 to $0.37 (Dec 7);
+  worst window better on both days; the sd cut holds without the |q| >= 4 windows. Quote age at
+  fill (sim maker fills, window-clustered): 0-1 s -1.7c at 30 s [-3.5, +0.1], 1-5 s +2.0c
+  [0.0, +3.9], so a quote-age cap would not help; placing into a moving book might be the issue.
+  `BacktestFill.arrive_ms` added for this. Found by the brainstorm rooms
+  (`reports/brainstorm_room_*`), tests run by the lead; summary in `reports/brainstorm_memory.md`.
+  Minor: the sim prices taker exits at the fallback theta 0.0695 (`backtest/sim.py:1059`), live
+  uses the market's 0.11; harmless while exits never fire.
+
+- **2026-12-08 · The moneyness band traps inventory (live A/A `20261208T224118Z-57641`, 23:00
+  window, -$1.28).** Short 2 at 0.32/0.35 with 183 s left; Up ran 0.30 to 0.94 in ~90 s. While p
+  crossed 0.30..0.70 the band blocked every quote, reducing ones included, so nothing could buy
+  the short back; the exit manager did not fire. Under test: `reduce_outside_band` (sim-only
+  switch in `backtest/sim.py`, off by default; keeps the reducing side quoting outside the band
+  with every other rule applied) in `scripts/sim_sweep_20261208.py` on the recorded Dec 6 and 7
+  windows. No live change without the sweep and a council review. Notes:
+  `docs/results/live_aa_57641_20261208.md`.
+
+- **2026-12-08 · Council on run `20261208T194235Z-37863` (Claude + agy; codex out of quota): terminal
+  inventory first, R1 is wrong for this loss.** (1) Across all 38 live BTC 5m windows with settled
+  fills, P&L is +$1.91 spread (marked to mid at the last fill) and -$1.28 inventory carried to
+  settlement, per-window sd ~$0.86: no edge or anti-edge shown yet. (2) At that sd the $3 session
+  stop ends ~38% of 2 h runs on noise alone (simulated; ~16% if per-window sd falls 40%), so A/B
+  arms may not finish until terminal inventory is cut. (3) R1 (`k_side_block`, `app.py:1890`)
+  ignores q: in 20:00 the index was above K for every fill, so it would have blocked the
+  reducing asks and ended longer. (4) Nothing capped 20:00 at long 3: `l_w_usd` 3 blocks a new bid
+  only at x*p >= 2.91 (x = 5 at p = 0.70) and `v_max_usd` 5 binds only near q = 10. The two adding
+  bids came at 128 s and 122 s left. (5) Late leaning needs code: `reservation()` takes one
+  constant `inv_gamma`, and neither `inv_gamma` nor `v_max_usd` is in `AB_KEYS` (`params.py:318`).
+  ~~Proposal (not built)~~ Built (`0b160eb`, `a14e9d6`; not yet run): from `late_inv_start_s` 180
+  the terminal-sd budget steps to `late_v_start_usd` $1.50 and falls linearly to
+  `late_v_floor_usd` $0.60 at the 60 s stop, through `blocked_sides` (never blocks a reducing
+  quote); skew `inv_gamma` x up to 4 (`late_gamma_mult`), also in exits and sim; R1 keeps a
+  reducing quote. A linear fall from `v_max_usd` 5 blocked almost nothing (it still allowed ~6
+  contracts at 120 s left), hence the start budget. `scripts/r10_late_inventory_replay.py`
+  (fills under the 60 s stop dropped from both arms): per-window sd 0.83 to 0.52, P(24 windows
+  touch -$3) ~~38%~~ 25% to 8%, mean -1.5c/window [-12, +12]; it cannot replay the skew. The 38%
+  above counted fills under 60 s that the current stop already removes. The subagent's worktree
+  was cut from `main` (missing `l_w_usd` 3 and the 60 s stop); rebased before merging.
+  Council review of the commits (Claude and agy independently, codex later): the 4x late gamma
+  also fed `exit_decision` and fired taker exits at q >= 5 that the current calibration never
+  fires (q 6, p 0.75, bid 1c under fair: exit all 6). Exits now keep the flat `inv_gamma`
+  (`032ae6d`); only quotes ramp. agy also calls the r10 grid choice overfit (36 points on 38
+  windows, pooled across `l_w_usd` 5 and trend-guard runs, Gaussian P(touch)): treat
+  (180, 1.50, 0.60) as a starting guess; the sd cut holds across start 180-240 and v_start 1.2-2.0.
+- **2026-12-08 · Council review of the late ramp (agy, codex, Claude; 3 of 3, one cross round).**
+  Agreed and built (`35e14a1`): the 60 s maker cutoff is rechecked in `_place` at send time
+  (decisions use the tick's clock, and awaited reconciles/cancels could carry a create past
+  it); NaN/inf late params rejected. Agreed, not built: values (180, $1.50, $0.60) are pilot
+  settings, not calibrated (only 4 of the 38 replay windows ran with both current limits); sim
+  lacks R1, GTD and the 180 s event (fix before an R1 A/B); `--horizon 15m` on BTC inherits the
+  ramp. Dropped after both peers objected with evidence (Claude conceded): repricing resting
+  reducing quotes on r drift. `_act` cancels before the 1.5 s requote cooldown, so fair jitter
+  would leave the reducing side unquoted; the GTD refresh already reprices about every 7 s.
+  Open: capping GTD at the cutoff (closes the limiter-wait gap and delayed cancels; short-GTD
+  venue behaviour unverified); codex wants a delayed-cancel drill at the 180 s step before live,
+  agy says the send-time check is enough. Transcript `~/.claude/council/pair-ladder-14bf0cdd/late-ramp-review.md`.
+- **2026-12-08 · Paper K9 false trip: the paper venue rounded positions to six digits.** Paper run
+  `20261208T203005Z-46299` latched K9 at 20:32:24 and sat halted 27 of 30 minutes: a fractional
+  paper fill (0.0266233 contracts, on a cancel race) put our books at 2.0166233, while
+  `PaperClient` wrote `netPositionDecimal` with `:g` ("2.01662"); the 3e-6 gap passed K9's 1e-6
+  tolerance. The K9 message printed both sides with `:g`, so it read "venue +2.01662, our books
+  +2.01662". Paper-only (the live venue sends exact decimal strings and live fills have been whole
+  contracts); fixed in the simulator (`c016a02`, `.15g`), not by loosening K9. The run's one
+  window lost $1.32 long 2 into a Down settle; the late lean never ran (halted at 156 s left). 20:00 had
+  7 round trips (10 bids, 7 asks), not 8. Transcript:
+  `~/.claude/council/pair-ladder-14bf0cdd/run37863-loss.md`.
+
+
+- **2026-12-08 · Fills are profitable short-term; leftover inventory at the stop decides each window.**
+  Run `20261208T194235Z-37863` (25 min, -$0.87): 30 s markout +2.17c [+1.09, +3.25], settlement
+  -2.26c. 20:00 made eight round trips and lost on the long 3 still held at the 60 s stop.
+  `inv_gamma = 0.02` leans quotes only ~1c at q = 3, too little to flatten before the stop; a
+  stronger or time-scaled gamma late in the window is a candidate arm after R1/R2.
+  `docs/results/live_aa_37863_20261208.md`.
+- **2026-12-08 · First A/A live run lost $4.02 in 8 min; new $3 loss stop (user rule).** Run
+  `20261208T174421Z-27707`: one window (17:45) took -$3.59. The bids kept refilling as Up slid
+  from 0.90 to 0.82 (5 fills in 40 s, long 5); BTC has no same-side fill pause (`fill_pause_s` 0,
+  alt uses 15 s), the inventory skew moved the bid ~1c at q = 5 (`inv_gamma` 0.02 times p(1 - p)
+  shrinks at the extremes), and quoting runs to 5 s before close (fills at 24 to 28 s left).
+  Candidates, not yet changed: a BTC fill pause, stronger skew near expiry, a later stop. The
+  user set a $3 loss stop: `session_stop_usd = 3` (settled P&L; cancels, no flatten) and
+  `l_w_usd` 5 to 3, so one window's worst case cannot pass it either.
+- **2026-12-08 · User decisions on round 8 plan rules.** W2-4: keep `s_e_max_bp` 0.5 and the
+  median nowcast; collect shadow composite logs, then decide on markouts. W7-7: Phase 5's net gate
+  restated as a power target (run until the window-clustered interval half-width is at most 0.3c,
+  pass if the lower bound is above 0; plan section 12). Kill criterion 8 restated the same way (upper
+  bound below 0 once the interval is tight), and `pilot_report.py` P5.net applies the new rule.
+- **2026-12-08 · ~~Don't run `pl rate-budget` on a full recorded day: it grew to 85 GB.~~ Fixed:
+  the raw scan now streams records (`_stream_raw_ws_records`); Dec 8 then ran in minutes.** It loaded
+  the whole day as a list first; with the recorder now on 4 coins x 4 horizons, Dec 8 drove it to 85 GB resident
+  and 39 GB of swap on a 24 GB Mac (killed at 32 min). Its cooldown sweep replays Dec 6 books, so it cannot answer W4-5 (ii)
+  for today's app directly; its worst-case sweep agrees with the paper check (500 ms: headroom 54 to
+  58%, no K8). Dec 8 raw stream: 52 recorder reconnects after 60 s with no frame (watch this).
+- **2026-12-08 · A 500 ms requote cooldown fits the 4 req/s budget (paper).** Paper
+  `20261208T184424Z-31156` (500 ms) vs `20261208T180604Z-30171` (1500 ms), 8 min each: peak 4 vs 4
+  requests in a second, minimum headroom 0.35 vs 0.17, deferred 1 vs 10, no K8 trips, two-sided
+  uptime 7.7% vs 5.9%. Light-load test only (~8% quoting). `pl rate-budget` is no use for this: its
+  sweep replays Dec 6 books and its Dec 8 raw scan ran over an hour. Value of 500 ms: R2 A/B.
+- **2026-12-08 · Replay: a same-side fill pause does not help BTC; a 60 s stop might.** Over 338
+  live BTC 5m maker fills (41 windows, `scripts/r9_fill_pause_stop_replay.py`), a 15 s pause
+  blocks 39% of fills, which settled no worse than the rest (gain -$0.008 per window
+  [-0.15, +0.13]). Stopping 60 s before the close blocks 12 fills (3.5%) that settled -18.5c:
+  +$0.05 per window [-0.06, +0.17], +$2.22 total on 4 windows (PLAUSIBLE). `stop_quoting_s`
+  5 to 60 for BTC; no fill pause.
 - **2026-12-08 · Round 8 vetted item by item and finished (Claude, ~17:30 UTC).** Every audit
   finding and replay verdict is mapped to code and a test in
   `docs/results/round8_implementation_20261208.md`. Built in this pass: K14 counts a position
@@ -658,6 +905,21 @@ times (all fixed).
 
 ## Operations
 
+**Background recorders (live register; update on every start, stop or crash).** Three run
+detached (parent PID 1, under `caffeinate -ims`), independent of any Claude session. Check:
+`ps -eo pid,lstart,command | grep -E "pl (us-record|stream-brti|record-signals)" | grep .venv`, and
+the newest file under each data dir should be under ~1 minute old (logs print warnings only, so
+a quiet log is normal). Stop with `kill <pid>` (SIGTERM flushes); ask the user first.
+
+| Recorder | PID | Since | Writes | Log | Used by |
+|---|---|---|---|---|---|
+| `pl us-record -v` | 19932 | Dec 8 16:54 UTC (sharded restart) | `data/us/` (raw_ws, prints, books, settled; 4.5 GB) | `data/logs/us_record_20261208T165454Z.log` | census, E2/E3, replays, side inference |
+| `pl stream-brti --nowcast-ms 20 -v` | 73669 | Dec 8 04:29 UTC | `data/index/btc-usd/` (232 MB) | `data/logs/stream_brti_20261208T0429Z.log` | live app vol seeding, K/proxy checks, E5 |
+| `pl record-signals -v` | 73671 | Dec 8 04:29 UTC | `data/signals/` (203 MB) | `data/logs/signals_20261208T0429Z.log` | E7 toxicity, trend studies |
+
+Checked 2026-12-09 13:23 UTC: all three wrote within the last minute (a network blip at 13:22 UTC caused handshake timeouts; they recovered). (The PIDs' `lstart` reads
+Dec 7 23:29 local for the last two, i.e. 04:29 UTC Dec 8.)
+
 - **2026-12-07 · Detached recorders ignore Ctrl-C (SIGINT).** Started with `nohup bash -c ... &`,
   they inherit SIGINT as ignored, and `us-record` has no SIGTERM handler, so a stop loses up to
   `flush_s` (300 s) of parsed tables; raw frames lose at most 15 s and are the source of truth.
@@ -683,6 +945,16 @@ times (all fixed).
   rows, ledger and report into `data/live_us/runs/<env>/<run>/`.
 - **2026-12-07 · The kill file stops a run cleanly** (`touch data/live_us/KILL`) and must be
   removed before the next start.
+- **2026-12-08 · Peer agents from Claude Code: the user-level `council` skill**
+  (`~/.claude/skills/council/`, script `scripts/ask_peer.py --to codex|agy|council`). The old
+  `gemini` CLI is dead ("no longer supported", moved to Antigravity); `agy` works headless
+  (`-p`, `--output-format json`, `--conversation ID` resumes). Headless agy auto-denies any tool
+  without an allow-rule and then returns an empty reply, so the skill grants `read_file(<repo>)`
+  plus read-only commands in plan mode. Checked: it found all 7 callers of `reconstruct` and
+  cited `Guard` at `risk/guard.py:59` correctly. Codex runs read-only; untested end to end
+  because the ChatGPT quota was exhausted on Dec 8 until 16:41 ET. `--tier` pins matched
+  intelligence (top = codex high, AA index 55, + agy XHigh, 54); `--cross` makes each peer
+  critique the other. Transcripts in `~/.claude/council/pair-ladder-*/`.
 
 ## Open questions
 

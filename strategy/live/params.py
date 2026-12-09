@@ -55,6 +55,26 @@ class LiveParams:
     # fair K, no ask while it is above. Our fills with the index on the wrong side of K lost
     # 1.9c more at 5 s (145 vs 170 fills, 36 windows). The K is the fair-value K (`_fair_k`).
     k_side_block: bool = False
+    # Reduce outside the band (2026-12-09; A/B arm or paper first): outside the moneyness band,
+    # with inventory held, keep quoting the side that reduces it (every other no-quote rule
+    # still applies, band widened to 0..0.5). Sim, paired by window: per-window sd 0.55 to 0.37
+    # (Dec 7) and 0.56 to 0.41 (Dec 8), mean unchanged; live trapped inventory caused all of run
+    # 57641's loss. Same rule as `backtest/sim.py` `reduce_outside_band`.
+    reduce_outside_band: bool = False
+    # Flatten at T-x (2026-12-09, user-approved; breaks maker-only on purpose): at `flatten_at_s`
+    # before the close, stop quoting the window and close any position with one taker order at
+    # the touch (the FLATTEN path: fresh reconcile, guard). Sim with reduce_outside_band, Dec 6 to
+    # 8: T-90 per-window sd $0.39 to $0.25, mean unchanged, fees ~0.5c a window. 0 = off.
+    flatten_at_s: float = 0.0
+    # Step inside a stale wide spread (2026-12-09, XRP 5m paper test): when the book's spread (our
+    # own quotes excluded) has been >= step_inside_min_spread for step_inside_age_s and the mid has
+    # moved <= step_inside_mid_c over the last 3 s, quote one tick inside on each side; pull when
+    # that stops holding or a quote has rested step_inside_life_s. Replay (Dec 6 to 8, 308 XRP 5m
+    # windows): 30 s markout +2.38c [+1.08, +3.67]. 0 = off (normal quoting).
+    step_inside_min_spread: float = 0.0
+    step_inside_age_s: float = 1.5
+    step_inside_mid_c: float = 0.01
+    step_inside_life_s: float = 10.0
     jump_pause_c: float = 0.0
     jump_window_ms: float = 300.0
     range_pause_c: float = 0.0
@@ -92,6 +112,13 @@ class LiveParams:
     # risk (7.6), scaled to $10
     d_max_usd_per_bp: float = 1.0
     v_max_usd: float = 5.0
+    # Late-window inventory ramp (council 2026-12-08): from late_inv_start_s before close to
+    # stop_quoting_s the terminal-sd budget falls linearly from late_v_start_usd (0 = v_max_usd)
+    # to late_v_floor_usd, and the inventory skew rises to inv_gamma x late_gamma_mult. 0 = off.
+    late_inv_start_s: float = 0.0
+    late_v_floor_usd: float = 0.60
+    late_v_start_usd: float = 0.0       # budget at the ramp start; 0 = v_max_usd
+    late_gamma_mult: float = 1.0
     l_w_usd: float = 5.0                # worst-case loss per window (block, and kill switch 14)
     l_d_usd: float = 15.0               # daily loss: kill switch 14 stops the day ($75 scaled)
     markout_breaker_c: float = -1.0
@@ -147,6 +174,10 @@ class LiveParams:
     # W2-11 (2026-12-08, user decision): kill switch 11 clears itself once the cash gap has stayed
     # within this many USD for `balance_lag_s`. K9 (position) stays latched. 0 disables it.
     k11_auto_release_usd: float = 0.10
+    # Stop the run once its settled window P&L reaches minus this, USD (2026-12-08, user rule for
+    # the pilot: stop at a $3 loss). Orders are cancelled; a position is left to settle, never
+    # flattened. 0: off.
+    session_stop_usd: float = 0.0
     # calendar (7.6, 7.7): maintenance, macro releases, missing next window
     calendar_tz: str = "America/New_York"
     maintenance_weekday: int = 3        # Thursday
@@ -252,8 +283,20 @@ class LiveParams:
             raise ValueError("ack_quantile and toxicity_pull_pctile must be in [0.5, 1)")
         if self.reject_latch_n < 1:
             raise ValueError("reject_latch_n must be >= 1")
+        if not math.isfinite(self.session_stop_usd) or self.session_stop_usd < 0:
+            raise ValueError(f"session_stop_usd must be >= 0, got {self.session_stop_usd}")
         if not math.isfinite(self.k11_auto_release_usd) or self.k11_auto_release_usd < 0:
             raise ValueError(f"k11_auto_release_usd must be >= 0, got {self.k11_auto_release_usd}")
+        if not math.isfinite(self.late_inv_start_s) or self.late_inv_start_s < 0:
+            raise ValueError(f"late_inv_start_s must be >= 0, got {self.late_inv_start_s}")
+        if self.late_inv_start_s > 0 and self.late_inv_start_s <= self.stop_quoting_s:
+            raise ValueError("late_inv_start_s must exceed stop_quoting_s (or be 0 for off)")
+        if not self.late_v_floor_usd > 0:
+            raise ValueError(f"late_v_floor_usd must be > 0, got {self.late_v_floor_usd}")
+        if not (math.isfinite(self.late_v_start_usd) and self.late_v_start_usd >= 0):
+            raise ValueError(f"late_v_start_usd must be >= 0, got {self.late_v_start_usd}")
+        if not (math.isfinite(self.late_gamma_mult) and self.late_gamma_mult >= 1.0):
+            raise ValueError(f"late_gamma_mult must be >= 1, got {self.late_gamma_mult}")
         datetime.fromisoformat(self.taker_rebate_end.replace("Z", "+00:00"))
         sw = (self.nowcast_shadow_weights.items() if isinstance(self.nowcast_shadow_weights, dict)
               else self.nowcast_shadow_weights)
@@ -312,4 +355,4 @@ class LiveParams:
 AB_KEYS = frozenset({"gtd_s", "gtd_refresh_s", "toxicity_pull", "toxicity_pull_pctile",
                      "exit_min_qty", "exit_buffer", "c0", "theta", "spot_cancel_first",
                      "min_requote_ms", "trend_guard_c", "k_side_block",
-                     "parallel_sides"})
+                     "parallel_sides", "reduce_outside_band"})

@@ -700,3 +700,12 @@ def test_live_app_runs_its_checks_quotes_and_books_a_fill_on_the_paper_venue(
     assert app.q.get(SLUG, 0.0) > 0
     text = "".join(p.read_text() for p in (tmp_path / "paper").glob("events_*.jsonl"))
     assert '"paper_queue"' in text and '"paper_fill"' in text
+
+
+def test_fractional_quantities_keep_full_precision():
+    """A fractional paper fill must reach the app exactly: `:g` cut the position to six
+    significant digits and latched K9 on a 3e-6 gap (paper run 20261208T203005Z-46299)."""
+    assert paper_mod._dec(2.0166233) == "2.0166233"
+    assert paper_mod._dec(5.0) == "5" and paper_mod._dec(-1.0) == "-1"
+    q = 1.99 + 0.0266233
+    assert abs(float(paper_mod._dec(q)) - q) < 1e-12

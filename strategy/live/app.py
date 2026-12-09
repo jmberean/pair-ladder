@@ -79,6 +79,7 @@ from strategy.live.portfolio import (
 )
 from strategy.live.quoter import (
     Want,
+    gamma_eff,
     half_spread,
     keep_resting,
     no_quote_reason,
@@ -334,8 +335,11 @@ class LiveApp:
         # Dashboard WIND DOWN: finish what is open, hold a position to settlement, then stop by
         # itself. No new quotes and no taker order while it is set (`_decide`, `_tick`).
         self.wind_down = False
+        self._wd_flattened: set[str] = set()
+        self._si: dict[str, dict] = {}
         self.cancel_request = False
         self.stop_request = False
+        self.session_pnl = 0.0                   # settled window P&L this run (session stop)
         # Operator flatten (dashboard FLATTEN; `--flatten-on-stop` at an orderly stop): one
         # taker order at the touch closes the window's position, then quoting stays paused.
         self.flatten_request = False
@@ -1281,6 +1285,18 @@ class LiveApp:
                                   f"(tolerance {c.tol:.2f})")
         self._k11_auto_release(now, c)
 
+    def _session_stop_check(self, pnl: float) -> None:
+        """Add a settled window's P&L to the run's total and stop the run once it reaches minus
+        `session_stop_usd` (2026-12-08). Not an orderly stop: orders are cancelled and any position
+        settles, with no flatten."""
+        self.session_pnl += pnl
+        lim = self.base_p.session_stop_usd
+        if lim > 0 and self.session_pnl <= -lim + 1e-9 and not self.stop_request:
+            self.exit_reason = self.exit_reason or (
+                f"session loss stop: settled P&L {self.session_pnl:+.2f} USD, limit -{lim:g}")
+            self.stop_request = True
+            self.log("session_stop", pnl=round(self.session_pnl, 4), limit=lim)
+
     def _k11_auto_release(self, now: float, c: CashCheck) -> None:
         """Kill switch 11 clears itself once the cash gap has stayed within `k11_auto_release_usd`
         for `balance_lag_s` (W2-11, 2026-12-08, user decision). Latched cent-level gaps cost 6.7%
@@ -1558,6 +1574,7 @@ class LiveApp:
             n = len(fills)
             res = {"slug": slug, "up_won": row["up_won"], "fills": n, "pnl": round(pnl, 4)}
             self.results.append(res)
+            self._session_stop_check(pnl)
             self.log("window_result", **res)
             for sf in self.shadow.settle(slug, row["up_won"]):
                 self._write_mark("shadow", sf["sid"], "settle", sf["marks"]["settle"], up,
@@ -1775,9 +1792,13 @@ class LiveApp:
         p = self.p
         if self.manual_pause:
             return Decision(reason="paused by operator")
-        # WIND DOWN quotes nothing, in this window or the next: `_act` cancels what rests
-        if self.wind_down:
+        # WIND DOWN opens nothing new (user, 2026-12-09): flat, or in a later window, it quotes
+        # nothing and `_act` cancels what rests; with a position in this window it keeps only the
+        # quote that reduces it, under every normal no-quote rule, risk check and the guard.
+        if self.wind_down and abs(self.q.get(w.slug, 0.0)) < 1e-9:
             return Decision(reason="winding down")
+        if p.flatten_at_s > 0 and w.end - now <= p.flatten_at_s:
+            return Decision(reason=f"flatten zone: no quotes in the last {p.flatten_at_s:g} s")
         if self.rule_monitor.is_paused(self._product):
             st = self.rule_monitor.state(self._product)
             ev = st.pending_event if st is not None else None
@@ -1840,26 +1861,38 @@ class LiveApp:
             h *= p.ack_widen_factor
         q = self.q.get(w.slug, 0.0)
         own = self._own(w.slug)
-        ext = self._exit(q, fv_base.p, h, book, own, now)
+        left = w.end - now
+        ext = self._exit(q, fv_base.p, h, book, own, now, left)
         reason = no_quote_reason(p, now=now, start=w.start, end=w.end, p_fair=fv.p, mid=book.mid,
                                  delta_c_per_bp=fv.delta_c_per_bp, sigma_bp=sigma_bp, h=h,
                                  nowcast_ok=nowcast_ok,
                                  resting=any(o.slug == w.slug and not o.exit and not o.ghost
                                              and o.cancel_acked is None
                                              for o in self.orders.values()))
-        r_now = reservation(fv.p, q, h, p.q_max, p.inv_gamma)
+        reduce_only = False
+        if reason == "outside moneyness band" and p.reduce_outside_band and abs(q) > 1e-9:
+            reason = no_quote_reason(replace(p, min_abs_moneyness=0.0, max_abs_moneyness=0.5),
+                                     now=now, start=w.start, end=w.end, p_fair=fv.p,
+                                     mid=book.mid, delta_c_per_bp=fv.delta_c_per_bp,
+                                     sigma_bp=sigma_bp, h=h, nowcast_ok=nowcast_ok, resting=False)
+            reduce_only = reason is None
+        r_now = reservation(fv.p, q, h, p.q_max, gamma_eff(p, left))
         if reason:
             return Decision(reason=reason, fair=fv, h=h, r=r_now, exit=ext)
         if tox_why := self.tox.reason(now, self._spot_move(now, 1.0)):
             return Decision(reason=tox_why, fair=fv, h=h, r=r_now, exit=ext)
-        wants, r = target_quotes(p, fv.p, h, q, book, own, w.tick)
+        wants, r = target_quotes(p, fv.p, h, q, book, own, w.tick, left_s=left)
+        if p.step_inside_min_spread > 0:
+            wants = self._step_inside_wants(w, book, own, q, now)
+        if reduce_only:   # outside the band: only the side that brings q toward 0
+            wants = [x for x in wants if (x.side == "ask") == (q > 0)]
         if self.conv not in ("yes", "no"):   # short intents need the verified convention
             wants = [x for x in wants if not ((x.side == "ask" and q <= 0)
                                               or (x.side == "bid" and q < 0))]
         rb = sum(own["bid"].values())
         ra = sum(own["ask"].values())
         blocked = self.risk.blocked_sides(q, fv.p, fv.delta_c_per_bp, resting_bid=rb,
-                                          resting_ask=ra, size=p.size)
+                                          resting_ask=ra, size=p.size, left_s=left)
         wants = [x for x in wants if x.side not in blocked]
         if p.fill_pause_s > 0:
             for side in ("bid", "ask"):
@@ -1873,13 +1906,63 @@ class LiveApp:
                 blocked[side_blocked] = f"against a {tr * 100:+.1f}c {p.trend_window_s:.0f} s trend"
                 wants = [x for x in wants if x.side not in blocked]
         reasons = [f"{side} blocked: {reason}" for side, reason in blocked.items()]
+        if reduce_only:
+            reasons.append("outside moneyness band: reduce only")
         if p.k_side_block and i_hat != k:
             side = "bid" if i_hat < k else "ask"
-            wants = [want for want in wants if want.side != side]
-            reasons.append(f"k-side block: {side}")
+            reduces = (side == "ask" and q > 1e-9) or (side == "bid" and q < -1e-9)
+            if reduces:
+                reasons.append(f"k-side block: {side} (kept: reduces q)")
+            else:
+                wants = [want for want in wants if want.side != side]
+                reasons.append(f"k-side block: {side}")
+        if self.wind_down:   # only the side that brings q toward 0, never past it
+            wants = [x for x in wants
+                     if (x.side == "ask") == (q > 0) and x.qty <= abs(q) + 1e-9]
+            reasons.append("winding down: reduce only")
         why = "; ".join(reasons) or None
         return Decision(wants=wants, exit=ext, reason=why, fair=fv, h=h, r=r,
                         throttle=self.switches.active(K8_THROTTLE))
+
+    def _step_inside_wants(self, w: Window, book, own, q: float, now: float) -> list[Want]:
+        """One tick inside a spread that has stayed >= step_inside_min_spread for
+        step_inside_age_s with a still mid; nothing otherwise (so resting quotes are pulled)."""
+        p = self.p
+        st = self._si.setdefault(w.slug, {"wide_since": None, "mids": [], "posted": {}})
+        bb = book.best_excluding("bid", own.get("bid", {}))
+        ba = book.best_excluding("ask", own.get("ask", {}))
+        if bb is None or ba is None:
+            st["wide_since"] = None
+            return []
+        mid = (bb + ba) / 2
+        st["mids"] = [(t, m) for t, m in st["mids"] if now - t <= 3.0] + [(now, mid)]
+        if ba - bb >= p.step_inside_min_spread - 1e-9:
+            st["wide_since"] = st["wide_since"] or now
+        else:
+            st["wide_since"] = None
+            st["posted"].clear()
+            return []
+        mids = [m for _, m in st["mids"]]
+        if (now - st["wide_since"] < p.step_inside_age_s
+                or max(mids) - min(mids) > p.step_inside_mid_c + 1e-9):
+            return []
+        out = []
+        for side, px in (("bid", round(bb + w.tick, 2)), ("ask", round(ba - w.tick, 2))):
+            if not (0.01 <= px <= 0.99):
+                continue
+            if side == "bid" and q + p.size > p.q_max + 1e-9:
+                continue
+            if side == "ask" and q - p.size < -p.q_max - 1e-9:
+                continue
+            prev = st["posted"].get(side)
+            if prev is None or prev[0] != px:
+                st["posted"][side] = (px, now)
+            elif now - prev[1] > p.step_inside_life_s:
+                continue                       # rested its life at this price: pull it
+            out.append(Want(side, px, p.size))
+        if len(out) == 2 and out[0].price >= out[1].price:
+            return []
+        return out
 
     def _trend(self, slug: str, book, window_s: float) -> float | None:
         """Venue mid change over the last `window_s` (Up price, signed), from book frames as they
@@ -1927,7 +2010,8 @@ class LiveApp:
             return f"venue jump pause ({until - now:.0f} s)"
         return None
 
-    def _exit(self, q: float, p_fair: float, h: float, book, own: dict, now: float) -> Exit | None:
+    def _exit(self, q: float, p_fair: float, h: float, book, own: dict, now: float,
+              left: float | None = None) -> Exit | None:
         """Exit decision with the stale-book guard: the book's age is measured against the
         time of the spot nowcast the fair value uses."""
         p = self.p
@@ -1939,7 +2023,11 @@ class LiveApp:
             q, p_fair, h, p.q_max, book.best_excluding("bid", own["bid"]),
             book.best_excluding("ask", own["ask"]), self._taker_theta(), p.taker_rebate,
             buffer=p.exit_buffer, min_qty=p.exit_min_qty, fee_unrebated=p.exit_fee_unrebated,
-            book_age_s=age, max_book_age_s=p.exit_book_max_age_s, gamma=p.inv_gamma)
+            book_age_s=age, max_book_age_s=p.exit_book_max_age_s,
+            # Flat inv_gamma, not the late ramp: the 4x late gamma made exit_decision fire taker
+            # exits at q >= 5 that the exit_min_qty / exit_buffer calibration never fires
+            # (council review of 0b160eb, Claude + agy, 2026-12-08). `left` is kept for later.
+            gamma=p.inv_gamma)
 
     def _own(self, slug: str) -> dict[str, dict[float, float]]:
         own: dict[str, dict[float, float]] = {"bid": {}, "ask": {}}
@@ -2073,6 +2161,14 @@ class LiveApp:
             return
         q = self.q.get(w.slug, 0.0)
         now = time.time()
+        # The maker cutoff is checked again at send time: the decision's clock is from the start
+        # of the tick, and awaited reconciles and cancels can carry it past the cutoff (council
+        # review, 2026-12-08). Risk exits are not makers and may still go.
+        if not exit and w.end - now < self.p.stop_quoting_s:
+            self.stats["cutoff_skips"] = self.stats.get("cutoff_skips", 0) + 1
+            self.log("order_skipped", side=want.side, price=want.price,
+                     why=f"past the maker cutoff ({w.end - now:.2f} s left)")
+            return
         good_till = now + self.p.gtd_s if self.gtd_on else None
         try:
             req = order_request(Quote(w.slug, want.side, want.price, want.qty), q, self.conv,
@@ -2493,6 +2589,22 @@ class LiveApp:
         if self.flatten_request:
             self.flatten_request = False
             await self._stage("flatten", self._flatten, w, "operator (dashboard)")
+        if (self.p.flatten_at_s > 0 and abs(self.q.get(w.slug, 0.0)) > 1e-9
+                and w.end - now <= self.p.flatten_at_s and w.slug not in self._wd_flattened):
+            # Flatten at T-x (user-approved Dec 9): close what's open, then keep running. `_flatten`
+            # pauses quoting; the operator's own pause state is restored afterwards.
+            self._wd_flattened.add(w.slug)
+            was_paused = self.manual_pause
+            await self._stage("flatten", self._flatten, w, f"flatten at T-{self.p.flatten_at_s:g}")
+            self.manual_pause = was_paused
+        if (self.wind_down and abs(self.q.get(w.slug, 0.0)) > 1e-9
+                and w.end - now <= self.p.stop_quoting_s and w.slug not in self._wd_flattened):
+            # Wind-down never holds to settlement by choice (user, 2026-12-09): reducing quotes had
+            # until the stop; what is still open is closed like FLATTEN (one taker order at the
+            # touch, after a fresh reconcile). If the flatten refuses (no touch, a halt), the
+            # position settles and the wind-down waits for it, as before.
+            self._wd_flattened.add(w.slug)
+            await self._stage("flatten", self._flatten, w, "wind-down: still open at the stop")
         if self.wind_down and recon_ok and self._wind_down_wait() is None:
             # Nothing open, nothing held in this window, nothing awaiting settlement: stop the way
             # STOP does (the loop breaks on stop_request). Nothing is left to flatten, and

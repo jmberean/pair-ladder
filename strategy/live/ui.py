@@ -5,7 +5,8 @@ GET  /api/state         the app's snapshot, JSON, plus `rule_change` (the pendin
 POST /api/stop          stop: cancel every order and end the run
 POST /api/pause         stop quoting (resting quotes are cancelled), keep running
 POST /api/resume        quote again; also cancels a wind-down
-POST /api/wind-down     finish what is open, hold any position to settlement, then stop by itself
+POST /api/wind-down     open nothing new; reduce an open position with maker quotes, close any
+                        rest with one taker order at the window's stop, then stop by itself
                         with no taker order (quoting stops at once; the app's own check decides
                         when it stops). Its status is in the state snapshot (wind_down_status)
 POST /api/cancel        cancel all resting orders now

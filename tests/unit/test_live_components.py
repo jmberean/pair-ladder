@@ -15,7 +15,15 @@ from strategy.live.exits import exit_decision
 from strategy.live.fair import blend, fair
 from strategy.live.index_feed import HAR5_300S_FIT, IndexFeed
 from strategy.live.params import LiveParams
-from strategy.live.quoter import half_spread, keep_resting, no_quote_reason, target_quotes
+from strategy.live.quoter import (
+    gamma_eff,
+    half_spread,
+    keep_resting,
+    late_ramp,
+    no_quote_reason,
+    target_quotes,
+    v_max_eff,
+)
 from strategy.live.risk import Risk, Switch, Switches
 from venues.pm_us.books import Book
 
@@ -440,3 +448,101 @@ def test_inventory_risk_uses_gamma_p_one_minus_p():
     assert exit_decision(5.0, 0.70, 0.054, 10.0, 0.69, 0.71, 0.0695, 0.70, **kw) is not None
     assert exit_decision(5.0, 0.70, 0.054, 10.0, 0.69, 0.71, 0.0695, 0.70, gamma=0.02,
                          **kw) is None
+
+
+# ---- late inventory ramp (council 2026-12-08) -------------------------------------------------
+PL = LiveParams(inv_gamma=0.02, stop_quoting_s=5.0, late_inv_start_s=180.0,
+                late_v_floor_usd=0.60, late_gamma_mult=4.0)
+
+
+def test_late_ramp_edges():
+    assert late_ramp(P, 10.0) == 0.0                         # off by default
+    assert late_ramp(PL, None) == 0.0
+    assert late_ramp(PL, 300.0) == 0.0 and late_ramp(PL, 180.0) == 0.0
+    assert late_ramp(PL, 92.5) == pytest.approx(0.5)         # midway between 180 and 5
+    assert late_ramp(PL, 5.0) == 1.0 and late_ramp(PL, 1.0) == 1.0
+
+
+def test_gamma_and_v_max_eff_values():
+    assert gamma_eff(PL, 300.0) == pytest.approx(0.02)
+    assert gamma_eff(PL, None) == pytest.approx(0.02)
+    assert gamma_eff(PL, 92.5) == pytest.approx(0.02 * 2.5)
+    assert gamma_eff(PL, 5.0) == pytest.approx(0.08)
+    assert v_max_eff(PL, 300.0) == pytest.approx(5.0)
+    assert v_max_eff(PL, 92.5) == pytest.approx(5.0 - 0.5 * 4.4)
+    assert v_max_eff(PL, 5.0) == pytest.approx(0.60)
+    assert v_max_eff(P, 5.0) == P.v_max_usd
+    # a floor above the budget never raises it
+    assert v_max_eff(LiveParams(v_max_usd=0.5, late_inv_start_s=100.0, late_v_floor_usd=0.9),
+                     5.0) == 0.5
+
+
+def test_blocked_sides_late_terminal_sd():
+    r = Risk(PL)
+    # p 0.70: x = 2 gives sd 0.917 over 0.60 x 0.97; x = 1 gives 0.458
+    out = r.blocked_sides(1.0, 0.70, 1.0, size=1.0, left_s=5.0)
+    assert set(out) == {"bid"} and "late terminal sd" in out["bid"]
+    assert r.blocked_sides(0.0, 0.70, 1.0, size=1.0, left_s=5.0) == {}
+    # the reducing ask at q = 2 is never blocked
+    assert "ask" not in r.blocked_sides(2.0, 0.70, 1.0, size=1.0, left_s=5.0)
+    # no left_s, or early in the window: today's result
+    assert r.blocked_sides(1.0, 0.70, 1.0, size=1.0) == {}
+    assert r.blocked_sides(1.0, 0.70, 1.0, size=1.0, left_s=300.0) == {}
+    assert r.blocked_sides(11.0, 0.50, 1.0, size=1.0, left_s=300.0) == \
+        Risk(P).blocked_sides(11.0, 0.50, 1.0, size=1.0)
+    # the plain budget binding keeps the old reason text, even late
+    assert "late" not in Risk(PL).blocked_sides(11.0, 0.50, 1.0, size=1.0, left_s=5.0)["bid"]
+
+
+def test_target_quotes_lower_late_when_long():
+    b = book([(0.50, 300)], [(0.60, 300)])
+    early, r_e = target_quotes(PL, 0.55, 0.01, 3.0, b, {}, 0.01, left_s=300.0)
+    late, r_l = target_quotes(PL, 0.55, 0.01, 3.0, b, {}, 0.01, left_s=5.0)
+    assert r_l < r_e
+    assert r_e == pytest.approx(0.55 - 0.02 * 3 * 0.55 * 0.45)
+    assert r_l == pytest.approx(0.55 - 0.08 * 3 * 0.55 * 0.45)
+    ask_e = {w.side: w.price for w in early}["ask"]
+    ask_l = {w.side: w.price for w in late}["ask"]
+    assert ask_l <= ask_e
+    # ramp off: identical to left_s None
+    assert target_quotes(P, 0.55, 0.01, 3.0, b, {}, 0.01, left_s=5.0) == \
+        target_quotes(P, 0.55, 0.01, 3.0, b, {}, 0.01)
+
+
+def test_late_params_validation():
+    with pytest.raises(ValueError, match="late_inv_start_s"):
+        LiveParams(late_inv_start_s=-1.0)
+    with pytest.raises(ValueError, match="late_inv_start_s"):
+        LiveParams(late_inv_start_s=5.0, stop_quoting_s=5.0)
+    with pytest.raises(ValueError, match="late_v_floor_usd"):
+        LiveParams(late_v_floor_usd=0.0)
+    with pytest.raises(ValueError, match="late_gamma_mult"):
+        LiveParams(late_gamma_mult=0.5)
+    LiveParams(late_inv_start_s=180.0)
+
+
+PLS = LiveParams(inv_gamma=0.02, stop_quoting_s=60.0, late_inv_start_s=180.0,
+                 late_v_start_usd=1.5, late_v_floor_usd=0.60, late_gamma_mult=4.0)
+
+
+def test_v_max_eff_starts_from_late_v_start():
+    assert v_max_eff(PLS, 300.0) == pytest.approx(5.0)        # before the ramp: v_max_usd
+    assert v_max_eff(PLS, 180.0) == pytest.approx(1.5)        # steps to the start budget
+    assert v_max_eff(PLS, 120.0) == pytest.approx(1.05)       # halfway to the floor
+    assert v_max_eff(PLS, 60.0) == pytest.approx(0.60)
+    assert v_max_eff(PLS, None) == pytest.approx(5.0)
+    # a start budget above v_max_usd never raises it
+    assert v_max_eff(LiveParams(v_max_usd=1.0, stop_quoting_s=60.0, late_inv_start_s=180.0,
+                                late_v_start_usd=3.0), 180.0) == pytest.approx(1.0)
+    with pytest.raises(ValueError, match="late_v_start_usd"):
+        LiveParams(late_v_start_usd=-1.0)
+
+
+def test_late_budget_on_the_2000_window_bids():
+    """Run 37863, 20:00: the adding bids at 128 s (q 1 -> 2, p ~0.69) and 122 s (q 2 -> 3,
+    p ~0.65). With the config ramp the first is allowed and the second blocked."""
+    r = Risk(PLS)
+    assert "bid" not in r.blocked_sides(1.0, 0.69, 1.0, size=1.0, left_s=128.0)
+    out = r.blocked_sides(2.0, 0.65, 1.0, size=1.0, left_s=122.0)
+    assert "late terminal sd" in out["bid"]
+    assert "ask" not in r.blocked_sides(3.0, 0.65, 1.0, size=1.0, left_s=122.0)

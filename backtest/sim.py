@@ -127,6 +127,27 @@ class BacktestConfig:
     naive_max_abs_moneyness: float = 0.30
     naive_min_seconds_left: float = 15.0
     naive_instant_cancel: bool = False
+    # Experiment (Dec 8 live 23:00 window, not in live code): outside the moneyness band, keep
+    # quoting the side that reduces inventory, with every other no-quote rule still applied.
+    reduce_outside_band: bool = False
+    # Room v2b C1: the band exception only while the position is on the losing side of fair
+    # (q > 0 and p < 0.5, or q < 0 and p > 0.5). Needs reduce_outside_band.
+    reduce_outside_band_losing_only: bool = False
+    # Room v2b C5: inside the last `stop_quoting_s`, keep quoting only the reducing side until
+    # `reduce_to_close_stop_s` before the close (every other rule still applies).
+    reduce_to_close: bool = False
+    reduce_to_close_stop_s: float = 5.0
+    # Room v2c C1: in the last `late_open_gate_s`, no quote that adds to a position already on
+    # the losing side of fair (q > 0 and p < 0.5, or q < 0 and p > 0.5). 0 = off.
+    late_open_gate_s: float = 0.0
+    # Rule-compliant "resting exit": inside the band, with inventory held, the reducing quote rests
+    # `reduce_wider_c` further from the reservation price (ask up, bid down). Outside the band
+    # (reduce_outside_band) it is left at the normal price. 0 = off.
+    reduce_wider_c: float = 0.0
+    # Flatten at T-x: at `flatten_at_s` before the close, cancel everything, stop quoting for the
+    # rest of the window, and close any position with one taker order that walks the book (forced
+    # exit, order latency and the taker fee as `api_taker_theta`/`taker_rebate`). 0 = off.
+    flatten_at_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -143,6 +164,7 @@ class BacktestFill:
     in_cancel_race: bool = False
     trade_through: bool = False
     queue_at_place: float = 0.0
+    arrive_ms: int = 0          # when the filled quote reached the book (0 for exits)
 
 
 @dataclass(frozen=True)
@@ -579,6 +601,7 @@ def simulate_window(
             window_start + p.min_seconds_after_open,
             window_end - p.late_zone_s,
             window_end - p.stop_quoting_s,
+            window_end - cfg.flatten_at_s if cfg.flatten_at_s > 0 else window_end,
             window_end,
         ):
             b_ms = int(round(b_s * 1000))
@@ -859,7 +882,7 @@ def simulate_window(
                 fee_unrebated=p.exit_fee_unrebated,
                 book_age_s=book_age,
                 max_book_age_s=p.exit_book_max_age_s,
-                gamma=p.inv_gamma,
+                gamma=p.inv_gamma,                 # flat, as live `_exit` (council 2026-12-08)
             )
 
         if ext is not None and (active_exit is None or active_exit.done):
@@ -881,12 +904,48 @@ def simulate_window(
             resting=any(o.state != "closed" and o.cancel_sent_ms is None
                         for o in orders.values()),
         )
+        reduce_only = False
+        losing = (inventory > 0 and fv.p < 0.5) or (inventory < 0 and fv.p > 0.5)
+        if (reason == "last seconds" and cfg.reduce_to_close and abs(inventory) > 1e-9):
+            reason = no_quote_reason(
+                replace(p, stop_quoting_s=cfg.reduce_to_close_stop_s, late_zone_s=0.0),
+                now=now, start=float(window_start), end=float(window_end), p_fair=fv.p,
+                mid=seen_book.mid, delta_c_per_bp=fv.delta_c_per_bp, sigma_bp=sigma_bp, h=h,
+                nowcast_ok=nowcast_ok, resting=False,
+            )
+            reduce_only = reason is None
+        if (reason == "outside moneyness band"
+                and (cfg.reduce_outside_band or p.reduce_outside_band)
+                and abs(inventory) > 1e-9
+                and (losing or not cfg.reduce_outside_band_losing_only)):
+            reason = no_quote_reason(
+                replace(p, min_abs_moneyness=0.0, max_abs_moneyness=0.5),
+                now=now, start=float(window_start), end=float(window_end), p_fair=fv.p,
+                mid=seen_book.mid, delta_c_per_bp=fv.delta_c_per_bp, sigma_bp=sigma_bp, h=h,
+                nowcast_ok=nowcast_ok, resting=False,
+            )
+            reduce_only = reason is None
         if reason is not None:
             advance_accounting(t_ms, reason)
             cancel_all(t_ms)
             return
 
-        wants, r = target_quotes(p, fv.p, h, inventory, seen_book, empty_own, cfg.tick)
+        wants, r = target_quotes(p, fv.p, h, inventory, seen_book, empty_own, cfg.tick,
+                                 left_s=float(window_end) - now)
+        if reduce_only:
+            wants = [w for w in wants if (w.side == "ask") == (inventory > 0)]
+        elif cfg.reduce_wider_c > 0 and abs(inventory) > 1e-9:
+            x = cfg.reduce_wider_c / 100
+            def wider(w):
+                if w.side == "ask" and inventory > 0:
+                    return replace(w, price=min(0.99, round(w.price + x, 2)))
+                if w.side == "bid" and inventory < 0:
+                    return replace(w, price=max(0.01, round(w.price - x, 2)))
+                return w
+            wants = [wider(w) for w in wants]
+        if (cfg.late_open_gate_s > 0 and float(window_end) - now < cfg.late_open_gate_s
+                and losing):
+            wants = [w for w in wants if (w.side == "ask") == (inventory > 0)]
         if cfg.use_risk_manager:
             # Resting quantities as app.py `_own` sums them: every order we still have up,
             # pending or not yet cancel-acked.
@@ -895,6 +954,7 @@ def simulate_window(
             blocked = risk_mgr.blocked_sides(
                 inventory, fv.p, fv.delta_c_per_bp,
                 resting_bid=rest_bid, resting_ask=rest_ask, size=p.size,
+                left_s=float(window_end) - now,
             )
             wants = [w for w in wants if w.side not in blocked]
         else:
@@ -933,7 +993,23 @@ def simulate_window(
             if not side_orders(side):
                 send_order(want, t_ms, fv.p)
 
+    flat_done = [False]
+
     def evaluate(t_ms: int, *, book_refreshed: bool = False) -> None:
+        if (cfg.flatten_at_s > 0 and cfg.strategy_mode != "naive_touch"
+                and t_ms >= end_ms - int(cfg.flatten_at_s * 1000)):
+            if not flat_done[0] and abs(inventory) > 1e-9 and seen_book is not None:
+                side = "ask" if inventory > 0 else "bid"
+                px = seen_book.bid if side == "ask" else seen_book.ask
+                if px is not None:
+                    flat_done[0] = True
+                    advance_accounting(t_ms, "flatten at T-x")
+                    send_exit(Exit(side=side, qty=abs(inventory), price=float(px),
+                                   reason="forced flatten at T-x"), t_ms)
+                    return
+            advance_accounting(t_ms, "flattened: no quotes")
+            cancel_all(t_ms)
+            return
         if cfg.strategy_mode == "naive_touch":
             _eval_naive_touch(t_ms)
         else:
@@ -1107,6 +1183,7 @@ def simulate_window(
                             in_cancel_race=in_race,
                             trade_through=through,
                             queue_at_place=o.initial_queue,
+                            arrive_ms=o.arrive_ms,
                         )
                     )
                     if cfg.use_risk_manager and cfg.strategy_mode == "plan":
