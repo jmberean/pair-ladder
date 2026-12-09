@@ -342,6 +342,9 @@ times (all fixed).
   stop on marked P&L with a taker close (`stop_loss_c`, sim only) at 10/15/20/30c: -1.6/-2.2/-0.9/-2.4c on
   Dec 7, win share no better: adverse moves come back enough that cutting them books the loss. Dead.
   `scripts/loss_anatomy_20261209.py`, `reports/loss_anatomy_20261209.txt`.
+  No averaging down (room losssize C1, `add_gate_loss_c` 2 to 20c, sim): +0.1 to -0.2c, rarely binds. The
+  knobs we have move win share, not the mean; the remaining lever for the mean is the model-weight signal
+  (live A/B, Dec 9 fast-feed replay tonight).
 
 - **2026-12-09 · Around lock 1c + ramp 8c the sim is flat; the live setting stays.** Wave 6 (283 windows,
   paired vs old live): ramp 10 +0.59c win 63.5%, ramp 12 +0.05c 60.5%, + q_max 1 +0.72c 60.5% (odd 4.7%),

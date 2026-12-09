@@ -53,7 +53,7 @@ FORBIDDEN = re.compile(r"(loss|_usd$|kill|guard|halt|limit|max_open|stop_usd|ses
 CONFIG_OK = {"reduce_outside_band", "reduce_outside_band_losing_only", "reduce_to_close",
              "reduce_to_close_stop_s", "late_open_gate_s", "reduce_wider_c", "close_inside_c",
              "close_ramp_c", "min_spread_c", "flatten_at_s", "lock_win_c", "lock_flat_after_s",
-             "spot_cancel_first", "use_exit_manager", "lock_mark", "stop_loss_c"}
+             "spot_cancel_first", "use_exit_manager", "lock_mark", "stop_loss_c", "add_gate_loss_c"}
 
 
 def confirm_days() -> list[str]:

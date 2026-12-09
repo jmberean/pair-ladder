@@ -173,6 +173,10 @@ class BacktestConfig:
     # touch it would close at, less the taker fee, is down `stop_loss_c` cents or more, close the
     # position with one taker order (a risk exit) and quote nothing more in the window. 0 = off.
     stop_loss_c: float = 0.0
+    # No averaging down (room losssize C1): while holding and the window's marked P&L (cash plus the
+    # position at the touch it would close at, less the taker fee) is down `add_gate_loss_c` cents
+    # or more, quote only the side that reduces the position. 0 = off.
+    add_gate_loss_c: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -990,6 +994,14 @@ def simulate_window(
                     return replace(w, price=round(min(w.price + x, cap, 0.99), 2))
                 return w
             wants = [inside(w) for w in wants]
+        if cfg.add_gate_loss_c > 0 and abs(inventory) > 1e-9 and sim_fills:
+            px = seen_book.bid if inventory > 0 else seen_book.ask
+            if px is not None:
+                cash = sum((-1 if f.maker_buys_up else 1) * f.price * f.qty - f.fee_usd
+                           for f in sim_fills)
+                fee = _taker_fee_net(p.api_taker_theta, p.taker_rebate, abs(inventory), px)
+                if (cash + inventory * px - fee) * 100 <= -cfg.add_gate_loss_c + 1e-9:
+                    wants = [w for w in wants if (w.side == "ask") == (inventory > 0)]
         if cfg.lock_mark and cfg.lock_win_c > 0 and abs(inventory) > 1e-9 and sim_fills:
             px = seen_book.bid if inventory > 0 else seen_book.ask
             if px is not None:
