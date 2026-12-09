@@ -25,6 +25,15 @@ corrections, and cash adjustments (a cash row of kind adjustment counts as P&L).
 
     total = realized + unrealized
 
+When the ledger holds a venue balance row, P&L is anchored on the venue instead (2026-12-09):
+
+    total    = balance - first venue balance in the ledger - net deposits after that row
+    realized = total - unrealized
+
+The ledger's own cash sum drifts from the venue by every fee or netting the app booked wrong (a
+flatten that filled as maker was booked with a taker fee), so it is kept as `ledger_realized`,
+and `ledger_gap` = venue total - ledger total shows the drift.
+
 Why this is the P&L: a buy's cash stays in `realized` as a negative, and the contracts it bought
 come back in `unrealized` at their mid. A settled window is in `realized` at its payout and has
 no open position. The ledger's cash is deposits + realized, so balance - deposits = total.
@@ -118,10 +127,20 @@ def portfolio(cash: float | None, positions: Mapping[str, float],
         "positions": marks,
         "stale": stale,
         "realized": None, "total": None, "fills": None, "since": None,
+        "ledger_realized": None, "ledger_gap": None,
     }
     if ledger is not None:
+        ledger_total = ledger["realized"] + unrealized
+        out["ledger_realized"] = ledger["realized"]
         out["realized"] = ledger["realized"]
-        out["total"] = round(ledger["realized"] + unrealized, 6)
+        out["total"] = round(ledger_total, 6)
+        first = ledger.get("first_balance")
+        if cash is not None and first is not None:
+            moved = ledger.get("capital_after_first_balance", 0.0)
+            total = float(cash) + unrealized - first - moved
+            out["total"] = round(total, 6)
+            out["realized"] = round(total - unrealized, 6)
+            out["ledger_gap"] = round(total - ledger_total, 6)
         out["fills"] = ledger["fills"]
         out["since"] = ledger["since"]
     return out
@@ -134,6 +153,12 @@ def ledger_pnl(rows: Iterable[Mapping[str, Any]], *, tz: str = DISPLAY_TZ) -> di
     first row (`first_ts` its epoch seconds), or None for an empty ledger. `capital` is the
     net deposits and withdrawals that realized leaves out."""
     rows = list(rows)
+    first_i = next((i for i, r in enumerate(rows)
+                    if r.get("type") == "balance" and r.get("balance_usd") is not None), None)
+    first_balance = None if first_i is None else Decimal(str(rows[first_i]["balance_usd"]))
+    capital_after = sum((Decimal(str(r["cash_usd"])) for r in rows[(first_i or 0) + 1:]
+                         if r.get("type") == "cash" and r.get("kind") in CAPITAL_KINDS
+                         and "cash_usd" in r), ZERO)
     busted = {r["venue_fill_id"] for r in rows if r.get("type") == "bust"}
     realized = ZERO
     capital = ZERO
@@ -155,7 +180,9 @@ def ledger_pnl(rows: Iterable[Mapping[str, Any]], *, tz: str = DISPLAY_TZ) -> di
         since = datetime.fromtimestamp(float(first_ts), ZoneInfo(tz)).date().isoformat()
     return {"realized": round(float(realized), 6), "capital": round(float(capital), 6),
             "fills": fills, "first_ts": None if first_ts is None else float(first_ts),
-            "since": since}
+            "since": since,
+            "first_balance": None if first_balance is None else round(float(first_balance), 6),
+            "capital_after_first_balance": round(float(capital_after), 6)}
 
 
 class PnlCache:

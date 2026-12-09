@@ -94,6 +94,9 @@ class LiveParams:
     # second Kalman nowcaster runs on it and its s_e and residual go into decision rows; quoting
     # keeps the median. Empty: off.
     nowcast_shadow_weights: tuple[tuple[str, float], ...] = ()
+    # Fast ticks (Coinbase Exchange, Binance.US; Dec 9): "off", "shadow" (logged in the shadow
+    # columns, quoting keeps the median) or "main" (they drive the nowcast and Coinbase spot).
+    fast_nowcast: str = "off"
     sigma_return_s: int = 5             # returns used for the EWMA variance
     sigma_halflife_s: float = 300.0
     sigma_floor_bp: float = 0.3         # per root-second
@@ -304,6 +307,8 @@ class LiveParams:
         if any(not math.isfinite(v) or v < 0 for _, v in sw) or (sw and sum(v for _, v in sw) <= 0):
             raise ValueError(f"nowcast_shadow_weights must be >= 0 with a positive sum, got {sw}")
         object.__setattr__(self, "nowcast_shadow_weights", sw)
+        if self.fast_nowcast not in ("off", "shadow", "main"):
+            raise ValueError(f"fast_nowcast must be off, shadow or main, got {self.fast_nowcast!r}")
         ab = self.ab.items() if isinstance(self.ab, dict) else self.ab
         ab = tuple(sorted((str(k), v) for k, v in ab))
         bad = [k for k, _ in ab if k not in AB_KEYS]

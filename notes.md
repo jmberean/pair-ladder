@@ -341,6 +341,76 @@ times (all fixed).
   0.7%; T-60 sd $0.31, 1.4%. Vs the band exception alone the mean doesn't move (T-120 -0.0c, T-90
   +0.2c [-3.5, +4.0], T-60 -0.2c at fee 0.11); fees ~0.5c a window at 0.11. T-90 gives nearly all
   of T-120's cut. Sim switch `flatten_at_s`; `scripts/flatten_sim.py`.
+- **2026-12-09 · The fast feeds move with the book, not 250 ms after it; still no lead (controls).**
+  Shuffled timestamps (feeds shifted 30 to 120 s, 100 reps): at the venue's jumps the real pickup
+  (Coinbase Exchange 1.23c, Binance.US 1.14c, nowcast 0.39c) beats the null (95th pct 0.28 to 0.38c),
+  p <= 0.02. Picking jumps on each feed instead: around Coinbase Exchange's own jumps the venue has
+  0.36c at -250 ms (feed 0.48c) and 3.52c at 0 (feed 3.45c), so they are simultaneous at 100 ms
+  resolution; around our old nowcast's jumps the venue is already 1.34c in at -250 ms. The "250 ms
+  behind" was partly the venue-picked selection. `scripts/fastfeed_lead_control.py`,
+  `reports/fastfeed_lead_control_20261209.txt`.
+- **2026-12-09 · Fading unexplained book moves doesn't pay (C5 reopened, dead).** Our 668 live maker
+  fills Dec 7 to 9: fills with the fade (sold after an unexplained 1c+ rise, or bought after a fall)
+  30 s +0.02c [-1.39, +1.40] (n 302), vs no residual move +0.42c [-1.59, +2.28] (n 270) and against
+  the fade +1.45c [-3.21, +5.35] (n 75). Half our fills are already fade-side, so quoting skews
+  toward it add nothing; a taker fade can't clear the half-spread plus a 1.8 to 2.75c fee for a
+  ~0.8c reversion. `scripts/residual_fade_test.py`, `reports/residual_fade_test_20261209.txt`.
+- **2026-12-09 · Fast ticks built into the live nowcast (`fast_nowcast` off / shadow / main).**
+  Coinbase Exchange ticker + Binance.US BTC-USD book ticker, each carried onto the median
+  nowcast's level by a 60 s log offset, averaged (`strategy/live/fast_ticks.py`). `[live]`
+  default "shadow" (logged in the shadow columns, quoting keeps the median); `--fast-nowcast main`
+  drives the nowcast and Coinbase spot. Paper smoke `20261209T145538Z-91523` (5 min, main): no
+  errors; s_e median 0.81 bp on the fast nowcast vs 0.98 for the median beside it; K3 halts 2.2%
+  of rows (live run with the median 3.6%). Too short to judge; the gain at model_weight 0 is
+  expected to be small (pulls only, see the crystal-ball sim).
+- **2026-12-09 · No US-accessible feed leads the BTC 5m book, but two cut our lag to ~250 ms.**
+  One hour, 126 venue jumps of 2c+ (mean 2.65c): at the jump the venue has moved 2.40c; Coinbase
+  Exchange ticker 1.23c and Binance.US 1.14c, vs our nowcast 0.39c and Coinbase Advanced Trade
+  0.44c; by +250 ms the new feeds hold ~2c. Coinbase Exchange leads Advanced Trade by ~200 ms.
+  Offshore venues (Binance, OKX, Bybit, Deribit) left out: their terms restrict the US (user
+  decision). `scripts/record_fast_feeds.py`, `scripts/fastfeed_leadlag.py`,
+  `reports/fastfeed_leadlag_20261209.txt`.
+- **2026-12-09 · A leading signal pays only if quotes centre on it (room infolag2 C3, sim).** 283
+  windows, live posture: model_weight 0 / 0.25 / 0.5 with no lead -1.0c / -1.0c / -0.5c a window;
+  with outside prices 1 s early +1.0c / +5.7c / +8.5c, i.e. vs live +2.0c [-1.2, +5.2], +6.7c
+  [+2.6, +10.9], +9.5c [+3.9, +15.5]; sd $0.28 / $0.28 / $0.43. Pulling quotes on a signal is worth
+  little; pricing off it is worth ~7 to 9c a window, if a feed that truly leads the book exists.
+  `scripts/room_infolag_c3_sim.py`, `reports/room_infolag_c3_sim.txt`.
+- **2026-12-09 · Dashboard total P&L read the ledger's cash sum, which drifts from the venue.**
+  Showed +$1.14 since Dec 7; the venue says +$1.32 (35.0036 to 36.3242, no deposits): $0.18 of
+  booking errors (today's maker flatten $0.04 among them). Fixed: total = venue balance - first
+  ledger balance - later deposits; `ledger_gap` keeps the drift visible (`strategy/live/portfolio.py`).
+  Exit fees now follow the venue's `aggressor` flag, with a refund if the frame comes after the
+  booking (`strategy/live/app.py` `_note_executions`). Both need a restart to take effect.
+- **2026-12-09 · A T-90 flatten can fill as maker, and the ledger then over-books the taker fee
+  (K11 halt, run `20261209T132556Z-69838`, 09:23 ET).** Flatten buy 2 @ 0.25 (order `E7G3A7CG15PA`)
+  rested 0.7 s and filled with `aggressor: false`, `commissionNotionalCollected` 0.00; the fill
+  row booked `liquidity: taker`, `fee_gross_est` 0.04, so venue cash ran +$0.04 vs the ledger and
+  K11 latched. Venue was right. Fix: take liquidity and fee from the execution's `aggressor` and
+  `commissionNotionalCollected`, not from `exit=true`.
+- **2026-12-09 · The book prices spot and the settlement average alike; unexplained moves revert
+  (room infolag2 C4, C5).** BTC 5m, fit Dec 7, test Dec 8 (113 windows, 21k seconds): out-of-sample
+  R^2 of 1 s mid changes on delta x same-second index change 0.507 vs on the change in p_model 0.504,
+  and 0.500 vs 0.495 in the last 95 s, so no gap to trade. The part of 1c+ moves that the index
+  doesn't explain reverts: next 30 s -0.77c [-0.97, -0.59] spot-hedged (the explained part -0.36c),
+  so it isn't an informed footprint that persists (mostly mid flicker; fading is dead, #24).
+  `scripts/room_infolag_c4c5.py`, `reports/room_infolag_c4c5.txt`.
+- **2026-12-09 · Brainstorm room drifted and repeated itself; fixed in `run_room.py`.** In the
+  info-lag room (`reports/brainstorm_room_infolag_20261209`) no seat named a candidate source venue
+  (brief Q1), seats reworded their own ideas (#31/#57, #43/#50) and the researcher reported the fee
+  schedule five times. Causes: random stock provocations (incl. "100x the capital") instead of the
+  brief, no view of a seat's own history, and a word-order duplicate filter that missed paraphrases
+  and skipped the researcher. Now: 75% of creative turns serve the brief's least-covered numbered
+  question (messages mark `(Qn)`), each seat and the researcher see their own last messages, and a
+  content-word overlap filter drops rewordings (0.4 vs own, 0.5 vs others; tuned on that room).
+  Backup `run_room.py.bak_20261209`.
+- **2026-12-09 · Crystal ball on our outside prices adds only ~2 to 3c a window (sim).** Live
+  posture, spot and index fed 0 / 0.5 / 1 / 1.5 s early, 283 windows: mean -1.0c / +2.3c / +1.0c /
+  +1.2c a window; vs no lead +3.4c [+0.2, +6.5] at 0.5 s, +2.0c [-1.1, +5.3] at 1 s, +2.2c
+  [-0.7, +5.0] at 1.5 s; sd unchanged ($0.24 to $0.28). Not monotonic, so mostly noise beyond
+  "small and positive". Our rules use outside prices only to pull quotes and pause, so this is a
+  ceiling for the current rules, not for a strategy built around the signal.
+  `scripts/oracle_lead_sim_20261209.py`, `reports/oracle_lead_sim_20261209.txt`.
 - **2026-12-09 · Faster orders alone don't pay (sim).** Live posture (band exception, T-90 flatten,
   fee 0.11), order and cancel latency 5 / 50 / 150 ms, 283 windows Dec 6 to 8, books still at our
   recorded receive time: mean -2.3c / -0.9c / -1.0c a window, sd $0.45 / $0.29 / $0.25, fills

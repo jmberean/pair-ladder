@@ -33,6 +33,7 @@ from index.ws_feeds import run_deep_supplement, run_feed, snapshot_all
 from model.nowcast import IndexNowcaster, NowcastParams
 from model.volatility import DEFAULT_HAR_WINDOWS, HarFit
 from recorder.store import Store
+from strategy.live.fast_ticks import FastTicks
 
 # E6 winning 5s linear-QLIKE HAR-RV (H = 300 s, BTC 5m; docs/results/e6_volatility_model.md).
 HAR5_300S_FIT = HarFit(
@@ -96,11 +97,26 @@ class IndexFeed(StreamRecorder):
         self._seed_prints: list[tuple[int, float]] | None = None
         self._seed_error: str | None = None
         self.seed_report: dict | None = None
+        # Fast ticks (Coinbase Exchange, Binance.US; Dec 9): off, shadow (the composite replaces
+        # the shadow composite: logged, never quoted on) or main (the composite drives i_hat and
+        # the median becomes the shadow).
+        self.fast: FastTicks | None = None
+        self.fast_main = False
+        self.fast_val: float | None = None
 
     def configure(self, *, vol_model: str | None = None,
                   use_kalman_nowcast: bool | None = None,
-                  shadow_weights: dict[str, float] | None = None) -> None:
-        """Apply optional live vol/nowcast settings after construction."""
+                  shadow_weights: dict[str, float] | None = None,
+                  fast_nowcast: str | None = None) -> None:
+        """Apply optional live vol/nowcast settings after construction. `fast_nowcast`: "off",
+        "shadow" or "main" (see `fast`)."""
+        if fast_nowcast is not None:
+            if fast_nowcast not in ("off", "shadow", "main"):
+                raise ValueError(f"fast_nowcast must be off, shadow or main: {fast_nowcast!r}")
+            self.fast = None if fast_nowcast == "off" else (self.fast or FastTicks())
+            self.fast_main = fast_nowcast == "main"
+            if self.fast is not None and self.shadow_nc is None:
+                self.shadow_nc = IndexNowcaster(NowcastParams(calibrated=True))
         if shadow_weights is not None and not shadow_weights:   # an empty set turns it off
             self.shadow_weights, self.shadow_nc, self.shadow_val = {}, None, None
         if shadow_weights:
@@ -159,7 +175,11 @@ class IndexFeed(StreamRecorder):
             row[f"{name}_age_ms"] = ages.get(name)
         self.rows.append(row)
         cb = snap.get("coinbase")
-        if cb is not None and cb.mid is not None:
+        fast_cb = (self.fast.fresh("coinbase_exch", t)
+                   if self.fast is not None and self.fast_main else None)
+        if fast_cb is not None:      # main: Coinbase spot from the faster Exchange ticker
+            self.spot_hist.append((t, fast_cb))
+        elif cb is not None and cb.mid is not None:
             self.spot_hist.append((t, float(cb.mid)))
         self.stats.published += res.value is not None
         self.stats.failures += res.value is None
@@ -184,6 +204,8 @@ class IndexFeed(StreamRecorder):
         tasks += [asyncio.create_task(run_deep_supplement(self.books[n], url, parse,
                                                           self.deep_interval, self.ua, stop))
                   for n, (url, parse) in self.deep.items()]
+        if self.fast is not None:
+            tasks += self.fast.tasks(stop)
         try:
             await asyncio.sleep(warmup_s)
             if self.seed_report is None and self._seed_prints is None and self.last_print_t is None:
@@ -228,14 +250,41 @@ class IndexFeed(StreamRecorder):
 
     def nowcast(self, t: float) -> dict | None:
         row = super().nowcast(t)
-        if row is not None:
-            self.on_nowcast(t, float(row["nowcast"]))
-            if self.shadow_nc is not None:
-                comp = self.composite(row)
-                if comp is not None:
-                    self.shadow_val = comp
-                    self.shadow_nc.on_spot(t, comp)
+        if row is None:
+            return None
+        median = float(row["nowcast"])
+        if self.fast is not None:
+            self.fast_val = self.fast.composite(t, median)
+            row["fast_nowcast"] = self.fast_val
+            main = self.fast_val if self.fast_main and self.fast_val is not None else median
+            shadow = median if self.fast_main else self.fast_val
+            self.on_nowcast(t, main)
+            if self.shadow_nc is not None and shadow is not None:
+                self.shadow_val = shadow
+                self.shadow_nc.on_spot(t, shadow)
+            return row
+        self.on_nowcast(t, median)
+        if self.shadow_nc is not None:
+            comp = self.composite(row)
+            if comp is not None:
+                self.shadow_val = comp
+                self.shadow_nc.on_spot(t, comp)
         return row
+
+    async def _nowcast_loop(self, stop: asyncio.Event) -> None:
+        """As StreamRecorder's, but a fast tick also counts as a change."""
+        last = -1
+        while not stop.is_set():
+            await asyncio.sleep(self.nowcast_ms / 1000)
+            total = sum(lb.updates for lb in self.books.values())
+            total += self.fast.updates if self.fast is not None else 0
+            if total == last:
+                continue
+            last = total
+            row = self.nowcast(time.time())
+            if row is not None:
+                self.now_rows.append(row)
+                self.stats.nowcasts += 1
 
     def composite(self, row: dict) -> float | None:
         """Weighted mean of the fresh mids in a nowcast row, weights renormalised over the

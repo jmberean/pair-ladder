@@ -2537,3 +2537,81 @@ def test_late_params_reject_non_finite():
                {"late_gamma_mult": float("inf")}, {"late_gamma_mult": float("nan")}):
         with pytest.raises(ValueError):
             LiveParams(**kw)
+
+
+# ---- an exit that fills as maker pays no taker fee (K11 halt, 2026-12-09) --------------------
+
+def _exec_frame(oid: str, eid: str, qty: float, aggressor: bool) -> str:
+    return json.dumps({"orderSubscriptionUpdate": {"execution": {
+        "id": eid, "type": "EXECUTION_TYPE_FILL", "lastShares": f"{qty:.4f}",
+        "aggressor": aggressor, "commissionNotionalCollected": {"value": "0.0000"},
+        "order": {"id": oid, "cumQuantity": qty, "leavesQuantity": 0}}}})
+
+
+def _fee_env(tmp_path, monkeypatch):
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    caps = Caps(10.0, 5.0, 10.0, 4, ("cpc-btc-updown-",), tmp_path / "KILL")
+    guard = Guard(caps, "unverified")
+    venue = FakeVenue(guard, clock)
+    books = VenueBooks()
+    ledger = Ledger(tmp_path / "ledger")
+    app = LiveApp(venue, guard, LiveParams(require_gtd=False), "unverified",
+                  EventLog(tmp_path / "ev"), FakeFeed(clock), books, FakeStream(),
+                  clock_probe=lambda: (0.0, 0.1), ledger=ledger)
+    app.gtd_checked = app.conv_checked = True
+
+    async def sleep(dt):
+        clock[0] += dt
+
+    app._sleep = sleep
+    asyncio.run(app.clock_check(clock[0]))
+    frame(books, clock)
+    run(app, clock)
+    app.cashm.check(clock[0], venue.cash, 0.0)
+    return clock, venue, ledger, app
+
+
+def test_exit_filled_as_maker_books_no_taker_fee(tmp_path, monkeypatch):
+    clock, venue, ledger, app = _fee_env(tmp_path, monkeypatch)
+    o = Order("fx1", SLUG, "bid", 0.25, 2.0, 2.0, clock[0], 0.245, exit=True,
+              intent="ORDER_INTENT_BUY_LONG")
+    app.orders[o.id] = o
+    app.on_private_frame(clock[0], _exec_frame(o.id, "e1", 2.0, aggressor=False))
+    app._on_fill(o, 2.0, clock[0])
+    o.leaves = 0.0
+    f = app.fills[-1]
+    assert f.fee_gross == 0.0 and f.rec["liquidity"] == "maker"
+    row = [r for r in ledger.rows() if r.get("type") == "fill"][-1]
+    assert row["liquidity"] == "maker"
+    assert app.cashm.fee_slack == pytest.approx(0.0)
+
+
+def test_exit_booked_as_taker_is_refunded_when_the_venue_shows_maker(tmp_path, monkeypatch):
+    clock, venue, ledger, app = _fee_env(tmp_path, monkeypatch)
+    o = Order("fx2", SLUG, "bid", 0.25, 2.0, 2.0, clock[0], 0.245, exit=True,
+              intent="ORDER_INTENT_BUY_LONG")
+    app.orders[o.id] = o
+    before = app.cashm.expected(0.0)
+    app._on_fill(o, 2.0, clock[0])                 # booked before the frame: taker fee assumed
+    o.leaves = 0.0
+    gross = float(app._taker_fee_delta(o, 0.0, 2.0))
+    assert gross > 0 and app.fills[-1].fee_gross == pytest.approx(gross)
+    app.on_private_frame(clock[0], _exec_frame(o.id, "e2", 2.0, aggressor=False))
+    flow = position_flow(0.0, "bid", 0.25, 2.0)
+    assert app.cashm.expected(0.0) == pytest.approx(before + flow)   # fee refunded
+    assert app.cashm.fee_slack == pytest.approx(0.0)
+    # a repeat of the same execution is a no-op
+    app.on_private_frame(clock[0], _exec_frame(o.id, "e2", 2.0, aggressor=False))
+    assert app.cashm.expected(0.0) == pytest.approx(before + flow)
+
+
+def test_exit_taker_execution_keeps_its_fee(tmp_path, monkeypatch):
+    clock, venue, ledger, app = _fee_env(tmp_path, monkeypatch)
+    o = Order("fx3", SLUG, "bid", 0.25, 2.0, 2.0, clock[0], 0.245, exit=True,
+              intent="ORDER_INTENT_BUY_LONG")
+    app.orders[o.id] = o
+    app.on_private_frame(clock[0], _exec_frame(o.id, "e3", 2.0, aggressor=True))
+    app._on_fill(o, 2.0, clock[0])
+    assert app.fills[-1].fee_gross == pytest.approx(float(app._taker_fee_delta(o, 0.0, 2.0)))
+    assert app.fills[-1].rec["liquidity"] == "taker"
