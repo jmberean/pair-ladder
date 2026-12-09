@@ -342,6 +342,13 @@ times (all fixed).
   0.7%; T-60 sd $0.31, 1.4%. Vs the band exception alone the mean doesn't move (T-120 -0.0c, T-90
   +0.2c [-3.5, +4.0], T-60 -0.2c at fee 0.11); fees ~0.5c a window at 0.11. T-90 gives nearly all
   of T-120's cut. Sim switch `flatten_at_s`; `scripts/flatten_sim.py`.
+- **2026-12-09 · Taker fills can get price improvement; the app booked the limit (K11, run
+  `20261209T153600Z-2659`, 11:03 AM ET).** T-90 flatten bid 0.43 filled at `lastPx` 0.41, venue
+  commission $0.02; the app booked 0.43 and a $0.03 fee, so venue cash ran $0.03 ahead and K11
+  latched, then auto-released after 180 s (gap under $0.10). Fixed: each execution moves the cash
+  model by (limit - lastPx) x qty and trues the exit fee up to `commissionNotionalCollected`,
+  frame before or after the fill booking (`_note_executions`, `_true_up_exit_fee`). The ledger
+  still records the limit price (dashboard total is venue-anchored). From the next start.
 - **2026-12-09 · Pricing 25% off a signal 250 to 350 ms early: +3 to +5c a window in the sim, nil on
   Dec 7; live A/B started.** Our recorded feeds shifted early (paired vs live, 283 windows Dec 6 to
   8): weight 0.25 at 250 ms +3.08c [-0.44, +6.49], at 350 ms +4.94c [+1.59, +8.44]; weight 0 at
