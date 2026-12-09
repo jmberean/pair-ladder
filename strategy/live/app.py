@@ -1935,6 +1935,13 @@ class LiveApp:
             return Decision(reason="winding down")
         if p.flatten_at_s > 0 and w.end - now <= p.flatten_at_s:
             return Decision(reason=f"flatten zone: no quotes in the last {p.flatten_at_s:g} s")
+        if ((p.lock_win_c > 0 or p.lock_flat_after_s > 0) and abs(self.q.get(w.slug, 0.0)) < 1e-9
+                and self.window_fills.get(w.slug)):
+            won_c = 100 * sum(f.cash for f in self.window_fills[w.slug])
+            if p.lock_win_c > 0 and won_c >= p.lock_win_c - 1e-9:
+                return Decision(reason=f"locked: flat and up {won_c:.1f}c in the window")
+            if p.lock_flat_after_s > 0 and w.end - now < p.lock_flat_after_s:
+                return Decision(reason=f"locked: flat in the last {p.lock_flat_after_s:g} s")
         if self.rule_monitor.is_paused(self._product):
             st = self.rule_monitor.state(self._product)
             ev = st.pending_event if st is not None else None

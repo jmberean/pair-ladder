@@ -46,6 +46,21 @@ V = {
     "ramp_6": ({}, {"close_ramp_c": 6.0}),
     "ci1_ramp4": ({}, {"close_inside_c": 1.0, "close_ramp_c": 4.0}),
     "g05_ramp4": ({"inv_gamma": 0.05}, {"close_ramp_c": 4.0}),
+    # wave 4: lock in a won window (flat and up >= x cents: stop), or no reopening late
+    "lock_1": ({}, {"lock_win_c": 1.0}),
+    "lock_3": ({}, {"lock_win_c": 3.0}),
+    "lock_5": ({}, {"lock_win_c": 5.0}),
+    "lock_10": ({}, {"lock_win_c": 10.0}),
+    "flat_120": ({}, {"lock_flat_after_s": 120.0}),
+    "flat_180": ({}, {"lock_flat_after_s": 180.0}),
+    "lock_3_flat_150": ({}, {"lock_win_c": 3.0, "lock_flat_after_s": 150.0}),
+    "lock_3_ramp6": ({}, {"lock_win_c": 3.0, "close_ramp_c": 6.0}),
+    # wave 5: combos
+    "lock_1_ramp6": ({}, {"lock_win_c": 1.0, "close_ramp_c": 6.0}),
+    "lock_1_ramp4": ({}, {"lock_win_c": 1.0, "close_ramp_c": 4.0}),
+    "lock_1_ramp8": ({}, {"lock_win_c": 1.0, "close_ramp_c": 8.0}),
+    "lock_1_ramp6_mw25": ({"model_weight": 0.25}, {"lock_win_c": 1.0, "close_ramp_c": 6.0}),
+    "lock_1_ramp6_g05": ({"inv_gamma": 0.05}, {"lock_win_c": 1.0, "close_ramp_c": 6.0}),
 }
 for k, (pv, cv) in V.items():
     sw.VARIANTS["c_" + k] = ({**FEE, **pv}, {**POST, **cv})

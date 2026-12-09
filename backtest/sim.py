@@ -157,6 +157,12 @@ class BacktestConfig:
     # rest of the window, and close any position with one taker order that walks the book (forced
     # exit, order latency and the taker fee as `api_taker_theta`/`taker_rebate`). 0 = off.
     flatten_at_s: float = 0.0
+    # Consistency round (Dec 9): lock in a won window. Once flat with the window's realized
+    # cash (fills, net of taker fees) at least `lock_win_c` cents, stop quoting for the rest of
+    # the window. 0 = off. `lock_flat_after_s`: once flat with any fill done and fewer than this
+    # many seconds left, don't reopen. 0 = off.
+    lock_win_c: float = 0.0
+    lock_flat_after_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1044,6 +1050,16 @@ def simulate_window(
             advance_accounting(t_ms, "flattened: no quotes")
             cancel_all(t_ms)
             return
+        if ((cfg.lock_win_c > 0 or cfg.lock_flat_after_s > 0)
+                and cfg.strategy_mode != "naive_touch" and sim_fills and abs(inventory) <= 1e-9):
+            cash = sum((-1 if f.maker_buys_up else 1) * f.price * f.qty - f.fee_usd
+                       for f in sim_fills)
+            if ((cfg.lock_win_c > 0 and cash * 100 >= cfg.lock_win_c - 1e-9)
+                    or (cfg.lock_flat_after_s > 0
+                        and end_ms - t_ms < cfg.lock_flat_after_s * 1000)):
+                advance_accounting(t_ms, "locked: flat")
+                cancel_all(t_ms)
+                return
         if cfg.strategy_mode == "naive_touch":
             _eval_naive_touch(t_ms)
         else:

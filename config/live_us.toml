@@ -282,6 +282,12 @@ next_window_lead_s = 60.0
 # under -$1 7.4% to 0.7%, mean unchanged (scripts/flatten_sim.py). Live A/B run 22143 was clean.
 reduce_outside_band = true
 flatten_at_s = 90.0
+# Consistency round, Dec 9 (sim, 283 windows Dec 6 to 8, both arms): stop a window once flat and
+# up >= 1c, and concede the closing quote linearly to 8c by T-90. Win share of traded windows
+# 49% -> 63% (Dec 7 52 -> 59%, Dec 8 46 -> 65%), mean -1.0c -> 0.0c, +1.0c [-1.6, +3.7] paired
+# (reports/consistency_sweep5_20261209.txt).
+lock_win_c = 1.0
+close_ramp_c = 8.0
 
 [live.ab]
 # Dec 9: odd windows price 25% off the model (fast-tick nowcast), even windows centre on the mid.

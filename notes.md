@@ -328,6 +328,21 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 · Locking in a won window lifts sim win share 49% -> 60% (+22% relative), mean
+  unchanged.** Stop quoting a window once flat with its fills up >= 1c (`lock_win_c`, sim and live
+  app, off by default). 283 windows Dec 6 to 8, paired vs live: lock 1c +0.14c [-1.84, +2.26], win 60.1%
+  (Dec 7 explore 52% -> 62%, Dec 8 confirm 46% -> 57%); 3c 59%, 5c 57%, 10c 53%. With `close_ramp_c` 6:
+  win 60.9%, odd-fill share 25.6% -> 8.6%, +0.63c [-1.84, +3.13], but Dec 8 mean -1.5c. No reopening once
+  flat late (`lock_flat_after_s` 120/180) is worse (-0.9c). The sim mean is still below 0 (-0.4 to -0.9c),
+  so the win-share gain is mostly ending winners early, not more edge. `reports/consistency_sweep4_20261209.txt`.
+  Wave 5 (lock 1c + ramp): ramp 4/6/8 all reach win 63.1%; ramp 8 mean +0.01c, +1.03c [-1.57, +3.66]
+  vs live, Dec 7 59%/+0.6c, Dec 8 65%/-0.1c; + inv_gamma 0.05 66% but mean -0.44c. **Adopted for both arms
+  from the next live start: `lock_win_c = 1`, `close_ramp_c = 8`** (goal: +25% relative win share,
+  mean > 0; live is the confirm). Sweeps from now on use this as `c_live`. `reports/consistency_sweep5_20261209.txt`.
+- **2026-12-09 · Closing-quote concessions are noise in the sim.** `close_inside_c` 1/2/3/5: -0.2/+1.5/-1.5/
+  -1.2c vs live (2c is a lone spike); `close_ramp_c` 2/4/6: 0.0/-0.2/+1.0c; inv_gamma 0.05 +0.1c; q_max 1
+  +0.2c; fill pause 5/15 s -0.4/-0.8c. None is significant. `reports/consistency_sweep{,2,3}_20261209.txt`.
+
 - **2026-12-09 · Adopted for live (user): band exception + flatten at T-90 in `[live]`; XRP step-inside
   mode built for paper.** `flatten_at_s` (live app: no quotes after T-90, any position closed by the
   FLATTEN path, operator pause state kept) and `step_inside_*` with `[live_step]` / `--step-inside`

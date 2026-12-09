@@ -2688,3 +2688,30 @@ def test_close_ramp_grows_from_the_position_open_to_the_flatten_time(tmp_path, m
     frame(books, clock, bid=0.30, ask=0.45)
     d = {x.side: x.price for x in app._decide(w, clock[0]).wants}
     assert d["bid"] == pytest.approx(min(base + 0.02, 0.44))
+
+
+def test_lock_win_stops_quoting_a_won_window_once_flat(tmp_path, monkeypatch):
+    clock, books, app = _decide_env(tmp_path, monkeypatch, model_weight=0.0,
+                                    delta_latency_frac=1e6, min_abs_moneyness=0.0,
+                                    max_abs_moneyness=0.5, band_hysteresis=0.0,
+                                    reduce_outside_band=False, flatten_at_s=0.0)
+    w = app.window
+    app.q[SLUG] = 0.0
+    frame(books, clock, bid=0.40, ask=0.45)
+    assert app._decide(w, clock[0]).wants                 # off: quotes
+    app.p = replace(app.p, lock_win_c=3.0)
+    assert app._decide(w, clock[0]).wants                 # no fills yet: quotes
+    mk = lambda c: Fill(t=clock[0], slug=SLUG, side="bid", price=0.4, qty=1.0, mid=None, cash=c)  # noqa: E731
+    app.window_fills[SLUG] = [mk(-0.40), mk(0.42)]       # up 2c: below the lock
+    assert app._decide(w, clock[0]).wants
+    app.window_fills[SLUG] = [mk(-0.40), mk(0.43)]       # up 3c, flat: locked
+    d = app._decide(w, clock[0])
+    assert not d.wants and d.reason.startswith("locked")
+    app.q[SLUG] = 1.0                                     # holding: never locked
+    assert app._decide(w, clock[0]).wants
+    app.q[SLUG] = 0.0
+    app.window_fills[SLUG] = [mk(-0.40), mk(0.38)]       # down, flat, early: quotes
+    app.p = replace(app.p, lock_flat_after_s=60.0)
+    assert app._decide(w, clock[0]).wants
+    app.p = replace(app.p, lock_flat_after_s=w.end - clock[0] + 1)
+    assert app._decide(w, clock[0]).reason.startswith("locked: flat in the last")

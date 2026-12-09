@@ -51,6 +51,12 @@ class LiveParams:
     # crossing the other side's touch (post-only). Odd fill counts lose in the sim. 0 = off.
     close_inside_c: float = 0.0
     close_ramp_c: float = 0.0
+    # Lock in a won window (consistency round, Dec 9): once flat with this run's fills in the
+    # window netting at least `lock_win_c` cents (fees included), quote nothing more in it. And
+    # once flat after a fill with under `lock_flat_after_s` seconds left, don't reopen. 0 = off.
+    # Same rules as `backtest/sim.py` `lock_win_c` / `lock_flat_after_s`.
+    lock_win_c: float = 0.0
+    lock_flat_after_s: float = 0.0
     # Trend guard (Dec 8 win/loss analysis of 126 live fills: fills against the venue's 60 s
     # trend lose, fills with it win, AUC 0.82): no bid while the venue mid has fallen by
     # trend_guard_c cents or more over trend_window_s, no ask while it has risen as much.
@@ -367,4 +373,5 @@ AB_KEYS = frozenset({"gtd_s", "gtd_refresh_s", "toxicity_pull", "toxicity_pull_p
                      "exit_min_qty", "exit_buffer", "c0", "theta", "spot_cancel_first",
                      "min_requote_ms", "trend_guard_c", "k_side_block",
                      "parallel_sides", "reduce_outside_band", "model_weight",
-                     "close_inside_c", "close_ramp_c"})
+                     "close_inside_c", "close_ramp_c", "lock_win_c",
+                     "lock_flat_after_s"})
