@@ -163,6 +163,11 @@ class BacktestConfig:
     # many seconds left, don't reopen. 0 = off.
     lock_win_c: float = 0.0
     lock_flat_after_s: float = 0.0
+    # Room meanpos C4: also lock while holding. Once the window's cash plus the position marked at
+    # the touch it would close at (bid for a long, ask for a short), less the taker fee, is up
+    # >= `lock_win_c` cents, quote only the side that reduces the position; flat, the flat lock
+    # above then holds. Needs lock_win_c > 0.
+    lock_mark: bool = False
 
 
 @dataclass(frozen=True)
@@ -980,6 +985,14 @@ def simulate_window(
                     return replace(w, price=round(min(w.price + x, cap, 0.99), 2))
                 return w
             wants = [inside(w) for w in wants]
+        if cfg.lock_mark and cfg.lock_win_c > 0 and abs(inventory) > 1e-9 and sim_fills:
+            px = seen_book.bid if inventory > 0 else seen_book.ask
+            if px is not None:
+                cash = sum((-1 if f.maker_buys_up else 1) * f.price * f.qty - f.fee_usd
+                           for f in sim_fills)
+                fee = _taker_fee_net(p.api_taker_theta, p.taker_rebate, abs(inventory), px)
+                if (cash + inventory * px - fee) * 100 >= cfg.lock_win_c - 1e-9:
+                    wants = [w for w in wants if (w.side == "ask") == (inventory > 0)]
         if p.fill_pause_s > 0:
             wants = [w for w in wants
                      if t_ms - last_fill_ms.get(w.side, -10**18) >= p.fill_pause_s * 1000]

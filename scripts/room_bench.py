@@ -11,7 +11,8 @@ that share a name with a LiveParams field (flatten_at_s, close_ramp_c, lock_win_
 across, plus the taker fee our key pays. Each variant is paired with the baseline window by window.
 
 Pre-registered rule (fixed here, not by the room; a candidate may only make it stricter):
-  explore (Dec 7): paired mean diff >= 0c AND win share of traded windows >= baseline's.
+  explore (Dec 7): paired mean diff >= 0c AND win share of traded windows >= baseline's, AND a
+  material change: mean diff >= +0.3c OR win share +2 points or more (a no-op can't pass).
   confirm (Dec 8 and every later day with Time & Sales): the same on the pooled confirm days, AND the
   window-bootstrap 95% lower bound of the paired mean diff > -1c. Only explore passes go on to confirm.
 
@@ -43,6 +44,7 @@ from strategy.live.params import LiveParams  # noqa: E402
 EXPLORE = ["2026-12-07"]
 FEE = {"api_taker_theta": 0.11, "taker_rebate": 0.0}
 MAX_VARIANTS = 8
+MATERIAL_C, MATERIAL_PP = 0.3, 2.0     # smallest change worth passing: +0.3c a window or +2 win points
 # Never a room's to change: limits, kill switches, the guard, venue plumbing. The sim ignores most
 # of them anyway; refusing them keeps a room from "finding" P&L by loosening risk.
 FORBIDDEN = re.compile(r"(loss|_usd$|kill|guard|halt|limit|max_open|stop_usd|session_stop|clock|"
@@ -51,7 +53,7 @@ FORBIDDEN = re.compile(r"(loss|_usd$|kill|guard|halt|limit|max_open|stop_usd|ses
 CONFIG_OK = {"reduce_outside_band", "reduce_outside_band_losing_only", "reduce_to_close",
              "reduce_to_close_stop_s", "late_open_gate_s", "reduce_wider_c", "close_inside_c",
              "close_ramp_c", "min_spread_c", "flatten_at_s", "lock_win_c", "lock_flat_after_s",
-             "spot_cancel_first", "use_exit_manager"}
+             "spot_cancel_first", "use_exit_manager", "lock_mark"}
 
 
 def confirm_days() -> list[str]:
@@ -114,8 +116,39 @@ def knob_catalogue() -> str:
     return "\n".join(rows)
 
 
+def normalize(spec) -> dict:
+    """Accept the shapes models actually write: a bare list of candidates; a candidate with
+    `overrides` (or params/config) and no `variants`; a variant with flat `overrides`. Flat
+    overrides are split by name: backtester switches to `config`, the rest to `params`."""
+    if isinstance(spec, list):
+        spec = {"candidates": spec}
+    out = []
+    for i, c in enumerate(spec.get("candidates") or []):
+        if not isinstance(c, dict):
+            continue
+        c = dict(c)
+        c.setdefault("id", f"C{i + 1}")
+        if not c.get("variants"):
+            c["variants"] = {"a": {k: c[k] for k in ("params", "config", "overrides") if k in c}}
+        vs = {}
+        for vn, v in (c["variants"] or {}).items():
+            v = dict(v or {})
+            ov = v.pop("overrides", None) or {}
+            pv, cv = dict(v.get("params") or {}), dict(v.get("config") or {})
+            for k, val in ov.items():
+                (cv if k in CONFIG_OK else pv)[k] = val
+            for k in list(pv):           # a switch filed under params belongs to config
+                if k in CONFIG_OK and k not in sim_param_names():
+                    cv[k] = pv.pop(k)
+            vs[str(vn)] = {"params": pv, "config": cv}
+        c["variants"] = vs
+        out.append(c)
+    return {"candidates": out}
+
+
 def validate(spec: dict) -> tuple[list[tuple[str, str, dict, dict]], list[str]]:
     """(cid, variant, params, config) jobs, and the reasons anything was refused."""
+    spec = normalize(spec)
     ok_p, jobs, refused = sim_param_names(), [], []
     p0, _ = base()
     for c in spec.get("candidates", []):
@@ -177,13 +210,15 @@ def passes(s: dict, confirm: bool, extra: dict) -> bool:
     if not s.get("n"):
         return False
     ok = s["diff_c"] >= max(0.0, extra.get("min_mean_diff_c", 0.0)) and \
-        s["win"] >= s["base_win"] + max(0.0, extra.get("min_win_gain_pp", 0.0)) / 100
+        s["win"] >= s["base_win"] + max(0.0, extra.get("min_win_gain_pp", 0.0)) / 100 and \
+        (s["diff_c"] >= MATERIAL_C or s["win"] >= s["base_win"] + MATERIAL_PP / 100)
     if confirm:
         ok = ok and s["lo_c"] > -1.0
     return bool(ok)
 
 
 def run(spec: dict, out: Path, jobs_n: int) -> dict:
+    spec = normalize(spec)
     jobs, refused = validate(spec)
     kill = {str(c.get("id")): c.get("kill") or {} for c in spec.get("candidates", [])}
     rng = np.random.default_rng(7)
@@ -224,8 +259,9 @@ def run(spec: dict, out: Path, jobs_n: int) -> dict:
 def to_md(doc: dict) -> str:
     f = lambda s, k, d=1: "—" if not s or s.get(k) is None else f"{s[k]:+.{d}f}"  # noqa: E731
     L = [f"# Bench results (explore {', '.join(doc['explore_days'])}; confirm {', '.join(doc['confirm_days']) or 'none yet'})", "",
-         "Paired with the current live posture window by window. Rule: explore needs mean diff >= 0 and win share >= base; "
-         "confirm also needs the bootstrap lower bound > -1c.", ""]
+         "Paired with the current live posture window by window. Rule: explore needs mean diff >= 0 and win share >= base, "
+         "and a material change (+0.3c or +2 win points); confirm also needs the bootstrap lower bound > -1c. "
+         "The goal also needs the variant's own mean above 0c (shown as 'mean').", ""]
     for r in doc["rows"]:
         e = r["explore"]
         L.append(f"- **{r['variant']}** {json.dumps(r['params'] | r['config'])}: explore diff {f(e, 'diff_c')}c "
