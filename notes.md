@@ -152,13 +152,14 @@ Updated after every run from its `report.txt` (`scripts/collect_run.py`). The fi
 the running total for live; the run tables keep one row per run, newest first. Gate
 thresholds are in `scripts/pilot_report.py`; at pilot sizes most read `insufficient-n`.
 
-**Live totals (venue cash $36.05 after run 2659, 2026-12-09 12:36 PM ET; Dec 9 live win share of traded windows 25/46 = 54% over runs 69838 and 2659; detail below as of 2026-12-08, 16 runs):** 510 fills (2 K9 ghosts on Dec 8 excluded), venue cash
+**Live totals (venue cash $35.84 after run 23475, 2026-12-09 2:37 PM ET; Dec 9 live win share of traded windows 25/46 = 54% before the lock + ramp, 16/22 = 73% with it (run 23475); detail below as of 2026-12-08, 16 runs):** 510 fills (2 K9 ghosts on Dec 8 excluded), venue cash
 $31.9602 before the 23:50 window settles (long 1; -$3.05 since the first run's $35.0136; -$4.02 in run 27707, -$0.87 in run 37863, -$1.86 in run 57641), app = ledger = venue on the last run, 0 rejects, 0
 429s since the rate fix. Halts: K9 twice (cancel-all bug; REST positions lag, both fixed), K11 five
 times (all fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261209T173658Z-23475` | `[live]` + lock 1c + close ramp 8c, fast nowcast, model-weight A/B (odd 0.25), `a531366`+ | 120 | 379 | 93 | - | - | - | - | **-$0.21 venue** ($36.05 to $35.84; app +$0.14 on 21 settled windows) | duration, clean, no halts; 22 traded windows (incl. 19:35, stopped mid-window flat at -$0.35), **16 won (73%)**, worst -$0.42; wins small (+2 to +13c) as the lock ends them early, three losses of -$0.14 to -$0.42 decide the sign; markouts 5 s +0.5c, settle +0.2c [-1.3, +1.6] |
 | `20261209T153600Z-2659` | `[live]` + `fast_nowcast = "main"` (A/A), `6b4f9bc` | 120 | 1320 | 271 | 26% (two-sided 16%) | - | 65/101 | - | **-$0.70 venue** ($36.75 to $36.05; app -$0.73) | duration, clean; 22 of 24 windows traded, 9 up (41%), worst -$0.56, 3 odd-fill windows; K11 latched twice on price-improved T-90 flattens (11:03 auto-released, 12:08 cleared by Claude; fix `9f76e15` loads next start); markouts 1 s +0.1c, 30 s -0.9c [-2.2, +0.3], settle -0.2c [-1.0, +0.5]; 5 post-only rejects |
 | `20261209T132556Z-69838` | `[live]` band exception + T-90 flatten, `9ef1910` | 120 | 1746 | 265 | - | - | 91/115 (p95/p99) | - | **+$2.36 venue** ($34.39 to $36.75) | duration, clean; 24 windows all traded, 16 up (67%), worst -$0.31; 7 flattens; K11 latched once (maker-filled flatten booked a taker fee, cleared; fixed in PR #6); settle markout positive |
 | `20261209T045307Z-65977` | `[live]` band exception + `flatten_at_s = 90` (dirty) | ~28 | - | 66 | 21% | - | - | - | +$0.39 venue (app +$0.19) | STOP by the user at ~12:20 AM ET (Dec 9); 4 windows quoted, clean, no flatten needed; 5 s markout +0.7c [-0.5, +1.8] |
