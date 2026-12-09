@@ -8,8 +8,8 @@ tracks state, this file tracks knowledge.
 
 ## Status (2026-12-09, ~5:00 PM ET)
 
-Live pilots on BTC 5m under the $10 guard, 2-hour runs back to back; the current run is `20261209T214609Z-38779`
-(started 4:46 PM ET). Posture: band exception, T-90 flatten, lock 1c, close ramp 8c, fast-tick nowcast; A/B
+Live pilots on BTC 5m under the $10 guard, 2-hour runs back to back; the current run is `20261209T215453Z-39774`
+(started 4:55 PM ET). Posture: band exception, T-90 flatten, lock 1c, close ramp 8c, fast-tick nowcast; A/B
 model_weight 0.25 on odd windows (read at 60 traded windows per arm). With the lock + ramp: 33 of 45 traded
 windows won (73%, was 54%), -$0.49; avg win ~+6c vs avg loss ~-21c, so the open problem is the mean. Recorders up.
 Dec 9 Time & Sales check (fast-feed replay, lock confirm on Dec 9) runs by itself after ~6:30 PM ET.
@@ -161,6 +161,7 @@ times (all fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261209T214609Z-38779` | same posture | 8 | 50 | 13 | - | - | - | - | +$0.25 venue ($35.56 to $35.81) | STOP by Claude at a flat window boundary (4:54 PM ET) to load the History tab code; 1 window, won; next run `20261209T215453Z-39774` |
 | `20261209T194524Z-31204` | same as 23475 (lock 1c + ramp 8c, fast nowcast, model-weight A/B) | 120 | 724 | 167 | 12% | - | 65/101 | - | **-$0.28 venue** ($35.84 to $35.56; app = venue) | duration, clean, no halts; 23 traded windows, 17 won (74%); avg win +$0.06, avg loss -$0.21 (worst -$0.37); settle markout -0.2c [-1.0, +0.7] |
 | `20261209T173658Z-23475` | `[live]` + lock 1c + close ramp 8c, fast nowcast, model-weight A/B (odd 0.25), `a531366`+ | 120 | 379 | 93 | 7% (was 26%: the lock idles won windows) | - | 66/111 | - | **-$0.21 venue** ($36.05 to $35.84; app +$0.14 on 21 settled windows) | duration, clean, no halts; 22 traded windows (incl. 19:35, stopped mid-window flat at -$0.35), **16 won (73%)**, worst -$0.42; wins small (+2 to +13c) as the lock ends them early, three losses of -$0.14 to -$0.42 decide the sign; markouts 5 s +0.5c, settle +0.2c [-1.3, +1.6] |
 | `20261209T153600Z-2659` | `[live]` + `fast_nowcast = "main"` (A/A), `6b4f9bc` | 120 | 1320 | 271 | 26% (two-sided 16%) | - | 65/101 | - | **-$0.70 venue** ($36.75 to $36.05; app -$0.73) | duration, clean; 22 of 24 windows traded, 9 up (41%), worst -$0.56, 3 odd-fill windows; K11 latched twice on price-improved T-90 flattens (11:03 auto-released, 12:08 cleared by Claude; fix `9f76e15` loads next start); markouts 1 s +0.1c, 30 s -0.9c [-2.2, +0.3], settle -0.2c [-1.0, +0.5]; 5 post-only rejects |
