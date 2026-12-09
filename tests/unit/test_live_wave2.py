@@ -134,3 +134,11 @@ def test_resolution_without_successor_books_settlement_and_finishes_wind_down(en
     clock[0] += 1
     run(app, clock)
     assert len(app.results) == 1
+
+
+def test_model_weight_is_an_ab_arm_key():
+    """Dec 9: arm B can price partly off the (fast-tick) model while arm A centres on the mid."""
+    from strategy.live.params import LiveParams
+    p = LiveParams(model_weight=0.0, ab={"model_weight": 0.25})
+    assert p.arm(0)[1].model_weight == 0.0
+    assert p.arm(p.horizon_s)[1].model_weight == 0.25

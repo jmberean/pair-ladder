@@ -284,7 +284,10 @@ reduce_outside_band = true
 flatten_at_s = 90.0
 
 [live.ab]
-trend_guard_c = 0.0
+# Dec 9: odd windows price 25% off the model (fast-tick nowcast), even windows centre on the mid.
+# Sim with our feeds ~250 to 350 ms early: +3.1c [-0.4, +6.5] to +4.9c [+1.6, +8.4] a window, but
+# Dec 7 ~0 (scripts/late_signal_sim2_20261209.py). Live A/B is the real test.
+model_weight = 0.25
 # k_side_block = true
 
 # Alt coins (`pl us-live|us-paper --asset eth|sol|xrp`): [live] with these on top. Gemini review

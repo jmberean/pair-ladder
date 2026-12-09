@@ -360,4 +360,4 @@ class LiveParams:
 AB_KEYS = frozenset({"gtd_s", "gtd_refresh_s", "toxicity_pull", "toxicity_pull_pctile",
                      "exit_min_qty", "exit_buffer", "c0", "theta", "spot_cancel_first",
                      "min_requote_ms", "trend_guard_c", "k_side_block",
-                     "parallel_sides", "reduce_outside_band"})
+                     "parallel_sides", "reduce_outside_band", "model_weight"})
