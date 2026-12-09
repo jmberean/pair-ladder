@@ -152,13 +152,14 @@ Updated after every run from its `report.txt` (`scripts/collect_run.py`). The fi
 the running total for live; the run tables keep one row per run, newest first. Gate
 thresholds are in `scripts/pilot_report.py`; at pilot sizes most read `insufficient-n`.
 
-**Live totals (venue cash $36.75 after run 69838, 2026-12-09 10:26 AM ET; detail below as of 2026-12-08, 16 runs):** 510 fills (2 K9 ghosts on Dec 8 excluded), venue cash
+**Live totals (venue cash $36.05 after run 2659, 2026-12-09 12:36 PM ET; Dec 9 live win share of traded windows 25/46 = 54% over runs 69838 and 2659; detail below as of 2026-12-08, 16 runs):** 510 fills (2 K9 ghosts on Dec 8 excluded), venue cash
 $31.9602 before the 23:50 window settles (long 1; -$3.05 since the first run's $35.0136; -$4.02 in run 27707, -$0.87 in run 37863, -$1.86 in run 57641), app = ledger = venue on the last run, 0 rejects, 0
 429s since the rate fix. Halts: K9 twice (cancel-all bug; REST positions lag, both fixed), K11 five
 times (all fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261209T153600Z-2659` | `[live]` + `fast_nowcast = "main"` (A/A), `6b4f9bc` | 120 | 1320 | 271 | 26% (two-sided 16%) | - | 65/101 | - | **-$0.70 venue** ($36.75 to $36.05; app -$0.73) | duration, clean; 22 of 24 windows traded, 9 up (41%), worst -$0.56, 3 odd-fill windows; K11 latched twice on price-improved T-90 flattens (11:03 auto-released, 12:08 cleared by Claude; fix `9f76e15` loads next start); markouts 1 s +0.1c, 30 s -0.9c [-2.2, +0.3], settle -0.2c [-1.0, +0.5]; 5 post-only rejects |
 | `20261209T132556Z-69838` | `[live]` band exception + T-90 flatten, `9ef1910` | 120 | 1746 | 265 | - | - | 91/115 (p95/p99) | - | **+$2.36 venue** ($34.39 to $36.75) | duration, clean; 24 windows all traded, 16 up (67%), worst -$0.31; 7 flattens; K11 latched once (maker-filled flatten booked a taker fee, cleared; fixed in PR #6); settle markout positive |
 | `20261209T045307Z-65977` | `[live]` band exception + `flatten_at_s = 90` (dirty) | ~28 | - | 66 | 21% | - | - | - | +$0.39 venue (app +$0.19) | STOP by the user at ~12:20 AM ET (Dec 9); 4 windows quoted, clean, no flatten needed; 5 s markout +0.7c [-0.5, +1.8] |
 | `20261209T015444Z-22143` | A/B: `reduce_outside_band` on arm B (dirty) | 44 | - | 127 | 32% | - | - | - | +$1.86 venue (app +$1.53) | WIND DOWN by the user at 9:38 PM ET (02:38 UTC), flat, clean; arm A +$1.37 on 5 windows, arm B +$0.16 on 4 (noise at this n); K14 window-loss latch once in 02:20 (arm A, worst case $3.02, settled -$0.09); markouts 1 s -0.1c, 30 s +2.4c [1.1, 3.7], settle +1.4c |
@@ -182,6 +183,7 @@ times (all fixed).
 
 | Run (paper) | Code | Min | Placed | Fills | Uptime | Quote life p50 | 5 s markout c | Net c/contract | P&L | Note |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261209T164207Z-18242` | `lock_win_c 1` + `close_ramp_c 8` in `[live]`, fast nowcast main (`a531366`) | 15 | 49 | 10 | 8% | - | -1.0 | +1.3 settle | +$0.09 venue (app +$0.08) | smoke: lock fired (480 s "locked"), 3 windows all traded and flat; 0 stage errors, 0 mismatches, 0 exits; one K3 nowcast trip |
 | `20261209T042929Z-63819` | band exception + `flatten_at_s = 90` in `[live]` (dirty) | 20 | 240 | 66 | 25% | - | -1.3 | -2.2 settle | -$1.55 ledger (venue -$1.48) | flatten check passed: fired once (04:40, short 3 bought back at 0.67 at T-89; Up won, so holding would have lost ~$1 more), no quotes in the zone (204 rows); K14 latched once at $3.04 worst case; K11 latched on a +$0.07 paper fee gap (paper venue doesn't charge the taker fee the app books), released |
 | `20261209T005041Z-18438` | `reduce_outside_band` on arm B (`--ab`, dirty) | 60 | 680 | 88 | 28% | - | -0.4 | +3.1 settle | +$2.14 ledger = venue (app +$2.44) | clean: 0 stage errors, no kill switches, 1 reject; reduce-only quoting fired (173 decision rows); arm A +$1.69 on 6 windows, arm B +$0.75 on 6 (noise at this n); mechanics check passed |
 | `20261208T220505Z-54150` | send-time maker cutoff (`35e14a1`) | 30 | 314 | 78 | 25% | - | +0.1 | +0.9 | +$0.55 paper (app +$0.66; venue gap is the open 22:30 short: +$0.89 cash less $1 margin) | clean smoke: 0 stage errors, 0 mismatches, no K9/K11, 0 taker exits; 0 maker orders inside the last 60 s, 0 send-time refusals (decision check caught all); 3 resting bids pulled by the late budget at 115 to 108 s, all canceled clean; no resting quote breached at the 180 s step itself this run (codex's drill case still unexercised); start mismatch was a paper-only ledger carryover from run 49356 (settled ledger-only, +$1 ledger vs venue) |
@@ -327,6 +329,12 @@ times (all fixed).
   numbers are census budgets, not our own P&L (see the report's lead's check).
 
 ## Our app (lessons from runs)
+
+- **2026-12-09 · K11 again on a price-improved T-90 flatten (run `20261209T153600Z-2659`, 12:08 PM ET),
+  cleared by Claude at 12:13.** Ask 2 @ 0.57 filled at `lastPx` 0.58 (+$0.02), venue commission $0.03
+  vs ~$0.05 booked (+$0.02): +$0.04, venue right. Same case as 11:03; the fix (`9f76e15`) only loads at the next start. Auto-release didn't fire within 5 min: the 17:05 settlement
+  landed inside the 180 s hold and put the check back to pending, restarting the clock. Slow, not wrong.
+  Operating lesson: a Monitor on the events log now alerts on every kill switch.
 
 - **2026-12-09 · Locking in a won window lifts sim win share 49% -> 60% (+22% relative), mean
   unchanged.** Stop quoting a window once flat with its fills up >= 1c (`lock_win_c`, sim and live
