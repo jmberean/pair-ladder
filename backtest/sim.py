@@ -177,6 +177,20 @@ class BacktestConfig:
     # position at the touch it would close at, less the taker fee) is down `add_gate_loss_c` cents
     # or more, quote only the side that reduces the position. 0 = off.
     add_gate_loss_c: float = 0.0
+    # z gates (room winsloss C1/C2, Dec 9). z = inverse-normal of the model's P(Up) for the
+    # averaged settlement (index vs K in sd units of what is left). `open_z_gate`: no OPENING quote
+    # (one that adds to |q|, or any quote when flat) against z when |z| >= it: no opening bid with
+    # z < 0, no opening ask with z > 0. 0 = off. `lock_release_z`: the flat lock (lock_win_c) is
+    # skipped while the last position's direction (long Up = +) agrees with z, |z| >= this, and at
+    # least `lock_release_min_s` are left. 0 = off.
+    open_z_gate: float = 0.0
+    lock_release_z: float = 0.0
+    lock_release_min_s: float = 120.0
+    # Open on one side only (Dec 9 round-trip decomposition: favourite-side opens -0.45c a trip and
+    # all 10 trips losing > 30c; longshot opens +0.62c). "longshot": an opening quote (adds to |q|,
+    # or any quote when flat) only on the cheap side, i.e. bid while the mid is below 0.50 and ask
+    # while it is above. "favourite": the reverse. "" = both (live).
+    open_only: str = ""
 
 
 @dataclass(frozen=True)
@@ -658,6 +672,8 @@ def simulate_window(
     peak_abs_q = 0.0
     last_fill_ms: dict[str, int] = {}   # side -> last maker fill (fill_pause_s)
     pos_open_ms = [None]                # when the current position opened (close_ramp_c)
+    open_dir = [0]                      # +1 long Up / -1 short Up for the last position opened
+    last_z = [None]                     # z from the latest model fair (open_z_gate, lock_release_z)
     sim_fills: list[BacktestFill] = []
 
     post_only_rejects = 0
@@ -864,6 +880,9 @@ def simulate_window(
 
         if book_refreshed or p_model_at_book is None:
             p_model_at_book = fv_base.p_model
+        pm = fv_base.p_model
+        last_z[0] = (statistics.NormalDist().inv_cdf(min(max(pm, 1e-6), 1 - 1e-6))
+                     if pm is not None else None)
 
         # Spot-driven cancel-first: when quoting centers on mid (`model_weight == 0.0`),
         # propagate between-book spot innovations (`fair.propagate`, the live app's function)
@@ -994,6 +1013,18 @@ def simulate_window(
                     return replace(w, price=round(min(w.price + x, cap, 0.99), 2))
                 return w
             wants = [inside(w) for w in wants]
+        if cfg.open_only in ("longshot", "favourite") and seen_book.mid is not None:
+            fav_side = "bid" if seen_book.mid > 0.5 else "ask"
+            blocked_side = fav_side if cfg.open_only == "longshot" else (
+                "ask" if fav_side == "bid" else "bid")
+            def opening_(w):
+                return abs(inventory) <= 1e-9 or (w.side == "bid") == (inventory > 0)
+            wants = [w for w in wants if not (opening_(w) and w.side == blocked_side)]
+        if cfg.open_z_gate > 0 and last_z[0] is not None and abs(last_z[0]) >= cfg.open_z_gate:
+            z = last_z[0]
+            def opening(w):
+                return abs(inventory) <= 1e-9 or (w.side == "bid") == (inventory > 0)
+            wants = [w for w in wants if not (opening(w) and (w.side == "bid") == (z < 0))]
         if cfg.add_gate_loss_c > 0 and abs(inventory) > 1e-9 and sim_fills:
             px = seen_book.bid if inventory > 0 else seen_book.ask
             if px is not None:
@@ -1107,7 +1138,11 @@ def simulate_window(
                 and cfg.strategy_mode != "naive_touch" and sim_fills and abs(inventory) <= 1e-9):
             cash = sum((-1 if f.maker_buys_up else 1) * f.price * f.qty - f.fee_usd
                        for f in sim_fills)
-            if ((cfg.lock_win_c > 0 and cash * 100 >= cfg.lock_win_c - 1e-9)
+            z = last_z[0]
+            release = (cfg.lock_release_z > 0 and z is not None and abs(z) >= cfg.lock_release_z
+                       and open_dir[0] * z > 0
+                       and end_ms - t_ms >= cfg.lock_release_min_s * 1000)
+            if ((cfg.lock_win_c > 0 and cash * 100 >= cfg.lock_win_c - 1e-9 and not release)
                     or (cfg.lock_flat_after_s > 0
                         and end_ms - t_ms < cfg.lock_flat_after_s * 1000)):
                 advance_accounting(t_ms, "locked: flat")
@@ -1279,6 +1314,7 @@ def simulate_window(
                         pos_open_ms[0] = None
                     elif was_flat or pos_open_ms[0] is None:
                         pos_open_ms[0] = t_ms
+                        open_dir[0] = 1 if inventory > 0 else -1
                     in_race = o.cancel_sent_ms is not None
                     sim_fills.append(
                         BacktestFill(

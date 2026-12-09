@@ -53,7 +53,8 @@ FORBIDDEN = re.compile(r"(loss|_usd$|kill|guard|halt|limit|max_open|stop_usd|ses
 CONFIG_OK = {"reduce_outside_band", "reduce_outside_band_losing_only", "reduce_to_close",
              "reduce_to_close_stop_s", "late_open_gate_s", "reduce_wider_c", "close_inside_c",
              "close_ramp_c", "min_spread_c", "flatten_at_s", "lock_win_c", "lock_flat_after_s",
-             "spot_cancel_first", "use_exit_manager", "lock_mark", "stop_loss_c", "add_gate_loss_c"}
+             "spot_cancel_first", "use_exit_manager", "lock_mark", "stop_loss_c", "add_gate_loss_c",
+             "open_z_gate", "lock_release_z", "lock_release_min_s", "open_only"}
 
 
 def confirm_days() -> list[str]:
@@ -184,6 +185,9 @@ def run_job(args) -> dict:
     the room's config overrides."""
     day, name, pv, cv = args
     import sim_sweep_20261208 as sw
+    # A switch that exists on both sides (e.g. reduce_outside_band) is read from either by the
+    # sim, so a config override must reach the params too, or it is silently ignored.
+    pv = {**pv, **{k: v for k, v in cv.items() if k in SHARED}}
     p = replace(sw.base_params(), **FEE, **pv)
     sw.VARIANTS[name] = ({**FEE, **pv}, {**{k: getattr(p, k) for k in SHARED}, **cv})
     r = sw.run_one(day, name, None)

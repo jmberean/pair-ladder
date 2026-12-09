@@ -335,6 +335,18 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 · Outside review (advanced model, `gemini_resp.md`) and its diagnostic: every big loss is a
+  favourite-side open; one-side quoting and z gates flip sign between days.** Round trips under the live posture,
+  Dec 7 to 8 (`scripts/roundtrip_decomp_20261209.py`, `reports/roundtrip_decomp_20261209.txt`): all 10 trips losing
+  > 30c opened on the favourite side; favourite opens -0.45c a trip (held to settlement -2.49c), longshot opens
+  +0.62c (held +1.73c); band-exception closes lose 433c; the lock forgoes +1.12c a trip (+225c over two days, 54%
+  positive), so it costs mean and buys win share. As policies (sim bench, explore Dec 7 / confirm Dec 8): favourite-
+  only opens +1.1c, win 73% on Dec 7 but -0.9c, 63% vs 65% on Dec 8; longshot-only -1.1c, 51% on Dec 7; room
+  winsloss C1 "no opening quote against z" at |z| >= 1.0 +0.7c / 64% on Dec 7, -0.5c / 62% on Dec 8; z-conditioned
+  lock release no effect. Per-trip splits don't carry over to policies (removing a side changes which trades happen),
+  and the favourite side's worth changes by day. Bench fix: a config override of a switch that also exists in
+  LiveParams (e.g. `reduce_outside_band`) was silently ignored; now applied to both (room winsloss flagged the zero).
+
 - **2026-12-09 · With lock + ramp the sim breaks even because losses are twice the size of wins; a window
   stop-loss makes it worse.** Live posture, Dec 7 to 8, 219 traded windows: won 62%, mean -0.16c; wins avg
   +9.7c, losses -17.7c, and the loss sits in round trips closed after an adverse move (leftover ~0, exit fees
