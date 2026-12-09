@@ -335,6 +335,14 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 · With lock + ramp the sim breaks even because losses are twice the size of wins; a window
+  stop-loss makes it worse.** Live posture, Dec 7 to 8, 219 traded windows: won 62%, mean -0.16c; wins avg
+  +9.7c, losses -17.7c, and the loss sits in round trips closed after an adverse move (leftover ~0, exit fees
+  0.4c). Windows that peaked at |q| >= 2 are 26% of traded and lose 420c; the rest make +385c. A per-window
+  stop on marked P&L with a taker close (`stop_loss_c`, sim only) at 10/15/20/30c: -1.6/-2.2/-0.9/-2.4c on
+  Dec 7, win share no better: adverse moves come back enough that cutting them books the loss. Dead.
+  `scripts/loss_anatomy_20261209.py`, `reports/loss_anatomy_20261209.txt`.
+
 - **2026-12-09 · Around lock 1c + ramp 8c the sim is flat; the live setting stays.** Wave 6 (283 windows,
   paired vs old live): ramp 10 +0.59c win 63.5%, ramp 12 +0.05c 60.5%, + q_max 1 +0.72c 60.5% (odd 4.7%),
   + inv_gamma 0.05 +0.52c 65.2%, lock 2c +1.12c 61.4%; lock 1 + ramp 8 +1.03c 63.1%. All CIs span 0;

@@ -168,6 +168,11 @@ class BacktestConfig:
     # >= `lock_win_c` cents, quote only the side that reduces the position; flat, the flat lock
     # above then holds. Needs lock_win_c > 0.
     lock_mark: bool = False
+    # Window stop-loss (Dec 9 loss anatomy: losing windows avg -17.7c vs wins +9.7c, all in round
+    # trips closed after an adverse move): once the window's cash plus the position marked at the
+    # touch it would close at, less the taker fee, is down `stop_loss_c` cents or more, close the
+    # position with one taker order (a risk exit) and quote nothing more in the window. 0 = off.
+    stop_loss_c: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1047,8 +1052,31 @@ def simulate_window(
                 send_order(want, t_ms, fv.p)
 
     flat_done = [False]
+    stopped = [False]
 
     def evaluate(t_ms: int, *, book_refreshed: bool = False) -> None:
+        if cfg.stop_loss_c > 0 and cfg.strategy_mode != "naive_touch" and seen_book is not None:
+            if stopped[0]:
+                advance_accounting(t_ms, "window stop-loss: no quotes")
+                cancel_all(t_ms)
+                return
+            if sim_fills and active_exit is None:
+                cash = sum((-1 if f.maker_buys_up else 1) * f.price * f.qty - f.fee_usd
+                           for f in sim_fills)
+                held = abs(inventory) > 1e-9
+                px = (seen_book.bid if inventory > 0 else seen_book.ask) if held else 0.0
+                if px is not None:
+                    fee = (_taker_fee_net(p.api_taker_theta, p.taker_rebate, abs(inventory), px)
+                           if abs(inventory) > 1e-9 else 0.0)
+                    if (cash + inventory * px - fee) * 100 <= -cfg.stop_loss_c + 1e-9:
+                        stopped[0] = True
+                        advance_accounting(t_ms, "window stop-loss")
+                        cancel_all(t_ms)
+                        if abs(inventory) > 1e-9:
+                            send_exit(Exit(side="ask" if inventory > 0 else "bid",
+                                           qty=abs(inventory), price=float(px),
+                                           reason="window stop-loss"), t_ms)
+                        return
         if (cfg.flatten_at_s > 0 and cfg.strategy_mode != "naive_touch"
                 and t_ms >= end_ms - int(cfg.flatten_at_s * 1000)):
             if not flat_done[0] and abs(inventory) > 1e-9 and seen_book is not None:
