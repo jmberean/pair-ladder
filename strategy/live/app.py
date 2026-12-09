@@ -412,6 +412,11 @@ class LiveApp:
         self._exec_seen: set[str] = set()
         self._maker_q: dict[str, float] = {}
         self._exit_fee_booked: dict[str, Decimal] = {}
+        # Venue truth per order from its execution frames (Dec 9: a T-90 flatten bid 0.43
+        # filled at 0.41 with a 2c fee; the app booked 0.43 and 3c and K11 latched): executed
+        # quantity and the commission the venue says it collected.
+        self._venue_fee: dict[str, Decimal] = {}
+        self._venue_q: dict[str, float] = {}
         # oid -> (terminal state, cumQuantity) from a private frame: the venue's own execution
         # report that the order is done, so a dropped order needs no lookup (Dec 8 run 77893:
         # a lookup and a positions read after every cancel ack starved creates of rate tokens)
@@ -1139,10 +1144,14 @@ class LiveApp:
         return max(0.0, q1 - m) - max(0.0, q0 - m)
 
     def _note_executions(self, t: float, msg) -> None:
-        """Record each fill execution's aggressor flag for orders this run tracks. If an exit
-        fill was already booked with a taker fee that the venue now shows it did not charge,
-        refund the over-booked fee in the cash model so K11 does not trip on it."""
-        found: list[tuple[str, str, float, bool]] = []
+        """Take each fill execution of an order this run tracks as the venue's truth.
+
+        Maker quantity (`aggressor: false`) is recorded so exits filled as maker book no taker
+        fee. A fill at a better price than the order's limit (`lastPx`; taker price
+        improvement) moves the cash model by the difference at once. For exits, the fee booked
+        is trued up to the venue's `commissionNotionalCollected` once every executed contract
+        is booked (here or at the end of `_on_fill`), so K11 does not trip on either."""
+        found: list[tuple[str, str, float, bool, float | None, Decimal | None]] = []
 
         def walk(obj) -> None:
             if isinstance(obj, dict):
@@ -1150,35 +1159,62 @@ class LiveApp:
                 if isinstance(e, dict) and e.get("type") == "EXECUTION_TYPE_FILL":
                     oid = (e.get("order") or {}).get("id")
                     eid = e.get("id")
-                    with contextlib.suppress(TypeError, ValueError):
+                    with contextlib.suppress(TypeError, ValueError, ArithmeticError):
                         if isinstance(oid, str) and isinstance(eid, str):
+                            px = (e.get("lastPx") or {}).get("value")
+                            fee = (e.get("commissionNotionalCollected") or {}).get("value")
                             found.append((oid, eid, float(e.get("lastShares") or 0.0),
-                                          e.get("aggressor") is False))
+                                          e.get("aggressor") is False,
+                                          float(px) if px is not None else None,
+                                          Decimal(str(fee)) if fee is not None else None))
                 for v in obj.values():
                     walk(v)
             elif isinstance(obj, list):
                 for v in obj:
                     walk(v)
         walk(msg)
-        for oid, eid, qty, maker in found:
+        for oid, eid, qty, maker, px, fee in found:
             if eid in self._exec_seen or oid not in self.orders:
                 continue
             self._exec_seen.add(eid)
-            if not maker or qty <= 0:
+            if qty <= 0:
                 continue
-            self._maker_q[oid] = self._maker_q.get(oid, 0.0) + qty
             o = self.orders[oid]
-            booked = self._exit_fee_booked.get(oid)
-            if not o.exit or booked is None:
-                continue
+            self._venue_q[oid] = self._venue_q.get(oid, 0.0) + qty
+            if fee is not None:
+                self._venue_fee[oid] = self._venue_fee.get(oid, Decimal(0)) + fee
+            if maker:
+                self._maker_q[oid] = self._maker_q.get(oid, 0.0) + qty
+            if px is not None and 0.0 < px < 1.0 and abs(px - o.price) > 1e-9:
+                adj = (o.price - px) * qty if o.side == "bid" else (px - o.price) * qty
+                self.cashm.flow(t, adj)
+                self.log("price_correction", order=oid, limit=o.price, fill_px=px, qty=qty,
+                         cash=round(adj, 6), why="filled at a better price than the limit")
+            if fee is not None or maker:
+                self._true_up_exit_fee(t, o)
+
+    def _true_up_exit_fee(self, t: float, o: Order, filled: float | None = None) -> None:
+        """Set an exit's booked fee to what the venue collected, once all its executed
+        quantity is booked. Without a venue fee figure, fall back to the maker-quantity rule."""
+        booked = self._exit_fee_booked.get(o.id)
+        if not o.exit or booked is None:
+            return
+        if filled is None:
             filled = o.qty - o.leaves
+        vq = self._venue_q.get(o.id, 0.0)
+        if o.id in self._venue_fee:
+            if vq <= 0 or filled + 1e-9 < vq:
+                return
+            should = self._venue_fee[o.id]
+            why = "venue commission"
+        else:
             should = self._exit_fee_delta(o, 0.0, filled)
-            excess = booked - should
-            if excess > 0:
-                self._exit_fee_booked[oid] = should
-                self.cashm.taker_fee(t, -float(excess), self.p.taker_rebate)
-                self.log("fee_correction", order=oid, refund_gross=float(excess),
-                         why="exit filled as maker (aggressor false)")
+            why = "exit filled as maker (aggressor false)"
+        excess = booked - should
+        if excess != 0:
+            self._exit_fee_booked[o.id] = should
+            self.cashm.taker_fee(t, -float(excess), self.p.taker_rebate)
+            self.log("fee_correction", order=o.id, refund_gross=float(excess), why=why)
 
     def _book_delta(self, o: Order, delta: float, now: float) -> float:
         """Book a change in an order's cumulative fill: a fill if positive, a bust if negative.
@@ -1235,6 +1271,8 @@ class LiveApp:
             self.log("breaker", why=reason)
         self._ledger_fill(o, qty, now, intent, cum, q_before)
         self._write("fills", f.rec, sync=True)
+        if o.exit and not o.ghost and o.id in self._venue_fee:
+            self._true_up_exit_fee(now, o, cum)     # the caller sets leaves after this returns
         signed = qty if o.side == "bid" else -qty
         self._q_unbooked[o.slug] = self._q_unbooked.get(o.slug, 0.0) + signed
         if o.slug in self.settle_pos:   # a window already past its roll: its settlement counts this

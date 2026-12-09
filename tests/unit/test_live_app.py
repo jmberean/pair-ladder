@@ -2615,3 +2615,35 @@ def test_exit_taker_execution_keeps_its_fee(tmp_path, monkeypatch):
     app._on_fill(o, 2.0, clock[0])
     assert app.fills[-1].fee_gross == pytest.approx(float(app._taker_fee_delta(o, 0.0, 2.0)))
     assert app.fills[-1].rec["liquidity"] == "taker"
+
+
+def _exec_frame_px(oid: str, eid: str, qty: float, px: float, fee: str) -> str:
+    return json.dumps({"orderSubscriptionUpdate": {"execution": {
+        "id": eid, "type": "EXECUTION_TYPE_FILL", "lastShares": f"{qty:.4f}",
+        "lastPx": {"value": f"{px:.4f}"}, "aggressor": True,
+        "commissionNotionalCollected": {"value": fee},
+        "order": {"id": oid, "cumQuantity": qty, "leavesQuantity": 0}}}})
+
+
+@pytest.mark.parametrize("frame_first", [True, False])
+def test_taker_exit_price_improvement_and_venue_fee_are_booked(tmp_path, monkeypatch,
+                                                               frame_first):
+    """Dec 9 K11: a T-90 flatten bid 0.43 filled at 0.41 with a 2c fee; the app booked 0.43
+    and 3c. The cash model must end where the venue's cash does, frame before or after."""
+    clock, venue, ledger, app = _fee_env(tmp_path, monkeypatch)
+    o = Order("fx4", SLUG, "bid", 0.43, 1.0, 1.0, clock[0], 0.365, exit=True,
+              intent="ORDER_INTENT_BUY_LONG")
+    app.orders[o.id] = o
+    before = app.cashm.expected(0.0)
+    fr = _exec_frame_px(o.id, "e4", 1.0, 0.41, "0.0200")
+    if frame_first:
+        app.on_private_frame(clock[0], fr)
+    app._on_fill(o, 1.0, clock[0])
+    o.leaves = 0.0
+    if not frame_first:
+        app.on_private_frame(clock[0], fr)
+    # the venue's commission is the gross fee; the cash model nets the API rebate as elsewhere
+    venue_cash_change = -0.41 - 0.02 * (1.0 - app.p.taker_rebate)
+    assert app.cashm.expected(0.0) == pytest.approx(before + venue_cash_change)
+    app.on_private_frame(clock[0], fr)              # a repeat is a no-op
+    assert app.cashm.expected(0.0) == pytest.approx(before + venue_cash_change)

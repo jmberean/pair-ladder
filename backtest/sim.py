@@ -144,6 +144,12 @@ class BacktestConfig:
     # `reduce_wider_c` further from the reservation price (ask up, bid down). Outside the band
     # (reduce_outside_band) it is left at the normal price. 0 = off.
     reduce_wider_c: float = 0.0
+    # Consistency round (Dec 9): with a position, price the closing quote this many cents more
+    # aggressively (bid up / ask down), never crossing the other side's touch. 0 = off.
+    close_inside_c: float = 0.0
+    # Quote only while the venue spread is at least this wide (cents); with a position, the
+    # closing side keeps quoting. 0 = off. (2c+ spread windows won more, Dec 6 to 8.)
+    min_spread_c: float = 0.0
     # Flatten at T-x: at `flatten_at_s` before the close, cancel everything, stop quoting for the
     # rest of the window, and close any position with one taker order that walks the book (forced
     # exit, order latency and the taker fee as `api_taker_theta`/`taker_rebate`). 0 = off.
@@ -627,6 +633,7 @@ def simulate_window(
 
     inventory = 0.0
     peak_abs_q = 0.0
+    last_fill_ms: dict[str, int] = {}   # side -> last maker fill (fill_pause_s)
     sim_fills: list[BacktestFill] = []
 
     post_only_rejects = 0
@@ -932,6 +939,10 @@ def simulate_window(
 
         wants, r = target_quotes(p, fv.p, h, inventory, seen_book, empty_own, cfg.tick,
                                  left_s=float(window_end) - now)
+        if (cfg.min_spread_c > 0 and seen_book.bid is not None and seen_book.ask is not None
+                and (seen_book.ask - seen_book.bid) * 100 < cfg.min_spread_c - 1e-6):
+            wants = [w for w in wants
+                     if abs(inventory) > 1e-9 and (w.side == "ask") == (inventory > 0)]
         if reduce_only:
             wants = [w for w in wants if (w.side == "ask") == (inventory > 0)]
         elif cfg.reduce_wider_c > 0 and abs(inventory) > 1e-9:
@@ -943,6 +954,20 @@ def simulate_window(
                     return replace(w, price=max(0.01, round(w.price - x, 2)))
                 return w
             wants = [wider(w) for w in wants]
+        if cfg.close_inside_c > 0 and abs(inventory) > 1e-9:
+            x = cfg.close_inside_c / 100
+            def inside(w):
+                if w.side == "ask" and inventory > 0:
+                    floor = (seen_book.bid + cfg.tick) if seen_book.bid is not None else w.price
+                    return replace(w, price=round(max(w.price - x, floor, 0.01), 2))
+                if w.side == "bid" and inventory < 0:
+                    cap = (seen_book.ask - cfg.tick) if seen_book.ask is not None else w.price
+                    return replace(w, price=round(min(w.price + x, cap, 0.99), 2))
+                return w
+            wants = [inside(w) for w in wants]
+        if p.fill_pause_s > 0:
+            wants = [w for w in wants
+                     if t_ms - last_fill_ms.get(w.side, -10**18) >= p.fill_pause_s * 1000]
         if (cfg.late_open_gate_s > 0 and float(window_end) - now < cfg.late_open_gate_s
                 and losing):
             wants = [w for w in wants if (w.side == "ask") == (inventory > 0)]
@@ -1170,6 +1195,7 @@ def simulate_window(
                     o.leaves -= got
                     inventory += got if is_bid else -got
                     peak_abs_q = max(peak_abs_q, abs(inventory))
+                    last_fill_ms[o.side] = t_ms
                     in_race = o.cancel_sent_ms is not None
                     sim_fills.append(
                         BacktestFill(
