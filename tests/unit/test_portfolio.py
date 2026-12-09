@@ -267,3 +267,27 @@ def test_a_failing_ledger_read_answers_an_error_and_keeps_the_snapshot(app_env, 
     snap = app.snapshot()
     assert snap["portfolio"] == {"error": "OSError: ledger unreadable"}
     assert "kill_switches" in snap and "now" in snap
+
+
+def test_total_is_anchored_on_the_venue_balance_and_shows_the_ledger_gap(tmp_path: Path):
+    """2026-12-09: a flatten filled as maker was booked with a 0.04 taker fee; the ledger total
+    then understated the venue's. The total follows the venue; ledger_gap shows the drift."""
+    led = Ledger(tmp_path / "ledger")
+    record_history(led)
+    pnl = ledger_pnl(led.rows())
+    assert pnl["first_balance"] == pytest.approx(100.0)
+    assert pnl["capital_after_first_balance"] == pytest.approx(0.0)
+    venue_cash = float(led.expected_cash()) + 0.04          # the venue charged 0.04 less
+    p = portfolio(venue_cash, {"B": -5.0}, {"B": 0.30}, ledger=pnl)
+    assert p["total"] == pytest.approx(0.66 + 3.5 + 0.04)
+    assert p["ledger_gap"] == pytest.approx(0.04)
+    assert p["ledger_realized"] == pytest.approx(0.66)
+    assert p["realized"] == pytest.approx(p["total"] - p["unrealized"])
+
+
+def test_deposits_after_the_first_balance_are_not_p_and_l(tmp_path: Path):
+    led = Ledger(tmp_path / "ledger")
+    led.record_balance(10, local_ts=DAY)
+    led.record_cash(5, kind="deposit", ref="dep-2", local_ts=DAY + 1)
+    p = portfolio(15.0, {}, {}, ledger=ledger_pnl(led.rows()))
+    assert p["total"] == pytest.approx(0.0) and p["ledger_gap"] == pytest.approx(0.0)

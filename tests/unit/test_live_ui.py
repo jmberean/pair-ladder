@@ -145,7 +145,7 @@ def test_page_has_banner_and_switch_hooks():
                        "/api/approve-rule", "/api/reset-recon", "textEl(", "esc(",
                        'id="halt-k11"', 'id="halt-ledger"', 'id="halt-k10"', 'id="halt-k14"',
                        'id="halt-reject"', "k11_balance", "ledger_write", "k10_fill_busted",
-                       "k14_day_loss", "reject latch", "esc(String(r.slug"):
+                       "k14_day_loss", "reject latch", "esc(winLabel(r.slug"):
             assert needle in html, needle
         for path in HALT_RESETS:
             assert path in html, path

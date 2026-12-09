@@ -165,9 +165,9 @@
   </section>
 
   <section class="panel c4"><div class="label">Fills</div>
-    <table><thead><tr><th>time</th><th>side</th><th>price</th><th>qty</th><th>5 s mk</th></tr></thead><tbody id="fills"></tbody></table></section>
+    <div style="max-height:420px;overflow-y:auto"><table><thead><tr><th>time</th><th>window</th><th>side</th><th>price</th><th>qty</th><th>5 s mk</th></tr></thead><tbody id="fills"></tbody></table></div></section>
   <section class="panel c4"><div class="label">Windows settled</div>
-    <table><thead><tr><th>window</th><th>won</th><th>fills</th><th>P&amp;L</th></tr></thead><tbody id="results"></tbody></table>
+    <div style="max-height:320px;overflow-y:auto"><table><thead><tr><th>window</th><th>won</th><th>fills</th><th>P&amp;L</th></tr></thead><tbody id="results"></tbody></table></div>
     <div class="label" style="margin-top:14px">Counters</div><div class="kv" id="stats"></div></section>
   <section class="panel c4"><div class="label">Event feed</div><div class="feed" id="feed"></div></section>
   <section class="panel c12" id="switches" hidden><div class="label">Kill switches and breakers</div>
@@ -179,7 +179,19 @@ const TOKEN = "__TOKEN__";
 const $ = id => document.getElementById(id);
 const fmt = (v, d = 2) => v === null || v === undefined || Number.isNaN(v) ? "—" : Number(v).toFixed(d);
 const usd = v => v === null || v === undefined ? "—" : (v < 0 ? "−$" : "$") + Math.abs(v).toFixed(2);
-const tm = t => new Date(t * 1000).toISOString().slice(11, 19);
+// Every time on the page is US Eastern, 12-hour (user, Dec 9).
+const ET = {timeZone: "America/New_York", hour: "numeric", minute: "2-digit"};
+const tm = t => new Date(t * 1000).toLocaleTimeString("en-US", {...ET, second: "2-digit"});
+const hm = t => new Date(t * 1000).toLocaleTimeString("en-US", ET);
+// A window's start from its slug (`...-2026-12-09-1430z`, UTC), as Eastern time; "" if no match.
+const slugStart = slug => {
+  const m = /(\d{4})-(\d{2})-(\d{2})-(\d{2})(\d{2})z$/.exec(String(slug ?? ""));
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) / 1000 : null;
+};
+const winLabel = (slug, len) => {
+  const t0 = slugStart(slug);
+  return t0 === null ? String(slug ?? "").slice(-6) : `${hm(t0)}–${hm(t0 + (len || 300))}`;
+};
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const show = v => v === null || v === undefined ? "—" : typeof v === "string" ? v : JSON.stringify(v);
 let last = null, stopped = false, ruleKey = null, reconKey = null;
@@ -221,7 +233,7 @@ function render(s) {
   else if (quoting) { cls = "live"; txt = "quoting"; }
   pill.className = "pill " + cls; pill.textContent = txt;
   $("why").textContent = s.reason ? "▸ " + s.reason : (quoting ? "▸ all checks pass" : "");
-  $("clock").textContent = tm(s.now) + " UTC · up " + Math.floor(s.uptime_s / 60) + "m";
+  $("clock").textContent = tm(s.now) + " ET · up " + Math.floor(s.uptime_s / 60) + "m";
   $("btnPause").textContent = s.manual_pause || s.wind_down ? "Resume" : "Pause";
   $("btnPause").title = s.wind_down ? "Resume quoting; this also cancels the wind-down" : "";
   $("btnWind").disabled = !!s.wind_down;
@@ -245,11 +257,12 @@ function render(s) {
     $("left").textContent = Math.floor(left / 60) + ":" + String(Math.floor(left % 60)).padStart(2, "0");
     $("ringc").setAttribute("stroke-dasharray", (100 * left / total).toFixed(1) + " 100");
     $("wstate").textContent = (s.window.state || "").replace("MARKET_STATE_", "").toLowerCase() || "—";
-    $("slug").textContent = s.window.slug;
+    $("slug").textContent = winLabel(s.window.slug, s.window.end - s.window.start) + " ET · " + s.window.slug;
   } else { $("left").textContent = "—"; $("slug").textContent = "no live window"; }
   $("mk").textContent = s.markout_avg_c === null ? "—" : fmt(s.markout_avg_c, 2) + "c";
   sign($("mk"), s.markout_avg_c || 0);
-  $("fillsn").textContent = s.stats.fills + " fills · " + s.stats.exits + " exits";
+  $("fillsn").textContent = s.stats.fills + " fills · " + s.stats.exits + " exit-manager exits · " +
+    (s.stats.flattens || 0) + " flattens";
 
   $("fair").textContent = fmt(s.fair, 3); $("model").textContent = fmt(s.model, 3);
   $("mid").textContent = s.bid !== null && s.ask !== null ? fmt((s.bid + s.ask) / 2, 3) : "—";
@@ -265,11 +278,11 @@ function render(s) {
   $("exch").innerHTML = Object.entries(s.exchanges || {}).map(([n, e]) =>
     `<span class="dot"><i class="${e.ok ? "ok" : ""}"></i>${esc(n)}</span>`).join("");
 
-  $("fills").innerHTML = (s.fills || []).slice().reverse().slice(0, 12).map(f =>
-    `<tr><td>${tm(f.t)}</td><td class="${f.side === "bid" ? "pos" : "neg"}">${f.exit ? "exit " : ""}${f.side === "bid" ? "BUY" : "SELL"}</td>
+  $("fills").innerHTML = (s.fills || []).slice().reverse().map(f =>
+    `<tr><td>${tm(f.t)}</td><td>${esc(slugStart(f.slug) === null ? String(f.slug ?? "").slice(-6) : hm(slugStart(f.slug)))}</td><td class="${f.side === "bid" ? "pos" : "neg"}">${f.exit ? "exit " : ""}${f.side === "bid" ? "BUY" : "SELL"}</td>
      <td>${fmt(f.price)}</td><td>${fmt(f.qty, 2)}</td><td class="${(f.markout_c || 0) >= 0 ? "pos" : "neg"}">${f.markout_c === null ? "…" : fmt(f.markout_c, 2) + "c"}</td></tr>`).join("");
   $("results").innerHTML = (s.results || []).slice().reverse().map(r =>
-    `<tr><td>${esc(String(r.slug ?? "").slice(-6))}</td><td>${r.up_won ? "UP" : "DOWN"}</td><td>${esc(r.fills)}</td>
+    `<tr><td>${esc(winLabel(r.slug, r.window_s))}</td><td>${r.up_won ? "UP" : "DOWN"}</td><td>${esc(r.fills)}</td>
      <td class="${r.pnl >= 0 ? "pos" : "neg"}">${usd(r.pnl)}</td></tr>`).join("");
   $("stats").innerHTML = Object.entries(s.stats).map(([k, v]) => `<div>${esc(k)}</div><div>${esc(v)}</div>`).join("");
   $("feed").innerHTML = (s.events || []).slice().reverse().map(e => {
@@ -304,7 +317,7 @@ function renderRuleBanner(s) {
     box.append(textEl("div", "sub", "The rule monitor is paused. Check the venue's market metadata first."));
     return;
   }
-  const seen = rc.slug ? ` · change seen in ${rc.slug}` + (rc.detected_at ? ` at ${tm(rc.detected_at)} UTC` : "") : "";
+  const seen = rc.slug ? ` · change seen in ${rc.slug}` + (rc.detected_at ? ` at ${tm(rc.detected_at)} ET` : "") : "";
   box.append(textEl("div", "sub", `${rc.product}${seen} · approved baseline ${rc.baseline_regime_id || "?"} · live rules ${live || "?"}`));
   if (rc.new_regime_id) {
     const table = document.createElement("table");
