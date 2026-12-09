@@ -47,6 +47,8 @@
   #portfolio > div:nth-child(2) > div { min-width: 90px; }
   /* window strip */
   .strip { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 8px; }
+  .viewtabs { margin-left: 4px; } .viewtabs button { font-size: 13px; padding: 4px 12px; }
+  .tag { display: inline-block; border: 1px solid var(--edge); border-radius: 4px; padding: 0 5px; margin: 1px 3px 1px 0; font-size: 11.5px; color: var(--muted); }
   .winsum { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 8px; font-size: 13px; }
   .winsum b { font-size: 17px; margin-left: 4px; }
   .chip { width: 30px; height: 30px; border-radius: 5px; display: flex; align-items: center; justify-content: center;
@@ -111,6 +113,7 @@
 <body>
 <header>
   <div class="title">BTC 5m maker <small>live · $10 guard</small></div>
+  <div class="seg viewtabs"><button id="tabLive" class="on">Live</button><button id="tabHist">History</button></div>
   <div id="pill" class="pill idle" title="What the app is doing right now">connecting</div>
   <div class="now"><span id="why"></span><span class="raw" id="whyraw"></span></div>
   <div id="windstate" class="windstate" hidden></div>
@@ -123,7 +126,7 @@
     <button class="stop" id="btnStop" title="Cancel every order and end the run. Any position is left to settle.">■ Stop</button>
   </div>
 </header>
-<main>
+<main id="liveView">
   <section class="banner" id="rulebanner" hidden aria-live="assertive"></section>
   <section class="banner recon" id="reconbanner" hidden aria-live="assertive"></section>
   <section class="banner recon" id="halt-k11" hidden aria-live="assertive"></section>
@@ -194,6 +197,21 @@
       <section class="panel c12"><div class="label">Event log <input class="filter" id="feedq" placeholder="filter, e.g. fill or kill"></div><div class="feed" id="feed"></div></section>
     </div>
   </details>
+</main>
+<main id="histView" hidden>
+  <section class="panel c12">
+    <div class="label">Past runs <span class="help" title="Every run recorded on this machine, newest first. P&amp;L is the venue balance change; the window columns count settled windows with a fill. Click a run for its windows.">?</span>
+      <span class="sub" style="margin:0 0 0 auto" id="histnote"></span></div>
+    <div class="winsum" id="histsum"></div>
+    <div class="scroll" style="max-height:420px"><table><thead><tr><th>started (ET)</th><th>length</th><th>ended by</th><th>settings</th><th>windows</th><th>win rate</th><th>P&amp;L</th><th>avg win</th><th>avg loss</th><th>worst</th><th>halts</th></tr></thead><tbody id="histrows"></tbody></table></div>
+  </section>
+  <section class="panel c12" id="histdetail" hidden>
+    <div class="label" id="histtitle"></div>
+    <div class="winsum" id="histdsum"></div>
+    <div class="strip" id="histstrip"></div>
+    <div class="sub" id="histhalts"></div>
+    <div class="scroll" style="max-height:340px"><table><thead><tr><th>window (ET)</th><th>result</th><th>fills</th><th>P&amp;L</th></tr></thead><tbody id="histwins"></tbody></table></div>
+  </section>
 </main>
 <div class="stopped" id="stopped">■ Run stopped: all orders cancelled<br><span style="font-size:14px;color:var(--muted)">reload this page after the next run starts</span></div>
 <script>
@@ -368,6 +386,82 @@ document.addEventListener("click", e => {
 $("showAll").onclick = () => { selWin = null; if (last) renderTables(last); };
 document.querySelectorAll("#span button").forEach(b => b.onclick = () => {
   spanS = +b.dataset.s; document.querySelectorAll("#span button").forEach(x => x.classList.toggle("on", x === b)); if (last) draw(last); });
+
+// ---- History tab: past runs from GET /api/history (read in a thread on the server) ----
+let hist = null, histSel = null, histTimer = null;
+function showView(v) {
+  $("liveView").hidden = v !== "live"; $("histView").hidden = v !== "hist";
+  $("tabLive").classList.toggle("on", v === "live"); $("tabHist").classList.toggle("on", v === "hist");
+  clearInterval(histTimer);
+  if (v === "hist") { loadHist(); histTimer = setInterval(loadHist, 60000); }
+}
+$("tabLive").onclick = () => showView("live");
+$("tabHist").onclick = () => showView("hist");
+if (location.hash === "#history") showView("hist");
+const mins = m => m === null || m === undefined ? "—" : m >= 60 ? `${Math.floor(m / 60)} h ${Math.round(m % 60)} min` : `${Math.round(m)} min`;
+const pct = v => v === null || v === undefined ? "—" : Math.round(100 * v) + "%";
+const dayTime = t => t ? new Date(t * 1000).toLocaleString("en-US", {timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit"}) : "—";
+function tags(r) {
+  const p = r.posture || {}, t = [];
+  if (p.lock_win_c) t.push(`lock ${p.lock_win_c}c`);
+  if (p.close_ramp_c) t.push(`ramp ${p.close_ramp_c}c`);
+  if (p.flatten_at_s) t.push(`flatten T-${p.flatten_at_s}`);
+  if (p.reduce_outside_band) t.push("band exception");
+  if (p.fast_nowcast && p.fast_nowcast !== "off") t.push(`fast feed ${p.fast_nowcast}`);
+  (r.ab || []).forEach(([k, v]) => { if (v) t.push(`A/B ${k} ${v}`); });
+  if (r.commit) t.push(r.commit + (r.dirty ? "*" : ""));
+  return t.map(x => `<span class="tag">${esc(x)}</span>`).join("");
+}
+async function loadHist() {
+  try {
+    const r = await fetch("/api/history", { cache: "no-store" });
+    if (!r.ok) { $("histnote").textContent = "History needs the app restarted on the new code (from the next run)."; return; }
+    hist = await r.json();
+    if (histSel === null) { const f = hist.find(x => x.status !== "running" && x.traded); histSel = f ? f.run : null; }
+    renderHist();
+  } catch (e) { $("histnote").textContent = "History unavailable: " + e.message; }
+}
+function renderHist() {
+  const rows = hist || [];
+  $("histnote").textContent = `${rows.length} runs · updated ${tm(Date.now() / 1000)} ET`;
+  const done = rows.filter(r => r.status !== "running");
+  const T = done.reduce((a, r) => (a.t += r.traded, a.w += r.won, a.p += (r.venue_pnl ?? r.window_pnl ?? 0), a), {t: 0, w: 0, p: 0});
+  const key = r => JSON.stringify([r.posture, (r.ab || []).filter(([, v]) => v)]);
+  const cur = done.find(r => r.traded), same = cur ? done.filter(r => key(r) === key(cur)) : [];
+  const agg = rs => rs.reduce((a, r) => (a.t += r.traded, a.w += r.won, a.p += (r.venue_pnl ?? r.window_pnl ?? 0), a.n += 1, a), {t: 0, w: 0, p: 0, n: 0});
+  const block = (name, A, tip) => `<span title="${tip}">${name}<b class="${A.p >= 0 ? "pos" : "neg"}">${usdS(A.p)}</b></span>` +
+    `<span>won<b>${A.t ? Math.round(100 * A.w / A.t) + "%" : "—"}</b> <span class="sub">${A.w} of ${A.t} windows, ${A.n} runs</span></span>`;
+  $("histsum").innerHTML = (same.length ? block("current settings", agg(same), "Finished runs with the same settings as the latest one") +
+    '<span class="sub" style="align-self:center">|</span>' : "") + block("all runs", agg(done), "Every finished run");
+  $("histrows").innerHTML = rows.map(r => `<tr class="click${r.run === histSel ? " sel" : ""}" data-run="${esc(r.run)}">
+    <td>${dayTime(r.started)}${r.status === "running" ? ' <span class="tag" style="color:var(--green)">running</span>' : ""}</td>
+    <td>${mins(r.minutes)}</td><td>${esc(r.status === "stopped" ? (r.exit_reason || "stopped") : r.status)}</td>
+    <td style="white-space:normal;max-width:360px">${tags(r)}</td>
+    <td>${r.traded}${r.windows > r.traded ? ` <span class="sub">/ ${r.windows}</span>` : ""}</td><td>${pct(r.win_rate)}</td>
+    <td class="${(r.venue_pnl ?? r.window_pnl) > 0 ? "pos" : (r.venue_pnl ?? r.window_pnl) < 0 ? "neg" : ""}">${usdS(r.venue_pnl ?? r.window_pnl)}</td>
+    <td class="pos">${r.avg_win === null ? "—" : usdS(r.avg_win)}</td><td class="neg">${r.avg_loss === null ? "—" : usdS(r.avg_loss)}</td>
+    <td class="neg">${r.worst === null || r.worst >= 0 ? "—" : usdS(r.worst)}</td>
+    <td>${r.halts.length ? `<span class="neg">${r.halts.length}</span>` : "0"}</td></tr>`).join("");
+  renderHistDetail();
+}
+function renderHistDetail() {
+  const r = (hist || []).find(x => x.run === histSel);
+  $("histdetail").hidden = !r; if (!r) return;
+  $("histtitle").textContent = `Run ${r.run} · ${dayTime(r.started)} ET · ${mins(r.minutes)} · ${r.exit_reason || r.status}`;
+  $("histdsum").innerHTML = `<span>win rate<b>${pct(r.win_rate)}</b> <span class="sub">${r.won} of ${r.traded}</span></span>` +
+    `<span>P&amp;L (venue)<b class="${(r.venue_pnl ?? 0) >= 0 ? "pos" : "neg"}">${usdS(r.venue_pnl ?? r.window_pnl)}</b></span>` +
+    `<span>avg win<b class="pos">${r.avg_win === null ? "—" : usdS(r.avg_win)}</b></span>` +
+    `<span>avg loss<b class="neg">${r.avg_loss === null ? "—" : usdS(r.avg_loss)}</b></span>` +
+    `<span>fills<b>${r.fills ?? "—"}</b></span><span>cash<b>${usd(r.cash_start)} → ${usd(r.cash_end)}</b></span>`;
+  const ws = r.window_list || [];
+  $("histstrip").innerHTML = ws.map(w => { const c = !w.fills ? "z" : w.pnl > 0 ? "w" : "l"; const t0 = slugStart(w.slug);
+    return `<div class="chip ${c}" title="${esc(winLabel(w.slug, w.window_s))} ET · ${w.fills} fills · ${usdS(w.pnl)}">:${t0 === null ? "" : String(new Date(t0 * 1000).getMinutes()).padStart(2, "0")}</div>`; }).join("");
+  $("histhalts").innerHTML = r.halts.length ? "Halts: " + r.halts.map(h => `${tm(h.t)} ET ${esc(h.name)}: ${esc(h.reason || "")}`).join(" · ") : "";
+  $("histwins").innerHTML = ws.slice().reverse().map(w => `<tr><td>${esc(winLabel(w.slug, w.window_s))}</td><td>${w.up_won ? "Up won" : "Down won"}</td><td>${esc(w.fills)}</td>
+    <td class="${w.pnl > 0 ? "pos" : w.pnl < 0 ? "neg" : ""}">${usdS(w.pnl)}</td></tr>`).join("") || '<tr><td colspan="4" class="sub">no settled windows</td></tr>';
+}
+$("histrows").addEventListener("click", e => { const tr = e.target.closest("tr[data-run]"); if (!tr) return;
+  histSel = histSel === tr.dataset.run ? null : tr.dataset.run; renderHist(); });
 
 function renderDiag(s) {
   const mid = s.bid !== null && s.ask !== null ? (s.bid + s.ask) / 2 : null;
