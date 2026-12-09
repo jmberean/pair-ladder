@@ -726,6 +726,9 @@ def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
     p = _asset_params(cfg, getattr(a, "asset", "btc"), getattr(a, "horizon", None))
     if p is None or _rebate_expired(p):
         return 2
+    if getattr(a, "fast_nowcast", None):
+        import dataclasses
+        p = dataclasses.replace(p, fast_nowcast=a.fast_nowcast)
     live_dir = Path(cfg["data_root"]) / "live"
     anchor = _open_day_anchor(live_dir)
     if anchor is None:
@@ -809,6 +812,8 @@ def cmd_us_paper(a: argparse.Namespace, cfg: dict) -> int:
     p = _asset_params(cfg, getattr(a, "asset", "btc"), getattr(a, "horizon", None))
     if p is None or _rebate_expired(p):
         return 2
+    if getattr(a, "fast_nowcast", None):
+        p = dataclasses.replace(p, fast_nowcast=a.fast_nowcast)
     if getattr(a, "step_inside", False):
         p = dataclasses.replace(p, **cfg.get("live_step", {}))
         print(f"step-inside mode: {cfg.get('live_step')}")
@@ -1572,6 +1577,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "check or the kill file)")
     ul.add_argument("--asset", choices=("btc", "eth", "sol", "xrp"), default="btc",
                     help="coin to quote; eth/sol/xrp use [live_alt] and the coin's Coinbase spot")
+    ul.add_argument("--fast-nowcast", choices=("off", "shadow", "main"),
+                    help="Coinbase Exchange + Binance.US fast ticks: off, shadow (logged only) "
+                         "or main (drive the nowcast); default: [live] fast_nowcast")
     ul.add_argument("--horizon", choices=("5m", "15m", "1h"),
                     help="window length (default: the config's); 1h adds [live_1h]")
     ul.add_argument("--skip-doc-check", action="store_true",
@@ -1584,6 +1592,9 @@ def build_parser() -> argparse.ArgumentParser:
     up_.add_argument("--ui-port", type=int, default=8766)
     up_.add_argument("--asset", choices=("btc", "eth", "sol", "xrp"), default="btc",
                      help="coin to quote; eth/sol/xrp use [live_alt] and the coin's Coinbase spot")
+    up_.add_argument("--fast-nowcast", choices=("off", "shadow", "main"),
+                    help="Coinbase Exchange + Binance.US fast ticks: off, shadow (logged only) "
+                         "or main (drive the nowcast); default: [live] fast_nowcast")
     up_.add_argument("--horizon", choices=("5m", "15m", "1h"),
                     help="window length (default: the config's); 1h adds [live_1h]")
     up_.add_argument("--latency-ms", type=float, default=150.0,

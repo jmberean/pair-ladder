@@ -144,6 +144,10 @@ use_kalman_nowcast = true
 # fit on the official 60 s index, Dec 6 evening + Dec 7. Its s_e and residual are logged in decision
 # rows (s_e_comp_bp, nowcast_resid_comp_bp); quoting keeps the median. Delete the line to turn off.
 nowcast_shadow_weights = { coinbase = 0.25, kraken = 0.09, bitstamp = 0.05, gemini = 0.02, cryptocom = 0.46, bullish = 0.14 }
+# Fast ticks (Coinbase Exchange ticker + Binance.US book ticker, Dec 9 lead-lag test: half of a
+# venue jump at t0 vs ~1/6 for the median). "shadow" logs them in the shadow columns (replacing the
+# weighted composite above); "main" drives the nowcast and Coinbase spot. `--fast-nowcast` overrides.
+fast_nowcast = "main"   # user, Dec 9: main from the next live run
 force_reconcile_min_s = 1.0   # forced reconciles at most once a second (Dec 7 run 2: 7-9 requests per quote cycle)
 min_requote_ms = 1500.0       # was 200; per-side placement cooldown (Dec 7 run 2 churn)
 stop_quoting_s = 60.0         # no quotes in the last 60 s (was 5). Dec 8 replay of 338 live fills: the 12 fills
