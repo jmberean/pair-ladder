@@ -339,6 +339,18 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 · Sim audit (two agents, `scratchpad/audit_a.md`, `audit_b.md`): the band result can't go straight
+  to live.** (a) Look-ahead: `extend_index` floored each 200 ms proxy calc to its second and kept the last, so second
+  s carried the value at s+0.8 s; fixed (ceil), band variants re-running. (b) Dec 8 isn't a holdout (lock/ramp were
+  picked on pooled Dec 6 to 8); Dec 9 is. (c) The sim's vol/nowcast are simpler than live (har5, Kalman, fast ticks),
+  so the cap's z differs. (d) Calibration on 22 live windows: sim fills 3.8 vs live 9.2 a window, P&L sign agrees
+  13 of 22, per-window P&L correlation 0.39; kill-switch pauses, requote cooldown and GTD aren't modelled. The sim
+  ranks quote-price changes; it doesn't measure dollars. Bench now also reports win share on windows both arms
+  traded, with per-variant seeds. Plan: if the fixed rerun and Dec 9 hold, A/B band + cap live on odd windows.
+- **2026-12-09 · Far behind the touch (sim, pre-fix index): 8 to 10c back gives positive 30 s markouts on both days
+  (+0.3 to +2.0c, CIs span 0), 118 to 264 fills a day, mean +1.0 / +0.2c a window at 10c.** Passes the review's kill
+  rule but leans on the sim's weakest part, the fill model. `reports/far_back_screen_20261209.txt`.
+
 - **2026-12-09 · First variant with mean > 0 on both days: move the band out to 0.28 to 0.44 (Up 6 to 22c / 78 to
   94c) and block opens while a 1-sd 10 s BTC move would swing Up by > 9 to 11c** (outside review's "delta cap",
   `delta_cap_c` in the sim and now the live app, off by default). Sim bench paired with the live posture, explore Dec 7 /

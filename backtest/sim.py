@@ -212,6 +212,12 @@ class BacktestConfig:
     # blocks it for this many seconds after the position opened. Closing quotes untouched.
     add_block_toward_k: bool = False
     add_cooldown_s: float = 0.0
+    # Far behind the touch (outside review exp 5): an opening quote rests `far_back_c` cents
+    # behind the best price of others (bid below their best bid, ask above their best ask) and is
+    # only re-priced once that target has moved `far_back_deadband_c` cents or more, so quotes age
+    # and fill only on sweeps. Closing quotes keep the normal logic. 0 = off.
+    far_back_c: float = 0.0
+    far_back_deadband_c: float = 3.0
     ramp_losing_until_s: float = 120.0
 
 
@@ -1126,6 +1132,20 @@ def simulate_window(
             why = "; ".join(f"{s} blocked: {r_}" for s, r_ in blocked.items()) or "inventory limit"
             advance_accounting(t_ms, why)
 
+        def opening_side(side):
+            return abs(inventory) <= 1e-9 or (side == "bid") == (inventory > 0)
+        if cfg.far_back_c > 0:
+            x = cfg.far_back_c / 100
+
+            def far(w):
+                if not opening_side(w.side):
+                    return w
+                ob = seen_book.best_excluding(w.side, empty_own[w.side])
+                if ob is None:
+                    return w
+                px = ob - x if w.side == "bid" else ob + x
+                return replace(w, price=round(min(0.99, max(0.01, px)), 2))
+            wants = [far(w) for w in wants]
         wanted = {w.side: w for w in wants}
         # Cancel-first evaluation of existing resting / pending orders
         for side in ("bid", "ask"):
@@ -1133,6 +1153,11 @@ def simulate_window(
             others_best = seen_book.best_excluding(side, empty_own[side])
             for o in side_orders(side):
                 if o.cancel_sent_ms is not None:
+                    continue
+                if cfg.far_back_c > 0 and opening_side(side):
+                    band = cfg.far_back_deadband_c / 100 - 1e-9
+                    if want is None or abs(o.price - want.price) >= band:
+                        send_cancel(o, t_ms)
                     continue
                 if not keep_resting(
                     o.side,

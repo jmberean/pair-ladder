@@ -56,7 +56,7 @@ CONFIG_OK = {"reduce_outside_band", "reduce_outside_band_losing_only", "reduce_t
              "spot_cancel_first", "use_exit_manager", "lock_mark", "stop_loss_c", "add_gate_loss_c",
              "open_z_gate", "lock_release_z", "lock_release_min_s", "open_only",
              "flatten_hold_absz", "flatten_hold_maxq", "fav_extra_c", "delta_cap_c",
-             "ramp_losing_only", "ramp_losing_until_s", "add_block_toward_k", "add_cooldown_s"}
+             "ramp_losing_only", "ramp_losing_until_s", "add_block_toward_k", "add_cooldown_s", "far_back_c", "far_back_deadband_c"}
 
 
 def confirm_days() -> list[str]:
@@ -209,7 +209,13 @@ def score(days: list[str], res: dict, name: str, rng) -> dict:
     win = lambda p, f: float(np.mean(p[f > 0] > 0)) if (f > 0).any() else float("nan")  # noqa: E731
     return {"n": len(keys), "mean_c": 100 * v.mean(), "base_mean_c": 100 * b.mean(),
             "diff_c": 100 * diff.mean(), "lo_c": 100 * np.percentile(bs, 2.5), "hi_c": 100 * np.percentile(bs, 97.5),
-            "win": win(v, fv), "base_win": win(b, fb), "traded": int((fv > 0).sum()), "sd": float(v.std())}
+            "win": win(v, fv), "base_win": win(b, fb), "traded": int((fv > 0).sum()), "sd": float(v.std()),
+            "base_traded": int((fb > 0).sum()),
+            # paired: windows both arms traded (sim audit, Dec 9: own-denominator win shares can
+            # flatter a variant that trades fewer windows)
+            "both": int(((fv > 0) & (fb > 0)).sum()),
+            "win_both": float(np.mean(v[(fv > 0) & (fb > 0)] > 0)) if ((fv > 0) & (fb > 0)).any() else float("nan"),
+            "base_win_both": float(np.mean(b[(fv > 0) & (fb > 0)] > 0)) if ((fv > 0) & (fb > 0)).any() else float("nan")}
 
 
 def passes(s: dict, confirm: bool, extra: dict) -> bool:
@@ -227,7 +233,6 @@ def run(spec: dict, out: Path, jobs_n: int) -> dict:
     spec = normalize(spec)
     jobs, refused = validate(spec)
     kill = {str(c.get("id")): c.get("kill") or {} for c in spec.get("candidates", [])}
-    rng = np.random.default_rng(7)
     res: dict = {}
     t0 = time.time()
 
@@ -242,7 +247,7 @@ def run(spec: dict, out: Path, jobs_n: int) -> dict:
     batch(EXPLORE, names)
     out_rows = []
     for cid, name, pv, cv in jobs:
-        s = score(EXPLORE, res, name, rng)
+        s = score(EXPLORE, res, name, np.random.default_rng(7))
         out_rows.append({"candidate": cid, "variant": name, "params": pv, "config": cv,
                          "explore": s, "explore_pass": passes(s, False, kill.get(cid, {}))})
     cdays = confirm_days()
@@ -251,9 +256,9 @@ def run(spec: dict, out: Path, jobs_n: int) -> dict:
         batch(cdays, go)
     for r in out_rows:
         if r["variant"] in go and cdays:
-            s = score(cdays, res, r["variant"], rng)
+            s = score(cdays, res, r["variant"], np.random.default_rng(7))
             r["confirm"], r["confirm_pass"] = s, passes(s, True, kill.get(r["candidate"], {}))
-            r["per_day"] = {d: score([d], res, r["variant"], rng) for d in cdays}
+            r["per_day"] = {d: score([d], res, r["variant"], np.random.default_rng(7)) for d in cdays}
     doc = {"explore_days": EXPLORE, "confirm_days": cdays, "refused": refused, "rows": out_rows,
            "secs": round(time.time() - t0), "rule": __doc__.split("Pre-registered rule")[1].split("\n\n")[0]}
     out.mkdir(parents=True, exist_ok=True)
@@ -272,12 +277,15 @@ def to_md(doc: dict) -> str:
         e = r["explore"]
         L.append(f"- **{r['variant']}** {json.dumps(r['params'] | r['config'])}: explore diff {f(e, 'diff_c')}c "
                  f"[{f(e, 'lo_c')}, {f(e, 'hi_c')}], win {100 * e.get('win', float('nan')):.0f}% vs base "
-                 f"{100 * e.get('base_win', float('nan')):.0f}% ({e.get('traded', 0)} traded) → "
+                 f"{100 * e.get('base_win', float('nan')):.0f}% ({e.get('traded', 0)} vs {e.get('base_traded', 0)} traded; "
+                 f"on the {e.get('both', 0)} both traded {100 * e.get('win_both', float('nan')):.0f}% vs "
+                 f"{100 * e.get('base_win_both', float('nan')):.0f}%) → "
                  f"{'PASS' if r['explore_pass'] else 'FAIL'}")
         if "confirm" in r:
             c = r["confirm"]
             L.append(f"  confirm diff {f(c, 'diff_c')}c [{f(c, 'lo_c')}, {f(c, 'hi_c')}], win {100 * c['win']:.0f}% vs "
-                     f"{100 * c['base_win']:.0f}%, mean {f(c, 'mean_c', 2)}c → {'PASS' if r['confirm_pass'] else 'FAIL'}; per day: " +
+                     f"{100 * c['base_win']:.0f}% ({c['traded']} vs {c['base_traded']} traded; both {100 * c['win_both']:.0f}% vs "
+                     f"{100 * c['base_win_both']:.0f}%), mean {f(c, 'mean_c', 2)}c → {'PASS' if r['confirm_pass'] else 'FAIL'}; per day: " +
                      "; ".join(f"{d[5:]} {f(s, 'diff_c')}c/{100 * s['win']:.0f}%" for d, s in r["per_day"].items() if s.get("n")))
     if doc["refused"]:
         L += ["", "Refused (not run):"] + [f"- {x}" for x in doc["refused"]]
