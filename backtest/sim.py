@@ -218,6 +218,15 @@ class BacktestConfig:
     # and fill only on sweeps. Closing quotes keep the normal logic. 0 = off.
     far_back_c: float = 0.0
     far_back_deadband_c: float = 3.0
+    # Sim fidelity (audit + outside review, Dec 9). `live_cadence`: the live app's per-side
+    # placement cooldown (`min_requote_ms`) and good-till-date refresh (a quote is cancel-replaced
+    # `gtd_refresh_s` before its `gtd_s` expiry). `queue_credit` False: no queue advance when
+    # orders behind ours cancel (only trades ahead of us move us up). Off/True = the old sim.
+    live_cadence: bool = False
+    queue_credit: bool = True
+    # Where the 10 s move cap takes z from: "model" (the model's P(Up)) or "mid" (the venue mid,
+    # z = inverse-normal of the mid; no dependence on our vol/nowcast; outside review).
+    delta_cap_src: str = "model"
     ramp_losing_until_s: float = 120.0
 
 
@@ -699,6 +708,7 @@ def simulate_window(
     inventory = 0.0
     peak_abs_q = 0.0
     last_fill_ms: dict[str, int] = {}   # side -> last maker fill (fill_pause_s)
+    last_place_ms: dict[str, int] = {}  # side -> last placement (live_cadence cooldown)
     pos_open_ms = [None]                # when the current position opened (close_ramp_c)
     open_dir = [0]                      # +1 long Up / -1 short Up for the last position opened
     open_mid = [None]                   # venue mid when the current position opened
@@ -1072,10 +1082,14 @@ def simulate_window(
                 return replace(w, price=round(min(0.99, max(0.01, px)), 2))
             wants = [back(w) for w in wants]
         cap = cfg.delta_cap_c or p.delta_cap_c          # same name in [live]: the live app's cap
-        if cap > 0 and last_z[0] is not None:
+        src = cfg.delta_cap_src if cfg.delta_cap_src != "model" else p.delta_cap_src
+        zc = last_z[0]
+        if src == "mid" and seen_book.mid is not None:
+            zc = statistics.NormalDist().inv_cdf(min(max(seen_book.mid, 1e-6), 1 - 1e-6))
+        if cap > 0 and zc is not None:
             nd = statistics.NormalDist()
             t_eff = max(20.0, float(window_end) - now - 40.0)
-            d10 = 100 * nd.pdf(last_z[0]) * math.sqrt(10.0 / t_eff)
+            d10 = 100 * nd.pdf(zc) * math.sqrt(10.0 / t_eff)
             if d10 > cap:
                 wants = [w for w in wants if not _opening(w)]
         if cfg.open_only in ("longshot", "favourite") and seen_book.mid is not None:
@@ -1154,6 +1168,10 @@ def simulate_window(
             for o in side_orders(side):
                 if o.cancel_sent_ms is not None:
                     continue
+                if (cfg.live_cadence and p.gtd_s > 0
+                        and t_ms - o.arrive_ms >= (p.gtd_s - p.gtd_refresh_s) * 1000):
+                    send_cancel(o, t_ms)          # live refreshes good-till-date quotes
+                    continue
                 if cfg.far_back_c > 0 and opening_side(side):
                     band = cfg.far_back_deadband_c / 100 - 1e-9
                     if want is None or abs(o.price - want.price) >= band:
@@ -1176,6 +1194,10 @@ def simulate_window(
         # Place new quotes only on sides with no active/pending/cancelling order (cancel-first)
         for side, want in wanted.items():
             if not side_orders(side):
+                if (cfg.live_cadence and p.min_requote_ms > 0
+                        and t_ms - last_place_ms.get(side, -10**18) < p.min_requote_ms):
+                    continue
+                last_place_ms[side] = t_ms
                 send_order(want, t_ms, fv.p)
 
     flat_done = [False]
@@ -1269,7 +1291,7 @@ def simulate_window(
                     at_or_behind = (
                         o.price <= touch + EPS if o.side == "bid" else o.price >= touch - EPS
                     )
-                    if at_or_behind:
+                    if at_or_behind and cfg.queue_credit:
                         o.queue_ahead = min(o.queue_ahead, shown)
 
         elif kind == "order_arrive":

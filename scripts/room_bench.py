@@ -56,7 +56,8 @@ CONFIG_OK = {"reduce_outside_band", "reduce_outside_band_losing_only", "reduce_t
              "spot_cancel_first", "use_exit_manager", "lock_mark", "stop_loss_c", "add_gate_loss_c",
              "open_z_gate", "lock_release_z", "lock_release_min_s", "open_only",
              "flatten_hold_absz", "flatten_hold_maxq", "fav_extra_c", "delta_cap_c",
-             "ramp_losing_only", "ramp_losing_until_s", "add_block_toward_k", "add_cooldown_s", "far_back_c", "far_back_deadband_c"}
+             "ramp_losing_only", "ramp_losing_until_s", "add_block_toward_k", "add_cooldown_s", "far_back_c", "far_back_deadband_c",
+             "live_cadence", "queue_credit", "delta_cap_src"}
 
 
 def confirm_days() -> list[str]:
@@ -178,14 +179,15 @@ def validate(spec: dict) -> tuple[list[tuple[str, str, dict, dict]], list[str]]:
 
 
 SHARED = ("close_inside_c", "close_ramp_c", "flatten_at_s", "lock_flat_after_s", "lock_win_c",
-          "reduce_outside_band", "spot_cancel_first", "delta_cap_c")
+          "reduce_outside_band", "spot_cancel_first", "delta_cap_c", "delta_cap_src")
 
 
 def run_job(args) -> dict:
     """One (day, variant): params = [live] + fee + the room's params; the sim switches that share a
     name with a live param follow the final params (so live's lock and ramp are in the base), then
     the room's config overrides."""
-    day, name, pv, cv = args
+    day, name, pv, cv, *rest = args
+    cv = {**(rest[0] if rest else {}), **cv}      # the spec's base_config, then the variant's
     import sim_sweep_20261208 as sw
     # A switch that exists on both sides (e.g. reduce_outside_band) is read from either by the
     # sim, so a config override must reach the params too, or it is silently ignored.
@@ -230,15 +232,21 @@ def passes(s: dict, confirm: bool, extra: dict) -> bool:
 
 
 def run(spec: dict, out: Path, jobs_n: int) -> dict:
+    confirm_all = bool(spec.get("confirm_all")) if isinstance(spec, dict) else False
+    # `base_config`: backtester switches applied to the base AND every variant (e.g. the sim
+    # fidelity switches live_cadence / queue_credit), so a comparison changes one thing.
+    base_cfg = {k: v for k, v in ((spec.get("base_config") or {}) if isinstance(spec, dict) else {}).items()
+                if k in CONFIG_OK}
     spec = normalize(spec)
+    spec["confirm_all"] = confirm_all
     jobs, refused = validate(spec)
     kill = {str(c.get("id")): c.get("kill") or {} for c in spec.get("candidates", [])}
     res: dict = {}
     t0 = time.time()
 
     def batch(days, names):
-        todo = [(d, "base", {}, {}) for d in days if (d, "base") not in res]
-        todo += [(d, n, pv, cv) for d in days for (_, n, pv, cv) in jobs if n in names]
+        todo = [(d, "base", {}, {}, base_cfg) for d in days if (d, "base") not in res]
+        todo += [(d, n, pv, cv, base_cfg) for d in days for (_, n, pv, cv) in jobs if n in names]
         with ProcessPoolExecutor(jobs_n) as ex:
             for r in ex.map(run_job, todo):
                 res[(r["day"], r["name"])] = r["w"]
@@ -251,7 +259,9 @@ def run(spec: dict, out: Path, jobs_n: int) -> dict:
         out_rows.append({"candidate": cid, "variant": name, "params": pv, "config": cv,
                          "explore": s, "explore_pass": passes(s, False, kill.get(cid, {}))})
     cdays = confirm_days()
-    go = [r["variant"] for r in out_rows if r["explore_pass"]]
+    # `"confirm_all": true` in the spec runs confirm for every variant (the lead's diagnostics; the
+    # pass/fail columns still apply the pre-registered rule).
+    go = [r["variant"] for r in out_rows if r["explore_pass"] or spec.get("confirm_all")]
     if go and cdays:
         batch(cdays, go)
     for r in out_rows:

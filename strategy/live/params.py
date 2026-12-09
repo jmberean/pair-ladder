@@ -62,6 +62,9 @@ class LiveParams:
     # cents: 100 * phi(z) * sqrt(10 / max(20, T_left - 40)), z = inverse-normal of the model's
     # P(Up) for the averaged settlement. Blocks opens late and near K. 0 = off.
     delta_cap_c: float = 0.0
+    # Where the cap takes z from: "model" (P(Up) of our model) or "mid" (z = inverse-normal of the
+    # venue mid: no dependence on our vol or nowcast; outside review, Dec 9).
+    delta_cap_src: str = "model"
     # Trend guard (Dec 8 win/loss analysis of 126 live fills: fills against the venue's 60 s
     # trend lose, fills with it win, AUC 0.82): no bid while the venue mid has fallen by
     # trend_guard_c cents or more over trend_window_s, no ask while it has risen as much.
@@ -379,5 +382,5 @@ AB_KEYS = frozenset({"gtd_s", "gtd_refresh_s", "toxicity_pull", "toxicity_pull_p
                      "min_requote_ms", "trend_guard_c", "k_side_block",
                      "parallel_sides", "reduce_outside_band", "model_weight",
                      "close_inside_c", "close_ramp_c", "lock_win_c",
-                     "lock_flat_after_s", "delta_cap_c", "min_abs_moneyness",
+                     "lock_flat_after_s", "delta_cap_c", "delta_cap_src", "min_abs_moneyness",
                      "max_abs_moneyness"})

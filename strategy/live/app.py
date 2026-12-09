@@ -2054,8 +2054,9 @@ class LiveApp:
                 if t_f is not None and now - t_f < p.fill_pause_s:
                     blocked[side] = f"filled {now - t_f:.1f} s ago"
             wants = [x for x in wants if x.side not in blocked]
-        if p.delta_cap_c > 0 and fv_base.p_model is not None:
-            d10 = delta_10s_c(fv_base.p_model, left)
+        p_cap = book.mid if p.delta_cap_src == "mid" else fv_base.p_model
+        if p.delta_cap_c > 0 and p_cap is not None:
+            d10 = delta_10s_c(p_cap, left)
             if d10 > p.delta_cap_c:
                 for side in ("bid", "ask"):
                     adds = abs(q) < 1e-9 or (side == "bid") == (q > 0)
