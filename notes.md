@@ -330,6 +330,11 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 · Around lock 1c + ramp 8c the sim is flat; the live setting stays.** Wave 6 (283 windows,
+  paired vs old live): ramp 10 +0.59c win 63.5%, ramp 12 +0.05c 60.5%, + q_max 1 +0.72c 60.5% (odd 4.7%),
+  + inv_gamma 0.05 +0.52c 65.2%, lock 2c +1.12c 61.4%; lock 1 + ramp 8 +1.03c 63.1%. All CIs span 0;
+  sim mean sits at ~0c a window, so these knobs move win share, not edge. `reports/consistency_sweep6_20261209.txt`.
+
 - **2026-12-09 · K11 again on a price-improved T-90 flatten (run `20261209T153600Z-2659`, 12:08 PM ET),
   cleared by Claude at 12:13.** Ask 2 @ 0.57 filled at `lastPx` 0.58 (+$0.02), venue commission $0.03
   vs ~$0.05 booked (+$0.02): +$0.04, venue right. Same case as 11:03; the fix (`9f76e15`) only loads at the next start. Auto-release didn't fire within 5 min: the 17:05 settlement
@@ -346,7 +351,7 @@ times (all fixed).
   Wave 5 (lock 1c + ramp): ramp 4/6/8 all reach win 63.1%; ramp 8 mean +0.01c, +1.03c [-1.57, +3.66]
   vs live, Dec 7 59%/+0.6c, Dec 8 65%/-0.1c; + inv_gamma 0.05 66% but mean -0.44c. **Adopted for both arms
   from the next live start: `lock_win_c = 1`, `close_ramp_c = 8`** (goal: +25% relative win share,
-  mean > 0; live is the confirm). Sweeps from now on use this as `c_live`. `reports/consistency_sweep5_20261209.txt`.
+  mean > 0; live is the confirm). The sim takes these from `BacktestConfig`, not `[live]`, so `c_live` in the sweeps stays the old posture. `reports/consistency_sweep5_20261209.txt`.
 - **2026-12-09 · Closing-quote concessions are noise in the sim.** `close_inside_c` 1/2/3/5: -0.2/+1.5/-1.5/
   -1.2c vs live (2c is a lone spike); `close_ramp_c` 2/4/6: 0.0/-0.2/+1.0c; inv_gamma 0.05 +0.1c; q_max 1
   +0.2c; fill pause 5/15 s -0.4/-0.8c. None is significant. `reports/consistency_sweep{,2,3}_20261209.txt`.

@@ -61,6 +61,13 @@ V = {
     "lock_1_ramp8": ({}, {"lock_win_c": 1.0, "close_ramp_c": 8.0}),
     "lock_1_ramp6_mw25": ({"model_weight": 0.25}, {"lock_win_c": 1.0, "close_ramp_c": 6.0}),
     "lock_1_ramp6_g05": ({"inv_gamma": 0.05}, {"lock_win_c": 1.0, "close_ramp_c": 6.0}),
+    # wave 6: base is now [live] lock 1 + ramp 8 (params); old_live turns both off
+    "old_live": ({"lock_win_c": 0.0, "close_ramp_c": 0.0}, {}),
+    "ramp10": ({"lock_win_c": 0.0, "close_ramp_c": 0.0}, {"lock_win_c": 1.0, "close_ramp_c": 10.0}),
+    "ramp12": ({"lock_win_c": 0.0, "close_ramp_c": 0.0}, {"lock_win_c": 1.0, "close_ramp_c": 12.0}),
+    "ramp8_qmax1": ({"lock_win_c": 0.0, "close_ramp_c": 0.0, "q_max": 1.0}, {"lock_win_c": 1.0, "close_ramp_c": 8.0}),
+    "ramp8_g05": ({"lock_win_c": 0.0, "close_ramp_c": 0.0, "inv_gamma": 0.05}, {"lock_win_c": 1.0, "close_ramp_c": 8.0}),
+    "ramp8_lock2": ({"lock_win_c": 0.0, "close_ramp_c": 0.0}, {"lock_win_c": 2.0, "close_ramp_c": 8.0}),
 }
 for k, (pv, cv) in V.items():
     sw.VARIANTS["c_" + k] = ({**FEE, **pv}, {**POST, **cv})
