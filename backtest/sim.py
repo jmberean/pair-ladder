@@ -191,6 +191,28 @@ class BacktestConfig:
     # or any quote when flat) only on the cheap side, i.e. bid while the mid is below 0.50 and ask
     # while it is above. "favourite": the reverse. "" = both (live).
     open_only: str = ""
+    # Loss round 2 (Dec 9, outside review + decomposition):
+    # `flatten_hold_absz`: at the T-90 flatten, hold a position of at most `flatten_hold_maxq`
+    # contracts to settlement (no taker) while |z| >= this. Favourite trips flattened at T-90
+    # averaged -9.4c vs -5.4c held. 0 = off.
+    flatten_hold_absz: float = 0.0
+    flatten_hold_maxq: float = 1.0
+    # `fav_extra_c`: an opening quote on the favourite side (bid while mid > 0.50, ask while < 0.50)
+    # rests this many cents further back, so it only fills after a bigger move. 0 = off.
+    fav_extra_c: float = 0.0
+    # `delta_cap_c`: no opening quote while a 1-sd 10 s BTC move would move Up by more than this
+    # many cents: 100 * phi(z) * sqrt(10 / max(20, T_left - 40)) (the averaged settlement). 0 = off.
+    delta_cap_c: float = 0.0
+    # `ramp_losing_only`: the close ramp concedes only while the window is marked down (cash plus
+    # the position at the touch it would close at < 0) or inside the last `ramp_losing_until_s`
+    # before close; a winning position closes at full price (bigger wins). False = off.
+    ramp_losing_only: bool = False
+    # Adding to a position (outside review Q3.2): `add_block_toward_k` blocks a quote that adds
+    # to |q| while the mid has moved toward 0.50 since the position opened; `add_cooldown_s`
+    # blocks it for this many seconds after the position opened. Closing quotes untouched.
+    add_block_toward_k: bool = False
+    add_cooldown_s: float = 0.0
+    ramp_losing_until_s: float = 120.0
 
 
 @dataclass(frozen=True)
@@ -673,6 +695,7 @@ def simulate_window(
     last_fill_ms: dict[str, int] = {}   # side -> last maker fill (fill_pause_s)
     pos_open_ms = [None]                # when the current position opened (close_ramp_c)
     open_dir = [0]                      # +1 long Up / -1 short Up for the last position opened
+    open_mid = [None]                   # venue mid when the current position opened
     last_z = [None]                     # z from the latest model fair (open_z_gate, lock_release_z)
     sim_fills: list[BacktestFill] = []
 
@@ -1002,6 +1025,13 @@ def simulate_window(
             t_close = end_ms - int(cfg.flatten_at_s * 1000)
             span = max(t_close - pos_open_ms[0], 1)
             ramp_x = cfg.close_ramp_c * min(1.0, max(0.0, (t_ms - pos_open_ms[0]) / span))
+            if cfg.ramp_losing_only and end_ms - t_ms > cfg.ramp_losing_until_s * 1000:
+                px_c = seen_book.bid if inventory > 0 else seen_book.ask
+                if px_c is not None:
+                    cash = sum((-1 if f.maker_buys_up else 1) * f.price * f.qty - f.fee_usd
+                               for f in sim_fills)
+                    if cash + inventory * px_c >= 0:
+                        ramp_x = 0.0
         if (cfg.close_inside_c > 0 or ramp_x > 0) and abs(inventory) > 1e-9:
             x = (cfg.close_inside_c + ramp_x) / 100
             def inside(w):
@@ -1013,6 +1043,34 @@ def simulate_window(
                     return replace(w, price=round(min(w.price + x, cap, 0.99), 2))
                 return w
             wants = [inside(w) for w in wants]
+        def _opening(w):
+            return abs(inventory) <= 1e-9 or (w.side == "bid") == (inventory > 0)
+        if abs(inventory) > 1e-9 and (cfg.add_block_toward_k or cfg.add_cooldown_s > 0):
+            def adding(w):
+                return (w.side == "bid") == (inventory > 0)
+            block = (cfg.add_cooldown_s > 0 and pos_open_ms[0] is not None
+                     and t_ms - pos_open_ms[0] < cfg.add_cooldown_s * 1000)
+            if (cfg.add_block_toward_k and open_mid[0] is not None and seen_book.mid is not None
+                    and abs(seen_book.mid - 0.5) < abs(open_mid[0] - 0.5) - 1e-9):
+                block = True
+            if block:
+                wants = [w for w in wants if not adding(w)]
+        if cfg.fav_extra_c > 0 and seen_book.mid is not None:
+            fav = "bid" if seen_book.mid > 0.5 else "ask"
+            x = cfg.fav_extra_c / 100
+
+            def back(w):
+                if w.side != fav or not _opening(w):
+                    return w
+                px = w.price - x if fav == "bid" else w.price + x
+                return replace(w, price=round(min(0.99, max(0.01, px)), 2))
+            wants = [back(w) for w in wants]
+        if cfg.delta_cap_c > 0 and last_z[0] is not None:
+            nd = statistics.NormalDist()
+            t_eff = max(20.0, float(window_end) - now - 40.0)
+            d10 = 100 * nd.pdf(last_z[0]) * math.sqrt(10.0 / t_eff)
+            if d10 > cfg.delta_cap_c:
+                wants = [w for w in wants if not _opening(w)]
         if cfg.open_only in ("longshot", "favourite") and seen_book.mid is not None:
             fav_side = "bid" if seen_book.mid > 0.5 else "ask"
             blocked_side = fav_side if cfg.open_only == "longshot" else (
@@ -1122,6 +1180,10 @@ def simulate_window(
                         return
         if (cfg.flatten_at_s > 0 and cfg.strategy_mode != "naive_touch"
                 and t_ms >= end_ms - int(cfg.flatten_at_s * 1000)):
+            if (not flat_done[0] and cfg.flatten_hold_absz > 0 and abs(inventory) > 1e-9
+                    and abs(inventory) <= cfg.flatten_hold_maxq + 1e-9 and last_z[0] is not None
+                    and abs(last_z[0]) >= cfg.flatten_hold_absz):
+                flat_done[0] = True           # hold to settlement: no taker order
             if not flat_done[0] and abs(inventory) > 1e-9 and seen_book is not None:
                 side = "ask" if inventory > 0 else "bid"
                 px = seen_book.bid if side == "ask" else seen_book.ask
@@ -1315,6 +1377,7 @@ def simulate_window(
                     elif was_flat or pos_open_ms[0] is None:
                         pos_open_ms[0] = t_ms
                         open_dir[0] = 1 if inventory > 0 else -1
+                        open_mid[0] = seen_book.mid if seen_book is not None else None
                     in_race = o.cancel_sent_ms is not None
                     sim_fills.append(
                         BacktestFill(
