@@ -342,6 +342,23 @@ times (all fixed).
   0.7%; T-60 sd $0.31, 1.4%. Vs the band exception alone the mean doesn't move (T-120 -0.0c, T-90
   +0.2c [-3.5, +4.0], T-60 -0.2c at fee 0.11); fees ~0.5c a window at 0.11. T-90 gives nearly all
   of T-120's cut. Sim switch `flatten_at_s`; `scripts/flatten_sim.py`.
+- **2026-12-09 · Pricing 25% off a signal 250 to 350 ms early: +3 to +5c a window in the sim, nil on
+  Dec 7; live A/B started.** Our recorded feeds shifted early (paired vs live, 283 windows Dec 6 to
+  8): weight 0.25 at 250 ms +3.08c [-0.44, +6.49], at 350 ms +4.94c [+1.59, +8.44]; weight 0 at
+  250 ms +1.48c [-1.33, +4.40]. Per day (0.25/350): Dec 6 +13.6c (16 windows), Dec 7 -0.2c, Dec 8
+  +9.5c; the lead changes 118 of 140 Dec 7 windows, so the null is real. Win share of traded
+  windows 49% to 57 to 60%. The 500/750 ms runs aren't monotone (noise ±3.5c). `[live.ab]
+  model_weight = 0.25` (odd windows) from the next live start; paper smoke `20261209T154239Z-3362`
+  clean. Real fast-feed replay when Dec 9 Time & Sales lands: `scripts/fastfeed_replay_20261209.py`.
+  `scripts/late_signal_sim2_20261209.py`, `reports/late_signal_sim2_20261209.txt`.
+- **2026-12-09 · What decides a window's sign in the sim: its round trips, and odd fill counts.** Live
+  posture, Dec 7 to 8, 176 traded windows: win 50%, leftover < 0 in only 10% (the T-90 flatten
+  works), round trip > 0 in 55%. 1 fill: 0/6 won; 3: 38%; 5: 11% (-25c); even counts 49 to 78%.
+  Pre-window features (vol 5/30 min, previous move, prior prints, |mid - 0.5|, hour) predict nothing
+  stable across days; a 2c+ spread at T+20 s wins more (rt +9c vs +1c on all 3 days) but is 20 of
+  190 windows. `scripts/window_features_20261209.py`, `reports/window_features_20261209.txt`.
+- **2026-12-09 · BTC 1h book leading 5m at the hour: no data yet.** 7 clean hour-end pairs on Dec 8,
+  6 on Dec 9 (1h mid flat there), none Dec 7. `scripts/room_leadsignal_c4.py`.
 - **2026-12-09 · The fast feeds move with the book, not 250 ms after it; still no lead (controls).**
   Shuffled timestamps (feeds shifted 30 to 120 s, 100 reps): at the venue's jumps the real pickup
   (Coinbase Exchange 1.23c, Binance.US 1.14c, nowcast 0.39c) beats the null (95th pct 0.28 to 0.38c),
