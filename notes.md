@@ -152,13 +152,14 @@ Updated after every run from its `report.txt` (`scripts/collect_run.py`). The fi
 the running total for live; the run tables keep one row per run, newest first. Gate
 thresholds are in `scripts/pilot_report.py`; at pilot sizes most read `insufficient-n`.
 
-**Live totals (as of 2026-12-08, 16 runs):** 510 fills (2 K9 ghosts on Dec 8 excluded), venue cash
+**Live totals (venue cash $36.75 after run 69838, 2026-12-09 10:26 AM ET; detail below as of 2026-12-08, 16 runs):** 510 fills (2 K9 ghosts on Dec 8 excluded), venue cash
 $31.9602 before the 23:50 window settles (long 1; -$3.05 since the first run's $35.0136; -$4.02 in run 27707, -$0.87 in run 37863, -$1.86 in run 57641), app = ledger = venue on the last run, 0 rejects, 0
 429s since the rate fix. Halts: K9 twice (cancel-all bug; REST positions lag, both fixed), K11 five
 times (all fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261209T132556Z-69838` | `[live]` band exception + T-90 flatten, `9ef1910` | 120 | 1746 | 265 | - | - | 91/115 (p95/p99) | - | **+$2.36 venue** ($34.39 to $36.75) | duration, clean; 24 windows all traded, 16 up (67%), worst -$0.31; 7 flattens; K11 latched once (maker-filled flatten booked a taker fee, cleared; fixed in PR #6); settle markout positive |
 | `20261209T045307Z-65977` | `[live]` band exception + `flatten_at_s = 90` (dirty) | ~28 | - | 66 | 21% | - | - | - | +$0.39 venue (app +$0.19) | STOP by the user at ~12:20 AM ET (Dec 9); 4 windows quoted, clean, no flatten needed; 5 s markout +0.7c [-0.5, +1.8] |
 | `20261209T015444Z-22143` | A/B: `reduce_outside_band` on arm B (dirty) | 44 | - | 127 | 32% | - | - | - | +$1.86 venue (app +$1.53) | WIND DOWN by the user at 9:38 PM ET (02:38 UTC), flat, clean; arm A +$1.37 on 5 windows, arm B +$0.16 on 4 (noise at this n); K14 window-loss latch once in 02:20 (arm A, worst case $3.02, settled -$0.09); markouts 1 s -0.1c, 30 s +2.4c [1.1, 3.7], settle +1.4c |
 | `20261208T224118Z-57641` | send-time cutoff `35e14a1` (A/A) | 70 | 554 | 124 | 0.180 (two-sided 0.142) | - | 65/100 | - | -$1.70 app on 13 settled windows; venue -$1.86 with long 1 in 23:50 unsettled (+$1 if Up) | kill file at 23:51 on the user's request ("wrap it up"), clean, 0 mismatches, 0 stage errors; windows 0, +0.67, +0.19, -0.22, -1.28, -0.34, +0.90, +0.18, +0.13, -1.04, -0.04, -0.45, +0.11, -0.51; markout 1 s -0.76c [-1.29, -0.23], 5 s -0.45c, settle -1.47c; markout breaker tripped once (-2.26c over 40 fills); 13 post-only rejects (regex matched all 13); three band traps (23:00, 23:25, 23:45) cost ~$2.8 of gross; 180 s step passed live with no pull needed; first live partial fills booked right; private WS closed by venue at max age ~49 min; `docs/results/live_aa_57641_20261208.md` |
