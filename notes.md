@@ -8,8 +8,8 @@ tracks state, this file tracks knowledge.
 
 ## Status (2026-12-09, ~5:00 PM ET)
 
-Live pilots on BTC 5m under the $10 guard, 2-hour runs back to back; the current run is `20261209T215453Z-39774`
-(started 4:55 PM ET). Posture: band exception, T-90 flatten, lock 1c, close ramp 8c, fast-tick nowcast; A/B
+Live pilots on BTC 5m under the $10 guard, 2-hour runs back to back; the current run is `20261209T235533Z-50290`
+(started 6:55 PM ET, band 0.28-0.44 A/B on odd windows). Posture: band exception, T-90 flatten, lock 1c, close ramp 8c, fast-tick nowcast; A/B
 model_weight 0.25 on odd windows (read at 60 traded windows per arm). With the lock + ramp: 33 of 45 traded
 windows won (73%, was 54%), -$0.49; avg win ~+6c vs avg loss ~-21c, so the open problem is the mean. Recorders up.
 Dec 9 Time & Sales check (fast-feed replay, lock confirm on Dec 9) runs by itself after ~6:30 PM ET.
