@@ -342,6 +342,12 @@ times (all fixed).
   0.7%; T-60 sd $0.31, 1.4%. Vs the band exception alone the mean doesn't move (T-120 -0.0c, T-90
   +0.2c [-3.5, +4.0], T-60 -0.2c at fee 0.11); fees ~0.5c a window at 0.11. T-90 gives nearly all
   of T-120's cut. Sim switch `flatten_at_s`; `scripts/flatten_sim.py`.
+- **2026-12-09 · Pre-registered rule for the live model-weight A/B (written before any B window
+  is read).** Arms: even windows weight 0 (A), odd 0.25 (B), both on the fast-tick nowcast, same
+  posture. Read after >= 60 traded windows per arm (several pilots), not before. Keep B only if
+  B - A net per window > 0 with the window-bootstrap 95% lower bound > -1c AND B's win share of
+  traded windows >= A's. Kill B if B - A <= 0 or its settle markout per contract is worse than A's
+  by 1c or more. Peeking before 60 windows changes nothing.
 - **2026-12-09 · Taker fills can get price improvement; the app booked the limit (K11, run
   `20261209T153600Z-2659`, 11:03 AM ET).** T-90 flatten bid 0.43 filled at `lastPx` 0.41, venue
   commission $0.02; the app booked 0.43 and a $0.03 fee, so venue cash ran $0.03 ahead and K11
