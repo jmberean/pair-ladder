@@ -246,6 +246,7 @@ class LiveApp:
                 vol_model=p.vol_model if p.vol_model != "ewma" else None,
                 use_kalman_nowcast=True if p.use_kalman_nowcast else None,
                 shadow_weights=dict(p.nowcast_shadow_weights) or None,
+                fast_nowcast=p.fast_nowcast,
             )
         self.risk = Risk(p)
         self.tox = ToxicityPull(p)
@@ -324,7 +325,7 @@ class LiveApp:
         self.fills: deque[Fill] = deque(maxlen=500)
         self.window_fills: dict[str, list[Fill]] = defaultdict(list)
         self.settle_due: dict[str, float] = {}
-        self.results: deque[dict] = deque(maxlen=50)
+        self.results: deque[dict] = deque(maxlen=300)
         self.decision = Decision(reason="starting")
         self.hist: deque[dict] = deque(maxlen=3000)
         self.recent: deque[dict] = deque(maxlen=60)
@@ -406,6 +407,11 @@ class LiveApp:
         self.cancel_ms: list[float] = []
         self._prev_reconcile_t: float | None = None
         self._priv_seen: dict[str, list[tuple[float, float | None]]] = {}
+        # Venue executions with `aggressor: false` per order (K11, 2026-12-09): an exit order can
+        # rest and fill as maker, with no taker fee. Fee and liquidity follow the venue.
+        self._exec_seen: set[str] = set()
+        self._maker_q: dict[str, float] = {}
+        self._exit_fee_booked: dict[str, Decimal] = {}
         # oid -> (terminal state, cumQuantity) from a private frame: the venue's own execution
         # report that the order is done, so a dropped order needs no lookup (Dec 8 run 77893:
         # a lookup and a positions read after every cancel ack starved creates of rate tokens)
@@ -1122,6 +1128,58 @@ class LiveApp:
         px = f"{o.price}"
         return us_taker_fee(theta, _qty_key(q1), px) - us_taker_fee(theta, _qty_key(q0), px)
 
+    def _exit_fee_delta(self, o: Order, q0: float, q1: float) -> Decimal:
+        """Taker fee share of an exit order between filled quantities q0 and q1, counting only
+        the quantity the venue has not shown filled as maker (`aggressor: false`)."""
+        m = self._maker_q.get(o.id, 0.0)
+        return self._taker_fee_delta(o, max(0.0, q0 - m), max(0.0, q1 - m))
+
+    def _taker_part(self, o: Order, q0: float, q1: float) -> float:
+        m = self._maker_q.get(o.id, 0.0)
+        return max(0.0, q1 - m) - max(0.0, q0 - m)
+
+    def _note_executions(self, t: float, msg) -> None:
+        """Record each fill execution's aggressor flag for orders this run tracks. If an exit
+        fill was already booked with a taker fee that the venue now shows it did not charge,
+        refund the over-booked fee in the cash model so K11 does not trip on it."""
+        found: list[tuple[str, str, float, bool]] = []
+
+        def walk(obj) -> None:
+            if isinstance(obj, dict):
+                e = obj.get("execution")
+                if isinstance(e, dict) and e.get("type") == "EXECUTION_TYPE_FILL":
+                    oid = (e.get("order") or {}).get("id")
+                    eid = e.get("id")
+                    with contextlib.suppress(TypeError, ValueError):
+                        if isinstance(oid, str) and isinstance(eid, str):
+                            found.append((oid, eid, float(e.get("lastShares") or 0.0),
+                                          e.get("aggressor") is False))
+                for v in obj.values():
+                    walk(v)
+            elif isinstance(obj, list):
+                for v in obj:
+                    walk(v)
+        walk(msg)
+        for oid, eid, qty, maker in found:
+            if eid in self._exec_seen or oid not in self.orders:
+                continue
+            self._exec_seen.add(eid)
+            if not maker or qty <= 0:
+                continue
+            self._maker_q[oid] = self._maker_q.get(oid, 0.0) + qty
+            o = self.orders[oid]
+            booked = self._exit_fee_booked.get(oid)
+            if not o.exit or booked is None:
+                continue
+            filled = o.qty - o.leaves
+            should = self._exit_fee_delta(o, 0.0, filled)
+            excess = booked - should
+            if excess > 0:
+                self._exit_fee_booked[oid] = should
+                self.cashm.taker_fee(t, -float(excess), self.p.taker_rebate)
+                self.log("fee_correction", order=oid, refund_gross=float(excess),
+                         why="exit filled as maker (aggressor false)")
+
     def _book_delta(self, o: Order, delta: float, now: float) -> float:
         """Book a change in an order's cumulative fill: a fill if positive, a bust if negative.
         Returns the signed position change. The caller then sets the order's leaves."""
@@ -1154,7 +1212,10 @@ class LiveApp:
         self._fill_flows[fid] = (flow, qty)
         if not o.exit and not o.ghost:
             self._last_fill_t[(o.slug, o.side)] = now
-        fee_gross = float(self._taker_fee_delta(o, before, cum)) if o.exit else 0.0
+        fee_gross = float(self._exit_fee_delta(o, before, cum)) if o.exit else 0.0
+        if o.exit and not o.ghost:
+            self._exit_fee_booked[o.id] = (self._exit_fee_booked.get(o.id, Decimal(0))
+                                           + Decimal(f"{fee_gross}"))
         if o.exit:   # the taker fee, net of the rebate, is part of what the fill cost us
             cash -= fee_gross * (1.0 - self.p.taker_rebate)
         f = Fill(t_fill, o.slug, o.side, o.price, qty, b.mid if b else None, o.exit,
@@ -1365,10 +1426,11 @@ class LiveApp:
             state["liquidity_assumed"] = "maker"
         else:
             fid, order_id = f"{o.id}:{_qty_key(cum)}", o.id
-            liquidity = "taker" if o.exit else "maker"
-            if o.exit:
+            taker = o.exit and self._taker_part(o, cum - qty, cum) > 1e-9
+            liquidity = "taker" if taker else "maker"
+            if taker:
                 # the ledger rounds the fee per order; this fill's share, then the rebate on it
-                gross = self._taker_fee_delta(o, cum - qty, cum)
+                gross = self._exit_fee_delta(o, cum - qty, cum)
                 rebate = gross * Decimal(f"{self.p.taker_rebate}")
                 self._ledger_rebates += rebate
         self._ledger_write(
@@ -1572,7 +1634,9 @@ class LiveApp:
                 if f.exit:
                     pnl -= f.fee_gross * (1.0 - self.p.taker_rebate)
             n = len(fills)
-            res = {"slug": slug, "up_won": row["up_won"], "fills": n, "pnl": round(pnl, 4)}
+            res = {"slug": slug, "up_won": row["up_won"], "fills": n, "pnl": round(pnl, 4),
+                   "window_s": (row["window_end"] - row["window_start"]
+                                if row.get("window_start") and row.get("window_end") else None)}
             self.results.append(res)
             self._session_stop_check(pnl)
             self.log("window_result", **res)
@@ -2904,7 +2968,8 @@ class LiveApp:
         fee = f.fee_gross
         rec = {"kind": "fill", "fid": f.fid, "order": o.id, "slug": o.slug, "side": o.side,
                "price": o.price, "qty": qty, "exit": o.exit, "ghost": o.ghost,
-               "liquidity": "taker" if o.exit else "maker", "t": round(f.t, 6), "t_src": f.t_src,
+               "liquidity": "taker" if o.exit and f.fee_gross > 0 else "maker",
+               "t": round(f.t, 6), "t_src": f.t_src,
                "t_detect": round(now, 6), "t_quote": round(o.t, 6), "p_quote": o.p_at_quote,
                "p_fair": p_fair, "window_start": None if w is None else w.start,
                "window_end": None if w is None else w.end, "k": self.k.get(o.slug),
@@ -2934,6 +2999,7 @@ class LiveApp:
             msg = json.loads(raw)
         except ValueError:
             return
+        self._note_executions(t, msg)
         ps = msg.get("positionSubscription") if isinstance(msg, dict) else None
         if isinstance(ps, dict):
             after = ps.get("afterPosition") or {}
@@ -3786,8 +3852,11 @@ class LiveApp:
             "rule_paused": self.rule_monitor.is_paused(self._product),
             "rule_change": self._rule_change_view(),
             "markout_avg_c": sum(marks[-20:]) / len(marks[-20:]) if marks else None,
-            "fills": [asdict(f) for f in list(self.fills)[-25:]],
-            "results": list(self.results)[-12:],
+            # the run's last 300, scrollable; slim rows (no fill record) to keep the poll small
+            "fills": [{"t": f.t, "slug": f.slug, "side": f.side, "price": f.price, "qty": f.qty,
+                       "exit": f.exit, "markout_c": f.markout_c}
+                      for f in list(self.fills)[-300:]],
+            "results": list(self.results),   # every settled window this run (deque keeps 300)
             "events": list(self.recent)[-40:],
             "stats": dict(self.stats),
             "kill_switches": [
