@@ -339,6 +339,18 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 · After the look-ahead fix, band 0.28-0.44 + cap is a few cents better than live on both days, not yet
+  profitable.** Fixed index, paired vs live, all confirm forced: band alone +2.0c / +1.6c (Dec 7 / Dec 8), cap 9c +1.6c /
+  +3.4c [-0.3, +7.1], cap 11c +1.9c / +2.8c, neighbours +1.3 to +3.4c; win share about even (73-74% vs 75% on Dec 7);
+  variants' own Dec 8 mean -0.1 to -2.0c (the fixed base is about -3.5c that day). Outside review round 2: compute the
+  cap from the venue mid (no vol/nowcast dependence; built, `delta_cap_src = "mid"`), add the live requote cooldown,
+  GTD refresh and no queue credit to the sim (built: `live_cadence`, `queue_credit`), judge on mean per window and left
+  tail rather than win share, and treat Dec 9 as the first real holdout. `reports/bench_band_fixedindex_confirm_20261209/`.
+- **2026-12-09 · Meta-labeling on ~1,400 live fills (agent POC, 200 ms embargo, walk-forward by day): dead on its
+  pre-registered rule.** Tail-loss AUC 0.71-0.72 out of sample vs 0.66-0.70 for price level alone; 30 s markout R^2
+  -0.69 / -0.15; dropping the worst-ranked 30-50% never lifts kept fills' 30 s markout. Live confirms the sim on the
+  sign: 176 of 755 favourite fills settled below -30c vs 33 of 684 longshot. `scratchpad/metalabel_poc/`.
+
 - **2026-12-09 · Sim audit (two agents, `scratchpad/audit_a.md`, `audit_b.md`): the band result can't go straight
   to live.** (a) Look-ahead: `extend_index` floored each 200 ms proxy calc to its second and kept the last, so second
   s carried the value at s+0.8 s; fixed (ceil), band variants re-running. (b) Dec 8 isn't a holdout (lock/ramp were
