@@ -159,7 +159,7 @@ times (all fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
-| `20261209T173658Z-23475` | `[live]` + lock 1c + close ramp 8c, fast nowcast, model-weight A/B (odd 0.25), `a531366`+ | 120 | 379 | 93 | - | - | - | - | **-$0.21 venue** ($36.05 to $35.84; app +$0.14 on 21 settled windows) | duration, clean, no halts; 22 traded windows (incl. 19:35, stopped mid-window flat at -$0.35), **16 won (73%)**, worst -$0.42; wins small (+2 to +13c) as the lock ends them early, three losses of -$0.14 to -$0.42 decide the sign; markouts 5 s +0.5c, settle +0.2c [-1.3, +1.6] |
+| `20261209T173658Z-23475` | `[live]` + lock 1c + close ramp 8c, fast nowcast, model-weight A/B (odd 0.25), `a531366`+ | 120 | 379 | 93 | 7% (was 26%: the lock idles won windows) | - | 66/111 | - | **-$0.21 venue** ($36.05 to $35.84; app +$0.14 on 21 settled windows) | duration, clean, no halts; 22 traded windows (incl. 19:35, stopped mid-window flat at -$0.35), **16 won (73%)**, worst -$0.42; wins small (+2 to +13c) as the lock ends them early, three losses of -$0.14 to -$0.42 decide the sign; markouts 5 s +0.5c, settle +0.2c [-1.3, +1.6] |
 | `20261209T153600Z-2659` | `[live]` + `fast_nowcast = "main"` (A/A), `6b4f9bc` | 120 | 1320 | 271 | 26% (two-sided 16%) | - | 65/101 | - | **-$0.70 venue** ($36.75 to $36.05; app -$0.73) | duration, clean; 22 of 24 windows traded, 9 up (41%), worst -$0.56, 3 odd-fill windows; K11 latched twice on price-improved T-90 flattens (11:03 auto-released, 12:08 cleared by Claude; fix `9f76e15` loads next start); markouts 1 s +0.1c, 30 s -0.9c [-2.2, +0.3], settle -0.2c [-1.0, +0.5]; 5 post-only rejects |
 | `20261209T132556Z-69838` | `[live]` band exception + T-90 flatten, `9ef1910` | 120 | 1746 | 265 | - | - | 91/115 (p95/p99) | - | **+$2.36 venue** ($34.39 to $36.75) | duration, clean; 24 windows all traded, 16 up (67%), worst -$0.31; 7 flattens; K11 latched once (maker-filled flatten booked a taker fee, cleared; fixed in PR #6); settle markout positive |
 | `20261209T045307Z-65977` | `[live]` band exception + `flatten_at_s = 90` (dirty) | ~28 | - | 66 | 21% | - | - | - | +$0.39 venue (app +$0.19) | STOP by the user at ~12:20 AM ET (Dec 9); 4 windows quoted, clean, no flatten needed; 5 s markout +0.7c [-0.5, +1.8] |
@@ -205,6 +205,10 @@ times (all fixed).
 | `20261207T152043Z-1421` | `f620d03` | 10 | 166 | 20 (19 ct) | 29% | 1.06 s | +2.2 [1.9, 2.6] | +2.9 [1.2, 5.9] | +$0.55 app | 2 windows; paper fills optimistic |
 
 ## Polymarket US venue (seen on the wire)
+
+- **2026-12-09 · The combo taker fee change moved to Dec 11, 1:00 PM ET** (was Dec 10), and the fee page now
+  says the 70% API taker rebate covers the new combo term. Combo only; single-market Up/Down fees unchanged.
+  Docs re-approved by Claude at 2:45 PM ET (`pl check-docs --approve`) after the start check blocked run 3.
 
 - **2026-12-08 · Fee page changed (approved 22:41 UTC).** From 1:00 PM ET Dec 10 the combo taker
   fee adds `0.60 × p^8 × C × p × (1 - p)`; straights unchanged, and we never trade combos. The API
