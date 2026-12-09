@@ -47,6 +47,8 @@
   #portfolio > div:nth-child(2) > div { min-width: 90px; }
   /* window strip */
   .strip { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 8px; }
+  .winsum { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 8px; font-size: 13px; }
+  .winsum b { font-size: 17px; margin-left: 4px; }
   .chip { width: 30px; height: 30px; border-radius: 5px; display: flex; align-items: center; justify-content: center;
     font-size: 10.5px; cursor: pointer; border: 2px solid transparent; color: #0d1117; font-weight: 700; }
   .chip.w { background: var(--green); } .chip.l { background: var(--red); } .chip.z { background: var(--edge); color: var(--muted); }
@@ -163,6 +165,7 @@
   <section class="panel c5">
     <div class="label">Windows this run <span class="help" title="One square per settled window, newest last: green won, red lost, grey no fills. Click a square or a row to see its fills.">?</span>
       <span class="seg"><button id="showAll" class="on">all fills</button></span></div>
+    <div class="winsum" id="winsum"></div>
     <div class="strip" id="strip"></div>
     <div class="scroll" style="max-height:260px"><table><thead><tr><th>window (ET)</th><th>result</th><th>fills</th><th>P&amp;L</th></tr></thead><tbody id="results"></tbody></table></div>
   </section>
@@ -330,6 +333,15 @@ function renderWindow(s) {
 
 function renderTables(s) {
   const res = s.results || [];
+  const tr = res.filter(r => r.fills > 0), wins = tr.filter(r => r.pnl > 0), losses = tr.filter(r => r.pnl < 0);
+  const sum = a => a.reduce((x, r) => x + r.pnl, 0);
+  const cls = v => v > 0 ? "pos" : v < 0 ? "neg" : "";
+  $("winsum").innerHTML = tr.length ? [
+    `<span title="Traded windows (with a fill) that ended positive">win rate<b>${Math.round(100 * wins.length / tr.length)}%</b> <span class="sub">${wins.length} of ${tr.length}</span></span>`,
+    `<span title="Sum of settled window P&amp;L this run">P&amp;L<b class="${cls(sum(tr))}">${usdS(sum(tr))}</b></span>`,
+    `<span title="Average winning window">avg win<b class="pos">${wins.length ? usdS(sum(wins) / wins.length) : "—"}</b></span>`,
+    `<span title="Average losing window: the goal is wins bigger and losses smaller">avg loss<b class="neg">${losses.length ? usdS(sum(losses) / losses.length) : "—"}</b></span>`,
+  ].join("") : '<span class="sub">no windows settled yet</span>';
   $("strip").innerHTML = res.map(r => {
     const c = r.fills === 0 ? "z" : r.pnl > 0 ? "w" : "l";
     const t0 = slugStart(r.slug), lbl = t0 === null ? "" : String(new Date(t0 * 1000).getMinutes()).padStart(2, "0");
