@@ -2615,3 +2615,103 @@ def test_exit_taker_execution_keeps_its_fee(tmp_path, monkeypatch):
     app._on_fill(o, 2.0, clock[0])
     assert app.fills[-1].fee_gross == pytest.approx(float(app._taker_fee_delta(o, 0.0, 2.0)))
     assert app.fills[-1].rec["liquidity"] == "taker"
+
+
+def _exec_frame_px(oid: str, eid: str, qty: float, px: float, fee: str) -> str:
+    return json.dumps({"orderSubscriptionUpdate": {"execution": {
+        "id": eid, "type": "EXECUTION_TYPE_FILL", "lastShares": f"{qty:.4f}",
+        "lastPx": {"value": f"{px:.4f}"}, "aggressor": True,
+        "commissionNotionalCollected": {"value": fee},
+        "order": {"id": oid, "cumQuantity": qty, "leavesQuantity": 0}}}})
+
+
+@pytest.mark.parametrize("frame_first", [True, False])
+def test_taker_exit_price_improvement_and_venue_fee_are_booked(tmp_path, monkeypatch,
+                                                               frame_first):
+    """Dec 9 K11: a T-90 flatten bid 0.43 filled at 0.41 with a 2c fee; the app booked 0.43
+    and 3c. The cash model must end where the venue's cash does, frame before or after."""
+    clock, venue, ledger, app = _fee_env(tmp_path, monkeypatch)
+    o = Order("fx4", SLUG, "bid", 0.43, 1.0, 1.0, clock[0], 0.365, exit=True,
+              intent="ORDER_INTENT_BUY_LONG")
+    app.orders[o.id] = o
+    before = app.cashm.expected(0.0)
+    fr = _exec_frame_px(o.id, "e4", 1.0, 0.41, "0.0200")
+    if frame_first:
+        app.on_private_frame(clock[0], fr)
+    app._on_fill(o, 1.0, clock[0])
+    o.leaves = 0.0
+    if not frame_first:
+        app.on_private_frame(clock[0], fr)
+    # the venue's commission is the gross fee; the cash model nets the API rebate as elsewhere
+    venue_cash_change = -0.41 - 0.02 * (1.0 - app.p.taker_rebate)
+    assert app.cashm.expected(0.0) == pytest.approx(before + venue_cash_change)
+    app.on_private_frame(clock[0], fr)              # a repeat is a no-op
+    assert app.cashm.expected(0.0) == pytest.approx(before + venue_cash_change)
+
+
+def test_close_inside_prices_the_closing_quote_harder_but_never_crosses(tmp_path, monkeypatch):
+    clock, books, app = _decide_env(tmp_path, monkeypatch, model_weight=0.0,
+                                    delta_latency_frac=1e6, min_abs_moneyness=0.0,
+                                    max_abs_moneyness=0.5, band_hysteresis=0.0,
+                                    reduce_outside_band=False, flatten_at_s=0.0)
+    w = app.window
+    app.q[SLUG] = 0.0
+    frame(books, clock, bid=0.40, ask=0.45)
+    flat = {x.side: x.price for x in app._decide(w, clock[0]).wants}
+    app.q[SLUG] = 1.0                                   # long 1: the ask closes it
+    base = {x.side: x.price for x in app._decide(w, clock[0]).wants}
+    app.p = replace(app.p, close_inside_c=2.0)
+    d = {x.side: x.price for x in app._decide(w, clock[0]).wants}
+    assert "ask" in base and d["ask"] == pytest.approx(max(base["ask"] - 0.02, 0.41))
+    assert d.get("bid") == base.get("bid")              # the opening side is untouched
+    app.p = replace(app.p, close_inside_c=20.0)         # never at or through the bid
+    d = {x.side: x.price for x in app._decide(w, clock[0]).wants}
+    assert d["ask"] == pytest.approx(0.41)
+    app.q[SLUG] = 0.0
+    assert {x.side: x.price for x in app._decide(w, clock[0]).wants} == flat
+
+
+def test_close_ramp_grows_from_the_position_open_to_the_flatten_time(tmp_path, monkeypatch):
+    clock, books, app = _decide_env(tmp_path, monkeypatch, model_weight=0.0,
+                                    delta_latency_frac=1e6, min_abs_moneyness=0.0,
+                                    max_abs_moneyness=0.5, band_hysteresis=0.0,
+                                    reduce_outside_band=False, flatten_at_s=0.0)
+    w = app.window
+    frame(books, clock, bid=0.30, ask=0.45)
+    app.q[SLUG] = -1.0                                  # short 1: the bid closes it
+    base = {x.side: x.price for x in app._decide(w, clock[0]).wants}["bid"]
+    app.p = replace(app.p, close_ramp_c=4.0)
+    app._pos_open_t[SLUG] = clock[0]
+    assert {x.side: x.price for x in app._decide(w, clock[0]).wants}["bid"] == pytest.approx(base)
+    t_open = clock[0]
+    clock[0] = t_open + (w.end - t_open) / 2
+    frame(books, clock, bid=0.30, ask=0.45)
+    d = {x.side: x.price for x in app._decide(w, clock[0]).wants}
+    assert d["bid"] == pytest.approx(min(base + 0.02, 0.44))
+
+
+def test_lock_win_stops_quoting_a_won_window_once_flat(tmp_path, monkeypatch):
+    clock, books, app = _decide_env(tmp_path, monkeypatch, model_weight=0.0,
+                                    delta_latency_frac=1e6, min_abs_moneyness=0.0,
+                                    max_abs_moneyness=0.5, band_hysteresis=0.0,
+                                    reduce_outside_band=False, flatten_at_s=0.0)
+    w = app.window
+    app.q[SLUG] = 0.0
+    frame(books, clock, bid=0.40, ask=0.45)
+    assert app._decide(w, clock[0]).wants                 # off: quotes
+    app.p = replace(app.p, lock_win_c=3.0)
+    assert app._decide(w, clock[0]).wants                 # no fills yet: quotes
+    mk = lambda c: Fill(t=clock[0], slug=SLUG, side="bid", price=0.4, qty=1.0, mid=None, cash=c)  # noqa: E731
+    app.window_fills[SLUG] = [mk(-0.40), mk(0.42)]       # up 2c: below the lock
+    assert app._decide(w, clock[0]).wants
+    app.window_fills[SLUG] = [mk(-0.40), mk(0.43)]       # up 3c, flat: locked
+    d = app._decide(w, clock[0])
+    assert not d.wants and d.reason.startswith("locked")
+    app.q[SLUG] = 1.0                                     # holding: never locked
+    assert app._decide(w, clock[0]).wants
+    app.q[SLUG] = 0.0
+    app.window_fills[SLUG] = [mk(-0.40), mk(0.38)]       # down, flat, early: quotes
+    app.p = replace(app.p, lock_flat_after_s=60.0)
+    assert app._decide(w, clock[0]).wants
+    app.p = replace(app.p, lock_flat_after_s=w.end - clock[0] + 1)
+    assert app._decide(w, clock[0]).reason.startswith("locked: flat in the last")
