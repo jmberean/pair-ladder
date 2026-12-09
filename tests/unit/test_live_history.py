@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 import json
 
 from strategy.live.history import run_history

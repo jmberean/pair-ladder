@@ -19,7 +19,7 @@ from pathlib import Path
 
 _CACHE: dict[Path, tuple[float, dict]] = {}
 _LOCK = threading.Lock()
-_KEYS = ('"window_result"', '"latched"', '"kind":"start"')
+_KEYS = ('"window_result"', '"latched"', '"kind":"start"', '"kind": "start"')
 
 
 def _scan_events(path: Path) -> dict:

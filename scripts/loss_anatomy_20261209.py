@@ -22,8 +22,9 @@ def job(day):
 
 
 def full(day):
-    import sim_sweep_20261208 as sw
     from dataclasses import replace
+
+    import sim_sweep_20261208 as sw
     p = replace(sw.base_params(), **rb.FEE)
     sw.VARIANTS["base"] = (dict(rb.FEE), {k: getattr(p, k) for k in rb.SHARED})
     return day, sw.run_one(day, "base", None)["per_window"]

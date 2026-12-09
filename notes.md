@@ -6,11 +6,13 @@ date and a pointer to the evidence. When an entry turns out wrong, strike it thr
 say what replaced it. Longer write-ups live in `docs/results/`; the plan's status table
 tracks state, this file tracks knowledge.
 
-## Status (2026-12-08, ~05:20 UTC)
+## Status (2026-12-09, ~5:00 PM ET)
 
-Resumed after the conclusion below: recorders restarted ~04:30 UTC; live pilots on BTC 5m under the
-$10 guard with the trend guard on A/B arm B; latest run `20261208T045750Z-77893`. Retest the trend
-guard vs logistic / index-vs-K / favourite-side filter after 3 to 5 days of books.
+Live pilots on BTC 5m under the $10 guard, 2-hour runs back to back; the current run is `20261209T214609Z-38779`
+(started 4:46 PM ET). Posture: band exception, T-90 flatten, lock 1c, close ramp 8c, fast-tick nowcast; A/B
+model_weight 0.25 on odd windows (read at 60 traded windows per arm). With the lock + ramp: 33 of 45 traded
+windows won (73%, was 54%), -$0.49; avg win ~+6c vs avg loss ~-21c, so the open problem is the mean. Recorders up.
+Dec 9 Time & Sales check (fast-feed replay, lock confirm on Dec 9) runs by itself after ~6:30 PM ET.
 
 ## Conclusion (2026-12-08, ~01:45 UTC)
 
@@ -335,6 +337,21 @@ times (all fixed).
   numbers are census budgets, not our own P&L (see the report's lead's check).
 
 ## Our app (lessons from runs)
+
+- **2026-12-09 · Band-exception variants under the lock + ramp (sim bench):** band exception off +6 win points
+  (65% vs 59%) but -0.4c a window on Dec 7; close outside the band only when losing -0.7c. Kept as is.
+- **2026-12-09 · Live dashboard rebuilt for reading at a glance** (same URL, http://127.0.0.1:8765/): plain-English
+  status, win-rate / P&L / avg win / avg loss summary, whole-window chart with fills, clickable windows, diagnostics
+  folded, and a History tab of past runs (`strategy/live/history.py`, GET /api/history, read in a thread; live from
+  the next app start). Halt banners, resets and controls unchanged.
+- **2026-12-09 · Brainstorm room v3: rooms test their own ideas** (`scripts/room_bench.py`, knob specs on the live
+  posture, explore Dec 7 / confirm Dec 8+, pre-registered rule with a materiality bar; risk knobs refused).
+  Memory additions now merge automatically (11 rooms' had never been merged) and every room sees a registry of all
+  past ideas with verdicts. Rooms run in ~2 to 8 minutes on 9 to 10 calls. Ideas needing code go to the lead's queue;
+  today the lead built and benched five (`lock_mark`, `stop_loss_c`, `add_gate_loss_c`, `open_z_gate`,
+  `lock_release_z`): none passed confirm. `docs/results/brainstorm_room_v3_20261209.md`.
+- **2026-12-09 · Monitor pipelines must flush per line.** Every alert armed through `| cut` stayed silent for hours
+  (block buffering), including the live halt alert; now `grep --line-buffered | awk '{...; fflush()}'`.
 
 - **2026-12-09 · Outside review (advanced model, `gemini_resp.md`) and its diagnostic: every big loss is a
   favourite-side open; one-side quoting and z gates flip sign between days.** Round trips under the live posture,
