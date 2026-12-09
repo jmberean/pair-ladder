@@ -63,7 +63,9 @@ def extend_index(t0: int, x: np.ndarray) -> tuple[int, np.ndarray, list[tuple[in
     longer than MAX_GAP_S so windows overlapping them can be skipped."""
     files = sorted((ROOT / "data/index/btc-usd/brti_proxy_ws").glob("date=*/*.parquet"))
     px = (pl.concat([pl.read_parquet(f, columns=["calc_ms", "value"]) for f in files])
-          .sort("calc_ms").with_columns((pl.col("calc_ms") // 1000).alias("s"))
+          # Second s gets the last calc at or before s*1000 (ceil): flooring took the value from
+          # up to 0.8 s later, a look-ahead (sim audit, Dec 9).
+          .sort("calc_ms").with_columns((-(-pl.col("calc_ms") // 1000)).alias("s"))
           .group_by("s").agg(pl.col("value").last()).sort("s"))
     end = t0 + len(x)
     px = px.filter(pl.col("s") >= end)

@@ -2715,3 +2715,25 @@ def test_lock_win_stops_quoting_a_won_window_once_flat(tmp_path, monkeypatch):
     assert app._decide(w, clock[0]).wants
     app.p = replace(app.p, lock_flat_after_s=w.end - clock[0] + 1)
     assert app._decide(w, clock[0]).reason.startswith("locked: flat in the last")
+
+
+def test_delta_cap_blocks_opening_quotes_late_near_k_but_never_the_close(tmp_path, monkeypatch):
+    from strategy.live.app import delta_10s_c
+    assert delta_10s_c(0.5, 240) < delta_10s_c(0.5, 110)
+    assert delta_10s_c(0.9, 110) < delta_10s_c(0.6, 110)
+    # phi(z) at P(Up) 0.7 (z ~ 0.524) is ~0.3477
+    assert abs(delta_10s_c(0.7, 240) - 100 * 0.3477 * (10 / 200) ** 0.5) < 0.05
+    clock, books, app = _decide_env(tmp_path, monkeypatch, model_weight=0.0,
+                                    delta_latency_frac=1e6, min_abs_moneyness=0.0,
+                                    max_abs_moneyness=0.5, band_hysteresis=0.0,
+                                    reduce_outside_band=False, flatten_at_s=0.0)
+    w = app.window
+    frame(books, clock, bid=0.40, ask=0.45)
+    app.q[SLUG] = 0.0
+    assert app._decide(w, clock[0]).wants
+    app.p = replace(app.p, delta_cap_c=0.01)              # any realistic swing exceeds 0.01c
+    d = app._decide(w, clock[0])
+    assert not d.wants and "10 s move" in (d.reason or "")
+    app.q[SLUG] = 1.0                                     # long: the ask closes it, still quoted
+    sides = {x.side for x in app._decide(w, clock[0]).wants}
+    assert sides == {"ask"}

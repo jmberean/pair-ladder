@@ -6,11 +6,13 @@ date and a pointer to the evidence. When an entry turns out wrong, strike it thr
 say what replaced it. Longer write-ups live in `docs/results/`; the plan's status table
 tracks state, this file tracks knowledge.
 
-## Status (2026-12-08, ~05:20 UTC)
+## Status (2026-12-09, ~5:00 PM ET)
 
-Resumed after the conclusion below: recorders restarted ~04:30 UTC; live pilots on BTC 5m under the
-$10 guard with the trend guard on A/B arm B; latest run `20261208T045750Z-77893`. Retest the trend
-guard vs logistic / index-vs-K / favourite-side filter after 3 to 5 days of books.
+Live pilots on BTC 5m under the $10 guard, 2-hour runs back to back; the current run is `20261209T235533Z-50290`
+(started 6:55 PM ET, band 0.28-0.44 A/B on odd windows). Posture: band exception, T-90 flatten, lock 1c, close ramp 8c, fast-tick nowcast; A/B
+model_weight 0.25 on odd windows (read at 60 traded windows per arm). With the lock + ramp: 33 of 45 traded
+windows won (73%, was 54%), -$0.49; avg win ~+6c vs avg loss ~-21c, so the open problem is the mean. Recorders up.
+Dec 9 Time & Sales check (fast-feed replay, lock confirm on Dec 9) runs by itself after ~6:30 PM ET.
 
 ## Conclusion (2026-12-08, ~01:45 UTC)
 
@@ -152,13 +154,18 @@ Updated after every run from its `report.txt` (`scripts/collect_run.py`). The fi
 the running total for live; the run tables keep one row per run, newest first. Gate
 thresholds are in `scripts/pilot_report.py`; at pilot sizes most read `insufficient-n`.
 
-**Live totals (venue cash $36.75 after run 69838, 2026-12-09 10:26 AM ET; detail below as of 2026-12-08, 16 runs):** 510 fills (2 K9 ghosts on Dec 8 excluded), venue cash
+**Live totals (venue cash $35.56 after run 31204, 2026-12-09 4:45 PM ET; Dec 9 live win share of traded windows 25/46 = 54% before the lock + ramp, 33/45 = 73% with it (runs 23475, 31204; -$0.49 together, avg win ~+$0.06 vs avg loss ~-$0.21); detail below as of 2026-12-08, 16 runs):** 510 fills (2 K9 ghosts on Dec 8 excluded), venue cash
 $31.9602 before the 23:50 window settles (long 1; -$3.05 since the first run's $35.0136; -$4.02 in run 27707, -$0.87 in run 37863, -$1.86 in run 57641), app = ledger = venue on the last run, 0 rejects, 0
 429s since the rate fix. Halts: K9 twice (cancel-all bug; REST positions lag, both fixed), K11 five
 times (all fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261209T215453Z-39774` | lock + ramp, fast nowcast, model-weight A/B (History tab code) | 120 | 503 | 162 | - | - | - | - | **-$0.15 venue** ($35.81 to $35.66) | duration, clean, no halts; 22 traded windows, 18 won (82%); avg win +$0.07, avg loss -$0.37: the big-loss pattern the band targets |
+| `20261209T214609Z-38779` | same posture | 8 | 50 | 13 | - | - | - | - | +$0.25 venue ($35.56 to $35.81) | STOP by Claude at a flat window boundary (4:54 PM ET) to load the History tab code; 1 window, won; next run `20261209T215453Z-39774` |
+| `20261209T194524Z-31204` | same as 23475 (lock 1c + ramp 8c, fast nowcast, model-weight A/B) | 120 | 724 | 167 | 12% | - | 65/101 | - | **-$0.28 venue** ($35.84 to $35.56; app = venue) | duration, clean, no halts; 23 traded windows, 17 won (74%); avg win +$0.06, avg loss -$0.21 (worst -$0.37); settle markout -0.2c [-1.0, +0.7] |
+| `20261209T173658Z-23475` | `[live]` + lock 1c + close ramp 8c, fast nowcast, model-weight A/B (odd 0.25), `a531366`+ | 120 | 379 | 93 | 7% (was 26%: the lock idles won windows) | - | 66/111 | - | **-$0.21 venue** ($36.05 to $35.84; app +$0.14 on 21 settled windows) | duration, clean, no halts; 22 traded windows (incl. 19:35, stopped mid-window flat at -$0.35), **16 won (73%)**, worst -$0.42; wins small (+2 to +13c) as the lock ends them early, three losses of -$0.14 to -$0.42 decide the sign; markouts 5 s +0.5c, settle +0.2c [-1.3, +1.6] |
+| `20261209T153600Z-2659` | `[live]` + `fast_nowcast = "main"` (A/A), `6b4f9bc` | 120 | 1320 | 271 | 26% (two-sided 16%) | - | 65/101 | - | **-$0.70 venue** ($36.75 to $36.05; app -$0.73) | duration, clean; 22 of 24 windows traded, 9 up (41%), worst -$0.56, 3 odd-fill windows; K11 latched twice on price-improved T-90 flattens (11:03 auto-released, 12:08 cleared by Claude; fix `9f76e15` loads next start); markouts 1 s +0.1c, 30 s -0.9c [-2.2, +0.3], settle -0.2c [-1.0, +0.5]; 5 post-only rejects |
 | `20261209T132556Z-69838` | `[live]` band exception + T-90 flatten, `9ef1910` | 120 | 1746 | 265 | - | - | 91/115 (p95/p99) | - | **+$2.36 venue** ($34.39 to $36.75) | duration, clean; 24 windows all traded, 16 up (67%), worst -$0.31; 7 flattens; K11 latched once (maker-filled flatten booked a taker fee, cleared; fixed in PR #6); settle markout positive |
 | `20261209T045307Z-65977` | `[live]` band exception + `flatten_at_s = 90` (dirty) | ~28 | - | 66 | 21% | - | - | - | +$0.39 venue (app +$0.19) | STOP by the user at ~12:20 AM ET (Dec 9); 4 windows quoted, clean, no flatten needed; 5 s markout +0.7c [-0.5, +1.8] |
 | `20261209T015444Z-22143` | A/B: `reduce_outside_band` on arm B (dirty) | 44 | - | 127 | 32% | - | - | - | +$1.86 venue (app +$1.53) | WIND DOWN by the user at 9:38 PM ET (02:38 UTC), flat, clean; arm A +$1.37 on 5 windows, arm B +$0.16 on 4 (noise at this n); K14 window-loss latch once in 02:20 (arm A, worst case $3.02, settled -$0.09); markouts 1 s -0.1c, 30 s +2.4c [1.1, 3.7], settle +1.4c |
@@ -182,6 +189,7 @@ times (all fixed).
 
 | Run (paper) | Code | Min | Placed | Fills | Uptime | Quote life p50 | 5 s markout c | Net c/contract | P&L | Note |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261209T164207Z-18242` | `lock_win_c 1` + `close_ramp_c 8` in `[live]`, fast nowcast main (`a531366`) | 15 | 49 | 10 | 8% | - | -1.0 | +1.3 settle | +$0.09 venue (app +$0.08) | smoke: lock fired (480 s "locked"), 3 windows all traded and flat; 0 stage errors, 0 mismatches, 0 exits; one K3 nowcast trip |
 | `20261209T042929Z-63819` | band exception + `flatten_at_s = 90` in `[live]` (dirty) | 20 | 240 | 66 | 25% | - | -1.3 | -2.2 settle | -$1.55 ledger (venue -$1.48) | flatten check passed: fired once (04:40, short 3 bought back at 0.67 at T-89; Up won, so holding would have lost ~$1 more), no quotes in the zone (204 rows); K14 latched once at $3.04 worst case; K11 latched on a +$0.07 paper fee gap (paper venue doesn't charge the taker fee the app books), released |
 | `20261209T005041Z-18438` | `reduce_outside_band` on arm B (`--ab`, dirty) | 60 | 680 | 88 | 28% | - | -0.4 | +3.1 settle | +$2.14 ledger = venue (app +$2.44) | clean: 0 stage errors, no kill switches, 1 reject; reduce-only quoting fired (173 decision rows); arm A +$1.69 on 6 windows, arm B +$0.75 on 6 (noise at this n); mechanics check passed |
 | `20261208T220505Z-54150` | send-time maker cutoff (`35e14a1`) | 30 | 314 | 78 | 25% | - | +0.1 | +0.9 | +$0.55 paper (app +$0.66; venue gap is the open 22:30 short: +$0.89 cash less $1 margin) | clean smoke: 0 stage errors, 0 mismatches, no K9/K11, 0 taker exits; 0 maker orders inside the last 60 s, 0 send-time refusals (decision check caught all); 3 resting bids pulled by the late budget at 115 to 108 s, all canceled clean; no resting quote breached at the 180 s step itself this run (codex's drill case still unexercised); start mismatch was a paper-only ledger carryover from run 49356 (settled ledger-only, +$1 ledger vs venue) |
@@ -202,6 +210,10 @@ times (all fixed).
 | `20261207T152043Z-1421` | `f620d03` | 10 | 166 | 20 (19 ct) | 29% | 1.06 s | +2.2 [1.9, 2.6] | +2.9 [1.2, 5.9] | +$0.55 app | 2 windows; paper fills optimistic |
 
 ## Polymarket US venue (seen on the wire)
+
+- **2026-12-09 · The combo taker fee change moved to Dec 11, 1:00 PM ET** (was Dec 10), and the fee page now
+  says the 70% API taker rebate covers the new combo term. Combo only; single-market Up/Down fees unchanged.
+  Docs re-approved by Claude at 2:45 PM ET (`pl check-docs --approve`) after the start check blocked run 3.
 
 - **2026-12-08 · Fee page changed (approved 22:41 UTC).** From 1:00 PM ET Dec 10 the combo taker
   fee adds `0.60 × p^8 × C × p × (1 - p)`; straights unchanged, and we never trade combos. The API
@@ -328,6 +340,114 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 · Dec 9 holdout, other reads.** (1) Lock 1c + ramp 8c vs the old posture (fixed index, old fill model):
+  win share 56% -> 76% (+36% relative), mean -1.1c [-5.0, +2.7]; lock alone 75%, +0.3c. The win-share goal holds out of
+  sample; the ramp's +0.9c on Dec 6 to 8 became -1.4c on Dec 9 (a wash). `reports/consistency_dec9_confirm.txt`.
+  (2) Real fast-feed replay of model weight (63 windows with all feeds): weight 0.25 vs 0 -11.0c [-22.2, -1.1] on our
+  nowcast feed, -1.9c on Binance.US, -3.9c on Coinbase Exchange ticks (CIs span 0). Pricing off our model is dead with
+  real feeds; the +3 to +5c sim result was the feed shift (look-ahead). The live A/B was stopped unread before this.
+  `reports/fastfeed_replay_20261209.txt`.
+
+- **2026-12-09 7:00 PM ET · Dec 9 holdout read (pre-registered at 6:46 PM): band 0.28-0.44 passes, barely on the
+  mean, clearly on the tail.** Fixed sim, Dec 9 (189 windows): live mean -0.08c, sd 17.9c, worst-10% mean -40.6c,
+  worst -115c, win 71%; band +0.16c, sd 11.9c, worst-10% -27.5c, worst -63c, win 69%; band + mid cap 10c adds nothing
+  (-0.02c). Paired Dec 8 + Dec 9: band +1.7c [-0.3, +3.9], Dec 9 alone +0.2c. Decision: live A/B of the band alone on odd
+  windows (`[live.ab]`), replacing the model-weight A/B (stopped unread at 27/30 traded windows; its sim case was
+  look-ahead). Read sd and worst-10% at 60 traded windows per arm, the mean at 120+. `reports/bench_dec9_holdout_20261209/`,
+  `reports/tail_check_dec9_20261209.txt`.
+
+- **2026-12-09 6:46 PM ET · Pre-registered before reading Dec 9 (the first true holdout):** variants frozen: band
+  0.28-0.44, and band + cap 10c from the mid, on the fixed sim (`live_cadence`, no queue credit), paired vs live posture.
+  Pass on Dec 9 = paired mean diff > 0 AND window-bootstrap 95% lower bound > -1c AND the variant's left tail no worse
+  (worst-10% window mean not below live's). Win share reported, not gated (outside review; the goal's win share is
+  already met by the lock). If it passes: live A/B, odd windows, band + mid cap 10c, replacing the model-weight A/B.
+  On the fixed sim, Dec 7 / Dec 8: band +4.1c [+1.5, +6.7] / +3.8c [+0.5, +7.3]; band + mid cap 9c +4.0c / +3.7c
+  [+0.4, +7.0]; lock off kills win share (50%). `reports/bench_fidelity_20261209/`.
+
+- **2026-12-09 · After the look-ahead fix, band 0.28-0.44 + cap is a few cents better than live on both days, not yet
+  profitable.** Fixed index, paired vs live, all confirm forced: band alone +2.0c / +1.6c (Dec 7 / Dec 8), cap 9c +1.6c /
+  +3.4c [-0.3, +7.1], cap 11c +1.9c / +2.8c, neighbours +1.3 to +3.4c; win share about even (73-74% vs 75% on Dec 7);
+  variants' own Dec 8 mean -0.1 to -2.0c (the fixed base is about -3.5c that day). Outside review round 2: compute the
+  cap from the venue mid (no vol/nowcast dependence; built, `delta_cap_src = "mid"`), add the live requote cooldown,
+  GTD refresh and no queue credit to the sim (built: `live_cadence`, `queue_credit`), judge on mean per window and left
+  tail rather than win share, and treat Dec 9 as the first real holdout. `reports/bench_band_fixedindex_confirm_20261209/`.
+- **2026-12-09 · Meta-labeling on ~1,400 live fills (agent POC, 200 ms embargo, walk-forward by day): dead on its
+  pre-registered rule.** Tail-loss AUC 0.71-0.72 out of sample vs 0.66-0.70 for price level alone; 30 s markout R^2
+  -0.69 / -0.15; dropping the worst-ranked 30-50% never lifts kept fills' 30 s markout. Live confirms the sim on the
+  sign: 176 of 755 favourite fills settled below -30c vs 33 of 684 longshot. `scratchpad/metalabel_poc/`.
+
+- **2026-12-09 · Sim audit (two agents, `scratchpad/audit_a.md`, `audit_b.md`): the band result can't go straight
+  to live.** (a) Look-ahead: `extend_index` floored each 200 ms proxy calc to its second and kept the last, so second
+  s carried the value at s+0.8 s; fixed (ceil), band variants re-running. (b) Dec 8 isn't a holdout (lock/ramp were
+  picked on pooled Dec 6 to 8); Dec 9 is. (c) The sim's vol/nowcast are simpler than live (har5, Kalman, fast ticks),
+  so the cap's z differs. (d) Calibration on 22 live windows: sim fills 3.8 vs live 9.2 a window, P&L sign agrees
+  13 of 22, per-window P&L correlation 0.39; kill-switch pauses, requote cooldown and GTD aren't modelled. The sim
+  ranks quote-price changes; it doesn't measure dollars. Bench now also reports win share on windows both arms
+  traded, with per-variant seeds. Plan: if the fixed rerun and Dec 9 hold, A/B band + cap live on odd windows.
+- **2026-12-09 · Far behind the touch (sim, pre-fix index): 8 to 10c back gives positive 30 s markouts on both days
+  (+0.3 to +2.0c, CIs span 0), 118 to 264 fills a day, mean +1.0 / +0.2c a window at 10c.** Passes the review's kill
+  rule but leans on the sim's weakest part, the fill model. `reports/far_back_screen_20261209.txt`.
+
+- **2026-12-09 · First variant with mean > 0 on both days: move the band out to 0.28 to 0.44 (Up 6 to 22c / 78 to
+  94c) and block opens while a 1-sd 10 s BTC move would swing Up by > 9 to 11c** (outside review's "delta cap",
+  `delta_cap_c` in the sim and now the live app, off by default). Sim bench paired with the live posture, explore Dec 7 /
+  confirm Dec 8: band 0.28-0.44 + cap 9c +0.9c / win 65% vs 59%, then +3.8c [+0.7, +7.0] / 72% vs 65%, mean +2.76c a
+  window. Plateau, not a spike: min 0.25 to 0.30, max 0.42 to 0.46, cap 9 to 11 all pass confirm (Dec 8 diff +2.6 to
+  +3.8c, mean +1.6 to +2.8c); cap 7c fails (too few windows), the old max 0.40 gains nothing, lock off loses win share.
+  Other review ideas, all below the bar: favourite-only (Dec 8 -0.9c), favourite-side setback 2/4c, loss-only ramp
+  (win 54%), flatten hold by |z| (+0.2c), add blocks toward K / cooldown (~-0.2c). Next: Dec 9 confirm tonight, then
+  live at band 0.28-0.44 + cap 10c. `reports/bench_gemini_rest_20261209/`, `reports/bench_band_neighbours_20261209/`,
+  `reports/bench_lossround2_20261209/`.
+
+- **2026-12-09 · Band-exception variants under the lock + ramp (sim bench):** band exception off +6 win points
+  (65% vs 59%) but -0.4c a window on Dec 7; close outside the band only when losing -0.7c. Kept as is.
+- **2026-12-09 · Live dashboard rebuilt for reading at a glance** (same URL, http://127.0.0.1:8765/): plain-English
+  status, win-rate / P&L / avg win / avg loss summary, whole-window chart with fills, clickable windows, diagnostics
+  folded, and a History tab of past runs (`strategy/live/history.py`, GET /api/history, read in a thread; live from
+  the next app start). Halt banners, resets and controls unchanged.
+- **2026-12-09 · Brainstorm room v3: rooms test their own ideas** (`scripts/room_bench.py`, knob specs on the live
+  posture, explore Dec 7 / confirm Dec 8+, pre-registered rule with a materiality bar; risk knobs refused).
+  Memory additions now merge automatically (11 rooms' had never been merged) and every room sees a registry of all
+  past ideas with verdicts. Rooms run in ~2 to 8 minutes on 9 to 10 calls. Ideas needing code go to the lead's queue;
+  today the lead built and benched five (`lock_mark`, `stop_loss_c`, `add_gate_loss_c`, `open_z_gate`,
+  `lock_release_z`): none passed confirm. `docs/results/brainstorm_room_v3_20261209.md`.
+- **2026-12-09 · Monitor pipelines must flush per line.** Every alert armed through `| cut` stayed silent for hours
+  (block buffering), including the live halt alert; now `grep --line-buffered | awk '{...; fflush()}'`.
+
+- **2026-12-09 · Outside review (advanced model, `gemini_resp.md`) and its diagnostic: every big loss is a
+  favourite-side open; one-side quoting and z gates flip sign between days.** Round trips under the live posture,
+  Dec 7 to 8 (`scripts/roundtrip_decomp_20261209.py`, `reports/roundtrip_decomp_20261209.txt`): all 10 trips losing
+  > 30c opened on the favourite side; favourite opens -0.45c a trip (held to settlement -2.49c), longshot opens
+  +0.62c (held +1.73c); band-exception closes lose 433c; the lock forgoes +1.12c a trip (+225c over two days, 54%
+  positive), so it costs mean and buys win share. As policies (sim bench, explore Dec 7 / confirm Dec 8): favourite-
+  only opens +1.1c, win 73% on Dec 7 but -0.9c, 63% vs 65% on Dec 8; longshot-only -1.1c, 51% on Dec 7; room
+  winsloss C1 "no opening quote against z" at |z| >= 1.0 +0.7c / 64% on Dec 7, -0.5c / 62% on Dec 8; z-conditioned
+  lock release no effect. Per-trip splits don't carry over to policies (removing a side changes which trades happen),
+  and the favourite side's worth changes by day. Bench fix: a config override of a switch that also exists in
+  LiveParams (e.g. `reduce_outside_band`) was silently ignored; now applied to both (room winsloss flagged the zero).
+
+- **2026-12-09 · With lock + ramp the sim breaks even because losses are twice the size of wins; a window
+  stop-loss makes it worse.** Live posture, Dec 7 to 8, 219 traded windows: won 62%, mean -0.16c; wins avg
+  +9.7c, losses -17.7c, and the loss sits in round trips closed after an adverse move (leftover ~0, exit fees
+  0.4c). Windows that peaked at |q| >= 2 are 26% of traded and lose 420c; the rest make +385c. A per-window
+  stop on marked P&L with a taker close (`stop_loss_c`, sim only) at 10/15/20/30c: -1.6/-2.2/-0.9/-2.4c on
+  Dec 7, win share no better: adverse moves come back enough that cutting them books the loss. Dead.
+  `scripts/loss_anatomy_20261209.py`, `reports/loss_anatomy_20261209.txt`.
+  No averaging down (room losssize C1, `add_gate_loss_c` 2 to 20c, sim): +0.1 to -0.2c, rarely binds. The
+  knobs we have move win share, not the mean; the remaining lever for the mean is the model-weight signal
+  (live A/B, Dec 9 fast-feed replay tonight).
+
+- **2026-12-09 · Around lock 1c + ramp 8c the sim is flat; the live setting stays.** Wave 6 (283 windows,
+  paired vs old live): ramp 10 +0.59c win 63.5%, ramp 12 +0.05c 60.5%, + q_max 1 +0.72c 60.5% (odd 4.7%),
+  + inv_gamma 0.05 +0.52c 65.2%, lock 2c +1.12c 61.4%; lock 1 + ramp 8 +1.03c 63.1%. All CIs span 0;
+  sim mean sits at ~0c a window, so these knobs move win share, not edge. `reports/consistency_sweep6_20261209.txt`.
+
+- **2026-12-09 · K11 again on a price-improved T-90 flatten (run `20261209T153600Z-2659`, 12:08 PM ET),
+  cleared by Claude at 12:13.** Ask 2 @ 0.57 filled at `lastPx` 0.58 (+$0.02), venue commission $0.03
+  vs ~$0.05 booked (+$0.02): +$0.04, venue right. Same case as 11:03; the fix (`9f76e15`) only loads at the next start. Auto-release didn't fire within 5 min: the 17:05 settlement
+  landed inside the 180 s hold and put the check back to pending, restarting the clock. Slow, not wrong.
+  Operating lesson: a Monitor on the events log now alerts on every kill switch.
+
 - **2026-12-09 · Locking in a won window lifts sim win share 49% -> 60% (+22% relative), mean
   unchanged.** Stop quoting a window once flat with its fills up >= 1c (`lock_win_c`, sim and live
   app, off by default). 283 windows Dec 6 to 8, paired vs live: lock 1c +0.14c [-1.84, +2.26], win 60.1%
@@ -338,7 +458,7 @@ times (all fixed).
   Wave 5 (lock 1c + ramp): ramp 4/6/8 all reach win 63.1%; ramp 8 mean +0.01c, +1.03c [-1.57, +3.66]
   vs live, Dec 7 59%/+0.6c, Dec 8 65%/-0.1c; + inv_gamma 0.05 66% but mean -0.44c. **Adopted for both arms
   from the next live start: `lock_win_c = 1`, `close_ramp_c = 8`** (goal: +25% relative win share,
-  mean > 0; live is the confirm). Sweeps from now on use this as `c_live`. `reports/consistency_sweep5_20261209.txt`.
+  mean > 0; live is the confirm). The sim takes these from `BacktestConfig`, not `[live]`, so `c_live` in the sweeps stays the old posture. `reports/consistency_sweep5_20261209.txt`.
 - **2026-12-09 · Closing-quote concessions are noise in the sim.** `close_inside_c` 1/2/3/5: -0.2/+1.5/-1.5/
   -1.2c vs live (2c is a lone spike); `close_ramp_c` 2/4/6: 0.0/-0.2/+1.0c; inv_gamma 0.05 +0.1c; q_max 1
   +0.2c; fill pause 5/15 s -0.4/-0.8c. None is significant. `reports/consistency_sweep{,2,3}_20261209.txt`.

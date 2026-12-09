@@ -3,122 +3,130 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PAIR·LADDER // LIVE</title>
+<title>BTC 5m maker · live</title>
 <style>
   :root {
-    --bg: #04060c; --panel: rgba(12, 20, 36, 0.78); --edge: rgba(34, 227, 255, 0.18);
-    --cyan: #22e3ff; --mag: #ff3df2; --lime: #7dff6b; --red: #ff4d6d; --amber: #ffc83d;
-    --text: #d8e6ff; --muted: #6b7a99; --grid: rgba(34, 227, 255, 0.06);
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c2230; --edge: #2a3140; --text: #e6edf3; --muted: #8b949e;
+    --green: #3fb950; --red: #f85149; --amber: #d29922; --blue: #58a6ff; --violet: #bc8cff;
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; }
-  body {
-    background: radial-gradient(1200px 600px at 70% -10%, rgba(255, 61, 242, 0.10), transparent 60%),
-                radial-gradient(900px 500px at 0% 110%, rgba(34, 227, 255, 0.10), transparent 60%),
-                linear-gradient(var(--grid) 1px, transparent 1px) 0 0 / 32px 32px,
-                linear-gradient(90deg, var(--grid) 1px, transparent 1px) 0 0 / 32px 32px, var(--bg);
-    color: var(--text); font: 13px/1.4 "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
-    letter-spacing: 0.02em;
-  }
-  body::after { content: ""; position: fixed; inset: 0; pointer-events: none;
-    background: repeating-linear-gradient(0deg, rgba(255,255,255,0.015) 0 1px, transparent 1px 3px); }
-  header { display: flex; align-items: center; gap: 18px; padding: 14px 22px;
-    border-bottom: 1px solid var(--edge); background: rgba(4, 8, 16, 0.85); position: sticky; top: 0; z-index: 2;
-    backdrop-filter: blur(6px); }
-  .logo { font-weight: 800; font-size: 16px; letter-spacing: 0.25em; color: var(--cyan);
-    text-shadow: 0 0 12px rgba(34, 227, 255, 0.7); }
-  .logo span { color: var(--mag); text-shadow: 0 0 12px rgba(255, 61, 242, 0.7); }
-  .pill { padding: 5px 12px; border-radius: 999px; font-weight: 700; letter-spacing: 0.12em;
-    border: 1px solid currentColor; box-shadow: 0 0 14px -4px currentColor; text-transform: uppercase; }
-  .pill.live { color: var(--lime); } .pill.idle { color: var(--amber); }
-  .pill.paused { color: var(--mag); } .pill.down { color: var(--red); }
-  .windstate { color: var(--amber); font-size: 12px; letter-spacing: .06em; max-width: 360px; }
-  .why { color: var(--muted); flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-  .clock { color: var(--muted); }
-  button { font: inherit; font-weight: 800; letter-spacing: 0.14em; padding: 9px 16px; border-radius: 6px;
-    background: transparent; cursor: pointer; text-transform: uppercase; transition: all .15s; }
-  button.ghost { color: var(--cyan); border: 1px solid var(--edge); }
-  button.ghost:hover { border-color: var(--cyan); box-shadow: 0 0 16px -4px var(--cyan); }
-  button.stop { color: #fff; border: 1px solid var(--red); background: rgba(255, 77, 109, 0.18);
-    box-shadow: 0 0 22px -6px var(--red), inset 0 0 12px -6px var(--red); padding: 9px 22px; }
-  button.stop:hover { background: rgba(255, 77, 109, 0.42); box-shadow: 0 0 30px -2px var(--red); }
-  button:disabled { opacity: .35; cursor: default; }
-  main { padding: 18px 22px 40px; display: grid; gap: 14px;
-    grid-template-columns: repeat(12, 1fr); }
-  .panel { background: var(--panel); border: 1px solid var(--edge); border-radius: 10px; padding: 14px 16px;
-    position: relative; overflow: hidden; }
-  .panel::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 1px;
-    background: linear-gradient(90deg, transparent, var(--cyan), transparent); opacity: .5; }
-  .label { color: var(--muted); font-size: 11px; letter-spacing: 0.18em; text-transform: uppercase; }
-  .big { font-size: 30px; font-weight: 800; margin-top: 6px; font-variant-numeric: tabular-nums; }
-  .mid { font-size: 20px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
-  .sub { color: var(--muted); font-size: 11px; margin-top: 4px; }
-  .pos { color: var(--lime); text-shadow: 0 0 10px rgba(125, 255, 107, .45); }
-  .neg { color: var(--red); text-shadow: 0 0 10px rgba(255, 77, 109, .45); }
-  .c3 { grid-column: span 3; } .c2 { grid-column: span 2; } .c4 { grid-column: span 4; }
-  .c8 { grid-column: span 8; } .c6 { grid-column: span 6; } .c12 { grid-column: span 12; }
-  .bar { height: 8px; border-radius: 4px; background: rgba(255,255,255,0.06); margin-top: 10px; overflow: hidden; }
-  .bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--lime), var(--amber), var(--red));
-    box-shadow: 0 0 12px var(--amber); transition: width .3s; }
-  canvas { width: 100%; height: 340px; display: block; }
-  .legend { display: flex; gap: 14px; margin-top: 8px; color: var(--muted); font-size: 11px; flex-wrap: wrap; }
-  .legend b { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 6px; }
-  .kv { display: grid; grid-template-columns: 1fr auto; gap: 6px 10px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  html, body { margin: 0; }
+  body { background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+  .num, td, .big, .mid { font-variant-numeric: tabular-nums; }
+  header { position: sticky; top: 0; z-index: 5; background: rgba(13,17,23,.96); border-bottom: 1px solid var(--edge);
+    padding: 10px 20px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .title { font-weight: 700; font-size: 15px; }
+  .title small { color: var(--muted); font-weight: 400; margin-left: 6px; }
+  .pill { padding: 3px 11px; border-radius: 999px; font-weight: 600; font-size: 12.5px; border: 1px solid currentColor; }
+  .pill.live { color: var(--green); } .pill.idle { color: var(--muted); }
+  .pill.paused { color: var(--amber); } .pill.down { color: var(--red); }
+  .now { flex: 1; min-width: 260px; color: var(--text); }
+  .now .raw { color: var(--muted); font-size: 12px; margin-left: 6px; }
+  .windstate { color: var(--amber); font-size: 12.5px; }
+  .clock { color: var(--muted); font-size: 12.5px; }
+  .controls { display: flex; gap: 6px; }
+  button { font: inherit; font-size: 13px; font-weight: 600; padding: 6px 12px; border-radius: 6px; cursor: pointer;
+    color: var(--text); background: var(--panel2); border: 1px solid var(--edge); }
+  button:hover { border-color: var(--blue); }
+  button.stop { background: rgba(248,81,73,.15); border-color: var(--red); color: #ffb4ae; }
+  button.stop:hover { background: rgba(248,81,73,.3); }
+  button:disabled { opacity: .4; cursor: default; }
+  main { padding: 16px 20px 40px; display: grid; gap: 12px; grid-template-columns: repeat(12, 1fr); max-width: 1500px; margin: 0 auto; }
+  .panel { background: var(--panel); border: 1px solid var(--edge); border-radius: 8px; padding: 12px 14px; min-width: 0; }
+  .label { color: var(--muted); font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+  .label .help { cursor: help; border: 1px solid var(--edge); border-radius: 50%; width: 15px; height: 15px; font-size: 10px;
+    display: inline-flex; align-items: center; justify-content: center; color: var(--muted); }
+  .big { font-size: 28px; font-weight: 700; margin-top: 4px; }
+  .mid { font-size: 18px; font-weight: 600; margin-top: 2px; }
+  .sub { color: var(--muted); font-size: 12px; margin-top: 3px; }
+  .pos { color: var(--green); } .neg { color: var(--red); }
+  .c2 { grid-column: span 2; } .c3 { grid-column: span 3; } .c4 { grid-column: span 4; } .c5 { grid-column: span 5; }
+  .c6 { grid-column: span 6; } .c7 { grid-column: span 7; } .c8 { grid-column: span 8; } .c12 { grid-column: span 12; }
+  .bar { height: 6px; border-radius: 3px; background: var(--panel2); margin-top: 8px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 0; background: var(--amber); transition: width .3s; }
+  #portfolio > div:nth-child(2) > div { min-width: 90px; }
+  /* window strip */
+  .strip { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 8px; }
+  .viewtabs { margin-left: 4px; } .viewtabs button { font-size: 13px; padding: 4px 12px; }
+  .tag { display: inline-block; border: 1px solid var(--edge); border-radius: 4px; padding: 0 5px; margin: 1px 3px 1px 0; font-size: 11.5px; color: var(--muted); }
+  .winsum { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 8px; font-size: 13px; }
+  .winsum b { font-size: 17px; margin-left: 4px; }
+  .chip { width: 30px; height: 30px; border-radius: 5px; display: flex; align-items: center; justify-content: center;
+    font-size: 10.5px; cursor: pointer; border: 2px solid transparent; color: #0d1117; font-weight: 700; }
+  .chip.w { background: var(--green); } .chip.l { background: var(--red); } .chip.z { background: var(--edge); color: var(--muted); }
+  .chip.sel { border-color: var(--text); }
+  /* chart */
+  .chartwrap { position: relative; }
+  canvas { width: 100%; height: 320px; display: block; margin-top: 6px; }
+  #tip { position: absolute; pointer-events: none; display: none; background: #0b0f14; border: 1px solid var(--edge);
+    border-radius: 6px; padding: 6px 8px; font-size: 12px; white-space: nowrap; z-index: 3; }
+  .legend { display: flex; gap: 14px; margin-top: 6px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
+  .legend b { display: inline-block; width: 16px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+  .facts { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin-top: 8px; font-size: 13px; }
+  .facts > div:nth-child(odd) { color: var(--muted); }
+  .countdown { font-size: 32px; font-weight: 700; }
+  .phase { height: 8px; border-radius: 4px; overflow: hidden; display: flex; margin-top: 8px; background: var(--panel2); position: relative; }
+  .phase span { display: block; height: 100%; }
+  .phase .cursor { position: absolute; top: -2px; width: 2px; height: 12px; background: var(--text); }
+  table { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 600; font-size: 12px; border-bottom: 1px solid var(--edge); padding: 4px 6px;
+    position: sticky; top: 0; background: var(--panel); }
+  td { padding: 4px 6px; border-bottom: 1px solid #20262f; white-space: nowrap; }
+  tr.click { cursor: pointer; } tr.click:hover td { background: var(--panel2); } tr.sel td { background: #1f2a3a; }
+  .scroll { max-height: 340px; overflow-y: auto; }
+  .seg { display: inline-flex; border: 1px solid var(--edge); border-radius: 6px; overflow: hidden; margin-left: auto; }
+  .seg button { border: 0; border-radius: 0; padding: 3px 9px; font-size: 12px; font-weight: 500; background: transparent; }
+  .seg button.on { background: var(--panel2); color: var(--blue); }
+  details.diag { grid-column: span 12; background: var(--panel); border: 1px solid var(--edge); border-radius: 8px; padding: 10px 14px; }
+  details.diag > summary { cursor: pointer; color: var(--muted); font-weight: 600; font-size: 13px; }
+  .diaggrid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 12px; margin-top: 10px; }
+  .kv { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; margin-top: 6px; font-size: 12.5px; }
   .kv div:nth-child(odd) { color: var(--muted); }
-  table { width: 100%; border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
-  th { text-align: left; color: var(--muted); font-weight: 500; font-size: 11px; letter-spacing: .12em;
-    border-bottom: 1px solid var(--edge); padding: 4px 6px; }
-  td { padding: 4px 6px; border-bottom: 1px solid rgba(255,255,255,0.04); white-space: nowrap; }
-  .feed { height: 230px; overflow: auto; margin-top: 8px; font-size: 12px; }
-  .feed div { padding: 2px 0; border-bottom: 1px dashed rgba(255,255,255,0.05); }
-  .feed .k { color: var(--cyan); }
-  .dots { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
-  .dot { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
-  .dot i { width: 9px; height: 9px; border-radius: 50%; background: var(--red); box-shadow: 0 0 10px var(--red); }
-  .dot i.ok { background: var(--lime); box-shadow: 0 0 10px var(--lime); }
-  .ring { display: flex; align-items: center; gap: 14px; margin-top: 6px; }
-  .ring svg { width: 64px; height: 64px; transform: rotate(-90deg); }
+  .feed { height: 260px; overflow: auto; margin-top: 6px; font-size: 12px; font-family: ui-monospace, Menlo, monospace; }
+  .feed div { padding: 2px 0; border-bottom: 1px solid #1b2028; }
+  .feed .k { color: var(--blue); }
+  input.filter { font: inherit; font-size: 12px; color: var(--text); background: var(--panel2); border: 1px solid var(--edge);
+    border-radius: 6px; padding: 3px 8px; width: 180px; }
+  .dots { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+  .dot { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); }
+  .dot i { width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
+  .dot i.ok { background: var(--green); }
   .stopped { position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
-    background: rgba(4, 6, 12, .86); z-index: 9; font-size: 28px; letter-spacing: .3em; color: var(--red);
-    text-shadow: 0 0 20px var(--red); }
+    background: rgba(13,17,23,.88); z-index: 9; font-size: 24px; font-weight: 700; color: var(--red); text-align: center; }
   [hidden] { display: none !important; }
-  .banner { grid-column: span 12; border: 1px solid var(--amber); border-radius: 10px; padding: 14px 16px;
-    background: rgba(255, 200, 61, 0.07); box-shadow: 0 0 24px -10px var(--amber); }
-  .banner.recon { border-color: var(--red); background: rgba(255, 77, 109, 0.09); box-shadow: 0 0 24px -10px var(--red); }
-  .banner h2 { margin: 0 0 6px; font-size: 13px; letter-spacing: .16em; text-transform: uppercase; color: var(--amber); }
+  .banner { grid-column: span 12; border: 1px solid var(--amber); border-radius: 8px; padding: 12px 14px; background: rgba(210,153,34,.08); }
+  .banner.recon { border-color: var(--red); background: rgba(248,81,73,.08); }
+  .banner h2 { margin: 0 0 4px; font-size: 14px; color: var(--amber); }
   .banner.recon h2 { color: var(--red); }
-  .banner table { margin-top: 8px; }
   .banner td { white-space: normal; word-break: break-all; }
-  .banner .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
-  .banner input { font: inherit; color: var(--text); background: rgba(0, 0, 0, .35); border: 1px solid var(--edge);
-    border-radius: 6px; padding: 8px 10px; min-width: 260px; }
-  button.approve { color: #04060c; background: var(--amber); border: 1px solid var(--amber);
-    box-shadow: 0 0 18px -6px var(--amber); }
-  button.approve:hover { filter: brightness(1.12); }
-  button.reset { color: #fff; border: 1px solid var(--red); background: rgba(255, 77, 109, .2); }
-  button:disabled { opacity: .35; }
-  .msg { color: var(--red); margin-top: 8px; min-height: 1em; }
-  .sw { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0;
-    border-bottom: 1px dashed rgba(255, 255, 255, .05); }
-  .sw .sub { margin-top: 0; }
-  .sw .bad { color: var(--red); font-weight: 700; } .sw .good { color: var(--lime); }
-  @media (max-width: 1100px) { .c3, .c2, .c4, .c6, .c8 { grid-column: span 12; } }
+  .banner .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+  .banner input { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--edge); border-radius: 6px; padding: 6px 10px; min-width: 280px; }
+  button.approve { color: #0d1117; background: var(--amber); border-color: var(--amber); }
+  button.reset { background: rgba(248,81,73,.2); border-color: var(--red); }
+  .msg { color: var(--red); margin-top: 6px; min-height: 1em; }
+  .sw { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; border-bottom: 1px solid #1b2028; font-size: 12.5px; }
+  .sw .sub { margin-top: 0; } .sw .bad { color: var(--red); font-weight: 700; } .sw .good { color: var(--green); }
+  #swlist .sub { font-size: 11.5px; }
+  @media (max-width: 1100px) { .c2, .c3, .c4, .c5, .c6, .c7, .c8 { grid-column: span 12; } }
 </style>
 </head>
 <body>
 <header>
-  <div class="logo">PAIR<span>·</span>LADDER <span>//</span> LIVE</div>
-  <div id="pill" class="pill idle">connecting</div>
+  <div class="title">BTC 5m maker <small>live · $10 guard</small></div>
+  <div class="seg viewtabs"><button id="tabLive" class="on">Live</button><button id="tabHist">History</button></div>
+  <div id="pill" class="pill idle" title="What the app is doing right now">connecting</div>
+  <div class="now"><span id="why"></span><span class="raw" id="whyraw"></span></div>
   <div id="windstate" class="windstate" hidden></div>
-  <div id="why" class="why"></div>
   <div id="clock" class="clock"></div>
-  <button class="ghost" id="btnPause">Pause</button>
-  <button class="ghost" id="btnCancel">Cancel all</button>
-  <button class="ghost" id="btnFlatten" title="Cancel all, pause, and close this window's position at the touch">Flatten</button>
-  <button class="ghost" id="btnWind" title="Finish what is open, hold any position to settlement, then stop by itself. No taker order. RESUME cancels the wind-down.">Wind down</button>
-  <button class="stop" id="btnStop">■ Stop</button>
+  <div class="controls">
+    <button id="btnPause" title="Stop placing quotes (resting ones are cancelled). The run keeps going; press again to resume.">Pause</button>
+    <button id="btnCancel" title="Cancel every resting order now. Quoting continues on the next tick unless paused.">Cancel orders</button>
+    <button id="btnFlatten" title="Cancel all, pause, and close this window's position at the touch">Flatten</button>
+    <button id="btnWind" title="Finish what is open, hold any position to settlement, then stop by itself. No taker order. RESUME cancels the wind-down.">Wind down</button>
+    <button class="stop" id="btnStop" title="Cancel every order and end the run. Any position is left to settle.">■ Stop</button>
+  </div>
 </header>
-<main>
+<main id="liveView">
   <section class="banner" id="rulebanner" hidden aria-live="assertive"></section>
   <section class="banner recon" id="reconbanner" hidden aria-live="assertive"></section>
   <section class="banner recon" id="halt-k11" hidden aria-live="assertive"></section>
@@ -127,58 +135,91 @@
   <section class="banner recon" id="halt-k14" hidden aria-live="assertive"></section>
   <section class="banner recon" id="halt-reject" hidden aria-live="assertive"></section>
   <section class="panel c3"><div class="label">Session P&amp;L</div><div id="pnl" class="big">—</div>
-    <div class="sub" id="pnlsub">cash change + position at mid</div></section>
-  <section class="panel c2"><div class="label">Position (Up)</div><div id="pos" class="big">—</div>
-    <div class="sub" id="cash">cash —</div></section>
-  <section class="panel c3"><div class="label">Worst-case loss budget</div><div id="budget" class="mid">—</div>
-    <div class="bar"><i id="budgetbar"></i></div><div class="sub">guard: every resting order filled, positions to 0</div></section>
-  <section class="panel c2"><div class="label">Window</div>
-    <div class="ring"><svg viewBox="0 0 36 36"><circle cx="18" cy="18" r="15.9" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="3"/>
-      <circle id="ringc" cx="18" cy="18" r="15.9" fill="none" stroke="#22e3ff" stroke-width="3" stroke-dasharray="0 100"
-        style="filter: drop-shadow(0 0 4px #22e3ff)"/></svg>
-      <div><div id="left" class="mid">—</div><div class="sub" id="wstate">—</div></div></div>
-    <div class="sub" id="slug">—</div></section>
-  <section class="panel c2"><div class="label">5 s markout (avg, last 20)</div><div id="mk" class="big">—</div>
-    <div class="sub" id="fillsn">0 fills</div></section>
+    <div class="sub" id="pnlsub">this run: cash change plus any position at mid</div></section>
+  <section class="panel c3"><div class="label">Windows won <span class="help" title="Of the 5-minute windows this run traded in (had a fill), how many ended with positive P&amp;L. The goal is consistency: a high share of winning windows.">?</span></div>
+    <div id="winrate" class="big">—</div><div class="sub" id="winsub">no windows settled yet</div></section>
+  <section class="panel c3"><div class="label">Position now <span class="help" title="Contracts of Up held in the current window: + is long Up, − is short Up (long Down). 0 means flat.">?</span></div>
+    <div id="pos" class="big">—</div><div class="sub" id="cash">cash —</div></section>
+  <section class="panel c3"><div class="label">Worst-case loss in use <span class="help" title="What the guard counts against the $10 cap: every resting order treated as filled, positions valued at 0. The run cannot exceed the cap.">?</span></div>
+    <div id="budget" class="mid">—</div><div class="bar"><i id="budgetbar"></i></div>
+    <div class="sub" id="budgetsub">limits: window —, day —</div></section>
 
-  <section class="panel c8"><div class="label">Up price · book · fair value · our quotes</div>
-    <canvas id="chart"></canvas>
-    <div class="legend"><span><b style="background:rgba(34,227,255,.25)"></b>book bid–ask</span>
-      <span><b style="background:var(--cyan)"></b>fair (blended)</span>
-      <span><b style="background:var(--mag)"></b>model</span>
-      <span><b style="background:var(--lime)"></b>our bid</span><span><b style="background:var(--red)"></b>our ask</span></div></section>
-  <section class="panel c4"><div class="label">Fair value</div>
-    <div style="display:flex; gap:18px; align-items:baseline"><div id="fair" class="big">—</div>
-      <div class="sub">model <span id="model">—</span> · mid <span id="mid">—</span></div></div>
-    <div class="kv">
-      <div>book</div><div id="book">—</div>
-      <div>half-spread h / reservation r</div><div id="hr">—</div>
-      <div>delta (c per bp)</div><div id="delta">—</div>
-      <div>index (BRTI proxy)</div><div id="index">—</div>
-      <div>K (stamped / ours)</div><div id="k">—</div>
-      <div>index − K</div><div id="dist">—</div>
-      <div>σ (bp/√s) · nowcast s_e (bp)</div><div id="vol">—</div>
-      <div>ack p50 · loop lag p95</div><div id="lat">—</div>
-      <div>short-price convention</div><div id="conv">—</div>
+  <section class="panel c8">
+    <div class="label">This window: Up price, the book, and our quotes <span class="help" title="Grey band: the venue's best bid to best ask for Up. Blue line: our fair value. Green dots: our resting bid. Red dots: our resting ask. Triangles: our fills (▲ bought, ▼ sold). Hover for values.">?</span>
+      <span class="seg" id="span"><button data-s="300" class="on">whole window</button><button data-s="120">2 min</button><button data-s="60">1 min</button></span></div>
+    <div class="chartwrap"><canvas id="chart"></canvas><div id="tip"></div></div>
+    <div class="legend"><span><b style="background:#4b5566"></b>venue bid–ask</span><span><b style="background:var(--blue)"></b>fair value</span>
+      <span><b style="background:var(--violet)"></b>model</span><span><b style="background:var(--green)"></b>our bid</span><span><b style="background:var(--red)"></b>our ask</span><span>▲▼ our fills</span></div>
+  </section>
+  <section class="panel c4">
+    <div class="label">Window <span id="wlabel" class="sub" style="margin:0"></span></div>
+    <div style="display:flex; align-items:baseline; gap:10px"><div id="left" class="countdown">—</div><div class="sub" id="wstate">—</div></div>
+    <div class="phase" id="phase" title="Phases of the 5-minute window: quoting (blue), close-out zone where any position is closed (amber), settle (grey). The white mark is now."></div>
+    <div class="facts">
+      <div title="Where Up trades: best bid / best ask on the venue">Venue book</div><div id="book">—</div>
+      <div title="Our resting quotes right now">Our quotes</div><div id="ourq">—</div>
+      <div title="Our estimate of Up's chance to win, from the index vs the strike">Fair value</div><div id="fair">—</div>
+      <div title="BTC index (our BRTI proxy) vs the window's strike K; above K means Up is winning">Index vs strike</div><div id="dist">—</div>
+      <div title="Fills and P&amp;L in this window so far">This window</div><div id="wnow">—</div>
     </div>
-    <div class="label" style="margin-top:12px">BRTI constituents</div><div class="dots" id="exch"></div>
+    <div class="sub" id="slug" style="margin-top:8px">—</div>
   </section>
 
-  <section class="panel c4"><div class="label">Fills</div>
-    <div style="max-height:420px;overflow-y:auto"><table><thead><tr><th>time</th><th>window</th><th>side</th><th>price</th><th>qty</th><th>5 s mk</th></tr></thead><tbody id="fills"></tbody></table></div></section>
-  <section class="panel c4"><div class="label">Windows settled</div>
-    <div style="max-height:320px;overflow-y:auto"><table><thead><tr><th>window</th><th>won</th><th>fills</th><th>P&amp;L</th></tr></thead><tbody id="results"></tbody></table></div>
-    <div class="label" style="margin-top:14px">Counters</div><div class="kv" id="stats"></div></section>
-  <section class="panel c4"><div class="label">Event feed</div><div class="feed" id="feed"></div></section>
-  <section class="panel c12" id="switches" hidden><div class="label">Kill switches and breakers</div>
-    <div id="swlist"></div></section>
+  <section class="panel c5">
+    <div class="label">Windows this run <span class="help" title="One square per settled window, newest last: green won, red lost, grey no fills. Click a square or a row to see its fills.">?</span>
+      <span class="seg"><button id="showAll" class="on">all fills</button></span></div>
+    <div class="winsum" id="winsum"></div>
+    <div class="strip" id="strip"></div>
+    <div class="scroll" style="max-height:260px"><table><thead><tr><th>window (ET)</th><th>result</th><th>fills</th><th>P&amp;L</th></tr></thead><tbody id="results"></tbody></table></div>
+  </section>
+  <section class="panel c7">
+    <div class="label"><span id="fillstitle">Fills (all, newest first)</span> <span class="help" title="5 s markout: how the mid moved 5 s after the fill, in our favour (+) or against us (−). Exit = a taker close-out.">?</span>
+      <span class="sub" style="margin:0 0 0 auto" id="mk"></span></div>
+    <div class="scroll"><table><thead><tr><th>time (ET)</th><th>window</th><th>side</th><th>price</th><th>qty</th><th>5 s markout</th></tr></thead><tbody id="fills"></tbody></table></div>
+  </section>
+
+  <details class="diag" id="diag">
+    <summary>Diagnostics: model, feeds, latency, kill switches, counters, event log <span id="diagsum"></span></summary>
+    <div class="diaggrid">
+      <section class="panel c4"><div class="label">Model</div><div class="kv">
+        <div>fair / model / mid</div><div id="fairx">—</div>
+        <div>half-spread h / reservation r</div><div id="hr">—</div>
+        <div>delta (c per bp)</div><div id="delta">—</div>
+        <div>index (BRTI proxy)</div><div id="index">—</div>
+        <div>K (stamped / ours)</div><div id="k">—</div>
+        <div>σ (bp/√s) · nowcast s_e (bp)</div><div id="vol">—</div>
+        <div>ack p50 · loop lag p95</div><div id="lat">—</div>
+        <div>short-price convention</div><div id="conv">—</div>
+        <div>5 s markout (avg, last 20)</div><div id="mkx">—</div></div>
+        <div class="label" style="margin-top:10px">BRTI constituent feeds</div><div class="dots" id="exch"></div></section>
+      <section class="panel c4" id="switches" hidden><div class="label">Kill switches and breakers</div><div id="swlist"></div></section>
+      <section class="panel c4"><div class="label">Counters</div><div class="kv" id="stats"></div></section>
+      <section class="panel c12"><div class="label">Event log <input class="filter" id="feedq" placeholder="filter, e.g. fill or kill"></div><div class="feed" id="feed"></div></section>
+    </div>
+  </details>
 </main>
-<div class="stopped" id="stopped">■ STOPPED — ALL ORDERS CANCELLED</div>
+<main id="histView" hidden>
+  <section class="panel c12">
+    <div class="label">Past runs <span class="help" title="Every run recorded on this machine, newest first. P&amp;L is the venue balance change; the window columns count settled windows with a fill. Click a run for its windows.">?</span>
+      <span class="sub" style="margin:0 0 0 auto" id="histnote"></span></div>
+    <div class="winsum" id="histsum"></div>
+    <div class="scroll" style="max-height:420px"><table><thead><tr><th>started (ET)</th><th>length</th><th>ended by</th><th>settings</th><th>windows</th><th>win rate</th><th>P&amp;L</th><th>avg win</th><th>avg loss</th><th>worst</th><th>halts</th></tr></thead><tbody id="histrows"></tbody></table></div>
+  </section>
+  <section class="panel c12" id="histdetail" hidden>
+    <div class="label" id="histtitle"></div>
+    <div class="winsum" id="histdsum"></div>
+    <div class="strip" id="histstrip"></div>
+    <div class="sub" id="histhalts"></div>
+    <div class="scroll" style="max-height:340px"><table><thead><tr><th>window (ET)</th><th>result</th><th>fills</th><th>P&amp;L</th></tr></thead><tbody id="histwins"></tbody></table></div>
+  </section>
+</main>
+<div class="stopped" id="stopped">■ Run stopped: all orders cancelled<br><span style="font-size:14px;color:var(--muted)">reload this page after the next run starts</span></div>
 <script>
 const TOKEN = "__TOKEN__";
 const $ = id => document.getElementById(id);
 const fmt = (v, d = 2) => v === null || v === undefined || Number.isNaN(v) ? "—" : Number(v).toFixed(d);
 const usd = v => v === null || v === undefined ? "—" : (v < 0 ? "−$" : "$") + Math.abs(v).toFixed(2);
+const usdS = v => v === null || v === undefined ? "—" : (v < 0 ? "−$" : "+$") + Math.abs(v).toFixed(2);
 // Every time on the page is US Eastern, 12-hour (user, Dec 9).
 const ET = {timeZone: "America/New_York", hour: "numeric", minute: "2-digit"};
 const tm = t => new Date(t * 1000).toLocaleTimeString("en-US", {...ET, second: "2-digit"});
@@ -195,6 +236,7 @@ const winLabel = (slug, len) => {
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const show = v => v === null || v === undefined ? "—" : typeof v === "string" ? v : JSON.stringify(v);
 let last = null, stopped = false, ruleKey = null, reconKey = null;
+let selWin = null, spanS = 300;
 
 async function post(path, body) {
   const r = await fetch(path, { method: "POST",
@@ -219,76 +261,240 @@ $("btnPause").onclick = () => post(last && (last.manual_pause || last.wind_down)
 
 function sign(el, v) { el.classList.toggle("pos", v > 0); el.classList.toggle("neg", v < 0); }
 
-function render(s) {
-  last = s;
+// The app's no-quote reasons, in plain words. Unknown reasons are shown as they are.
+const PLAIN = [
+  [/^flatten zone/, "Last 90 s of the window: any position closed, no new quotes"],
+  [/^locked: flat and up/, "Window won and flat: done quoting this window"],
+  [/^locked: flat in the last/, "Flat near the close: not reopening this window"],
+  [/outside moneyness band/, "Up price outside the band we quote in (10–30c or 70–90c): waiting"],
+  [/too early in window/, "Window just opened: waiting a few seconds"],
+  [/last seconds|stop quoting/, "Close to settlement: no new quotes"],
+  [/^warming up/, "Starting up: loading prices and volatility"],
+  [/paused by operator/, "Paused from this page"],
+  [/winding down/, "Winding down: no new positions"],
+  [/^halt:k3_nowcast|nowcast/, "Index estimate unsure: holding quotes for a moment"],
+  [/^halt:k1_feed|no venue book|stale/, "Waiting for fresh market data"],
+  [/blocked/, "One side blocked by the risk limits"],
+];
+const plain = r => { for (const [re, txt] of PLAIN) if (re.test(r)) return txt; return r; };
+
+function renderTop(s) {
   const quoting = (s.quotes || []).some(q => !q.exit);
   const pill = $("pill");
   let cls = "idle", txt = "idle";
   if (s.manual_pause) { cls = "paused"; txt = "paused"; }
   else if (s.wind_down) { cls = "paused"; txt = "winding down"; }
-  else if (s.recon_frozen) { cls = "down"; txt = "recon frozen"; }
+  else if (s.recon_frozen) { cls = "down"; txt = "halted: reconcile"; }
   else if (s.rule_paused) { cls = "paused"; txt = "rule change"; }
+  else if (s.halt) { cls = "down"; txt = "halted"; }
   else if (s.paused) { cls = "paused"; txt = "breaker"; }
   else if (!s.window || (s.window.state && s.window.state !== "MARKET_STATE_OPEN")) { cls = "down"; txt = "market closed"; }
   else if (quoting) { cls = "live"; txt = "quoting"; }
+  else { cls = "idle"; txt = "waiting"; }
   pill.className = "pill " + cls; pill.textContent = txt;
-  $("why").textContent = s.reason ? "▸ " + s.reason : (quoting ? "▸ all checks pass" : "");
-  $("clock").textContent = tm(s.now) + " ET · up " + Math.floor(s.uptime_s / 60) + "m";
+  const reason = s.halt ? "halt: " + s.halt : s.reason;
+  $("why").textContent = reason ? plain(reason) : (quoting ? "Quoting both sides: all checks pass" : "");
+  $("whyraw").textContent = reason && plain(reason) !== reason ? "(" + reason + ")" : "";
+  $("clock").textContent = tm(s.now) + " ET · run " + Math.floor(s.uptime_s / 60) + " min";
   $("btnPause").textContent = s.manual_pause || s.wind_down ? "Resume" : "Pause";
-  $("btnPause").title = s.wind_down ? "Resume quoting; this also cancels the wind-down" : "";
   $("btnWind").disabled = !!s.wind_down;
   $("btnWind").textContent = s.wind_down ? "Winding down" : "Wind down";
   $("windstate").hidden = !s.wind_down;
-  $("windstate").textContent = s.wind_down ? "▸ " + (s.wind_down_status || "winding down") : "";
+  $("windstate").textContent = s.wind_down ? (s.wind_down_status || "winding down") : "";
   if (s.flatten) {
     const f = s.flatten;
-    $("btnFlatten").title = "last flatten " + tm(f.t) + ": " +
+    $("btnFlatten").title = "Last flatten " + tm(f.t) + ": " +
       (f.refused ? "refused, " + f.refused : (f.result || (f.ok ? "ok" : "failed")));
   }
+}
 
-  $("pnl").textContent = usd(s.pnl); sign($("pnl"), s.pnl || 0);
-  $("pos").textContent = fmt(s.position, 2);
-  $("cash").textContent = "cash " + usd(s.cash) + " · start " + usd(s.cash0);
+function renderCards(s) {
+  $("pnl").textContent = usdS(s.pnl); sign($("pnl"), s.pnl || 0);
+  const res = s.results || [];
+  const traded = res.filter(r => r.fills > 0), won = traded.filter(r => r.pnl > 0).length;
+  if (traded.length) {
+    $("winrate").textContent = Math.round(100 * won / traded.length) + "%";
+    $("winsub").textContent = `${won} won · ${traded.length - won} lost of ${traded.length} traded` +
+      (res.length > traded.length ? ` · ${res.length - traded.length} with no fills` : "");
+  }
+  const p = s.position || 0;
+  $("pos").textContent = p === 0 ? "flat" : (p > 0 ? "long " : "short ") + fmt(Math.abs(p), 0) + " Up";
+  $("cash").textContent = "cash " + usd(s.cash) + " · run start " + usd(s.cash0);
   const used = s.loss_used ?? 0;
-  $("budget").textContent = usd(used) + " / " + usd(s.loss_cap);
+  $("budget").textContent = usd(used) + " of " + usd(s.loss_cap);
   $("budgetbar").style.width = Math.min(100, 100 * used / (s.loss_cap || 10)) + "%";
-  if (s.window) {
-    const total = s.window.end - s.window.start, left = Math.max(0, s.window.left_s);
-    $("left").textContent = Math.floor(left / 60) + ":" + String(Math.floor(left % 60)).padStart(2, "0");
-    $("ringc").setAttribute("stroke-dasharray", (100 * left / total).toFixed(1) + " 100");
-    $("wstate").textContent = (s.window.state || "").replace("MARKET_STATE_", "").toLowerCase() || "—";
-    $("slug").textContent = winLabel(s.window.slug, s.window.end - s.window.start) + " ET · " + s.window.slug;
-  } else { $("left").textContent = "—"; $("slug").textContent = "no live window"; }
-  $("mk").textContent = s.markout_avg_c === null ? "—" : fmt(s.markout_avg_c, 2) + "c";
-  sign($("mk"), s.markout_avg_c || 0);
-  $("fillsn").textContent = s.stats.fills + " fills · " + s.stats.exits + " exit-manager exits · " +
-    (s.stats.flattens || 0) + " flattens";
+  const lim = s.loss_limits || {};
+  $("budgetsub").textContent = `this window ${usd(s.window_loss)} · stop at ${usd(lim.window)} a window, ${usd(lim.day)} a day`;
+}
 
-  $("fair").textContent = fmt(s.fair, 3); $("model").textContent = fmt(s.model, 3);
-  $("mid").textContent = s.bid !== null && s.ask !== null ? fmt((s.bid + s.ask) / 2, 3) : "—";
-  $("book").textContent = fmt(s.bid) + " / " + fmt(s.ask);
-  $("hr").textContent = (s.h === null ? "—" : fmt(100 * s.h, 2) + "c") + " / " + fmt(s.r, 3);
+function renderWindow(s) {
+  const w = s.window;
+  if (!w) { $("left").textContent = "—"; $("slug").textContent = "no live window"; $("phase").innerHTML = ""; return; }
+  const total = w.end - w.start, left = Math.max(0, w.left_s);
+  $("left").textContent = Math.floor(left / 60) + ":" + String(Math.floor(left % 60)).padStart(2, "0");
+  $("wlabel").textContent = winLabel(w.slug, total) + " ET";
+  $("wstate").textContent = "left · market " + ((w.state || "").replace("MARKET_STATE_", "").toLowerCase() || "—");
+  const close = 90, q = (total - close) / total * 100;
+  $("phase").innerHTML = `<span style="width:${q}%;background:#1f6feb"></span><span style="width:${100 - q}%;background:var(--amber)"></span>` +
+    `<i class="cursor" style="left:${(100 * (total - left) / total).toFixed(1)}%"></i>`;
+  $("book").textContent = fmt(s.bid) + " / " + fmt(s.ask) + (s.bid !== null && s.ask !== null ? `  (spread ${fmt(100 * (s.ask - s.bid), 0)}c)` : "");
+  const qs = (s.quotes || []);
+  const qb = qs.find(x => x.side === "bid"), qa = qs.find(x => x.side === "ask");
+  $("ourq").textContent = qs.length ? `bid ${qb ? fmt(qb.price) : "—"} · ask ${qa ? fmt(qa.price) : "—"}` : "none resting";
+  $("fair").textContent = s.fair === null || s.fair === undefined ? "—" : fmt(s.fair, 3) + " (" + Math.round(100 * s.fair) + "% Up)";
+  $("dist").textContent = s.dist_bp === null || s.dist_bp === undefined ? "—" :
+    (s.dist_bp >= 0 ? "above by " : "below by ") + fmt(Math.abs(s.dist_bp), 1) + " bp" + (s.k ? ` (K $${fmt(s.k, 2)})` : "");
+  const wf = (s.fills || []).filter(f => f.slug === w.slug);
+  $("wnow").textContent = wf.length ? `${wf.length} fills` : "no fills yet";
+  $("slug").textContent = w.slug;
+}
+
+function renderTables(s) {
+  const res = s.results || [];
+  const tr = res.filter(r => r.fills > 0), wins = tr.filter(r => r.pnl > 0), losses = tr.filter(r => r.pnl < 0);
+  const sum = a => a.reduce((x, r) => x + r.pnl, 0);
+  const cls = v => v > 0 ? "pos" : v < 0 ? "neg" : "";
+  $("winsum").innerHTML = tr.length ? [
+    `<span title="Traded windows (with a fill) that ended positive">win rate<b>${Math.round(100 * wins.length / tr.length)}%</b> <span class="sub">${wins.length} of ${tr.length}</span></span>`,
+    `<span title="Sum of settled window P&amp;L this run">P&amp;L<b class="${cls(sum(tr))}">${usdS(sum(tr))}</b></span>`,
+    `<span title="Average winning window">avg win<b class="pos">${wins.length ? usdS(sum(wins) / wins.length) : "—"}</b></span>`,
+    `<span title="Average losing window: the goal is wins bigger and losses smaller">avg loss<b class="neg">${losses.length ? usdS(sum(losses) / losses.length) : "—"}</b></span>`,
+  ].join("") : '<span class="sub">no windows settled yet</span>';
+  $("strip").innerHTML = res.map(r => {
+    const c = r.fills === 0 ? "z" : r.pnl > 0 ? "w" : "l";
+    const t0 = slugStart(r.slug), lbl = t0 === null ? "" : String(new Date(t0 * 1000).getMinutes()).padStart(2, "0");
+    return `<div class="chip ${c}${r.slug === selWin ? " sel" : ""}" data-slug="${esc(r.slug)}" title="${esc(winLabel(r.slug, r.window_s))} ET · ${r.fills} fills · ${usdS(r.pnl)}">:${lbl}</div>`;
+  }).join("");
+  $("results").innerHTML = res.slice().reverse().map(r =>
+    `<tr class="click${r.slug === selWin ? " sel" : ""}" data-slug="${esc(r.slug)}"><td>${esc(winLabel(r.slug, r.window_s))}</td><td>${r.up_won ? "Up won" : "Down won"}</td><td>${esc(r.fills)}</td>
+     <td class="${r.pnl > 0 ? "pos" : r.pnl < 0 ? "neg" : ""}">${usdS(r.pnl)}</td></tr>`).join("");
+  const fills = (s.fills || []).filter(f => !selWin || f.slug === selWin);
+  $("fillstitle").textContent = selWin ? `Fills in ${winLabel(selWin)} ET` : "Fills (all, newest first)";
+  $("showAll").classList.toggle("on", !selWin);
+  $("fills").innerHTML = fills.slice().reverse().map(f =>
+    `<tr><td>${tm(f.t)}</td><td>${esc(slugStart(f.slug) === null ? String(f.slug ?? "").slice(-6) : hm(slugStart(f.slug)))}</td><td class="${f.side === "bid" ? "pos" : "neg"}">${f.exit ? "close-out " : ""}${f.side === "bid" ? "bought" : "sold"}</td>
+     <td>${fmt(f.price)}</td><td>${fmt(f.qty, 0)}</td><td class="${(f.markout_c || 0) >= 0 ? "pos" : "neg"}">${f.markout_c === null || f.markout_c === undefined ? "…" : (f.markout_c > 0 ? "+" : "") + fmt(f.markout_c, 1) + "c"}</td></tr>`).join("") ||
+    `<tr><td colspan="6" class="sub">no fills${selWin ? " in this window" : " yet"}</td></tr>`;
+  $("mk").textContent = s.markout_avg_c === null || s.markout_avg_c === undefined ? "" : "avg 5 s markout, last 20: " + fmt(s.markout_avg_c, 2) + "c";
+}
+document.addEventListener("click", e => {
+  const el = e.target.closest("[data-slug]");
+  if (el && (el.classList.contains("chip") || el.tagName === "TR")) {
+    selWin = selWin === el.dataset.slug ? null : el.dataset.slug; if (last) renderTables(last);
+  }
+});
+$("showAll").onclick = () => { selWin = null; if (last) renderTables(last); };
+document.querySelectorAll("#span button").forEach(b => b.onclick = () => {
+  spanS = +b.dataset.s; document.querySelectorAll("#span button").forEach(x => x.classList.toggle("on", x === b)); if (last) draw(last); });
+
+// ---- History tab: past runs from GET /api/history (read in a thread on the server) ----
+let hist = null, histSel = null, histTimer = null;
+function showView(v) {
+  $("liveView").hidden = v !== "live"; $("histView").hidden = v !== "hist";
+  $("tabLive").classList.toggle("on", v === "live"); $("tabHist").classList.toggle("on", v === "hist");
+  clearInterval(histTimer);
+  if (v === "hist") { loadHist(); histTimer = setInterval(loadHist, 60000); }
+}
+$("tabLive").onclick = () => showView("live");
+$("tabHist").onclick = () => showView("hist");
+if (location.hash === "#history") showView("hist");
+const mins = m => m === null || m === undefined ? "—" : m >= 60 ? `${Math.floor(m / 60)} h ${Math.round(m % 60)} min` : `${Math.round(m)} min`;
+const pct = v => v === null || v === undefined ? "—" : Math.round(100 * v) + "%";
+const dayTime = t => t ? new Date(t * 1000).toLocaleString("en-US", {timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit"}) : "—";
+function tags(r) {
+  const p = r.posture || {}, t = [];
+  if (p.lock_win_c) t.push(`lock ${p.lock_win_c}c`);
+  if (p.close_ramp_c) t.push(`ramp ${p.close_ramp_c}c`);
+  if (p.flatten_at_s) t.push(`flatten T-${p.flatten_at_s}`);
+  if (p.reduce_outside_band) t.push("band exception");
+  if (p.fast_nowcast && p.fast_nowcast !== "off") t.push(`fast feed ${p.fast_nowcast}`);
+  (r.ab || []).forEach(([k, v]) => { if (v) t.push(`A/B ${k} ${v}`); });
+  if (r.commit) t.push(r.commit + (r.dirty ? "*" : ""));
+  return t.map(x => `<span class="tag">${esc(x)}</span>`).join("");
+}
+async function loadHist() {
+  try {
+    const r = await fetch("/api/history", { cache: "no-store" });
+    if (!r.ok) { $("histnote").textContent = "History needs the app restarted on the new code (from the next run)."; return; }
+    hist = await r.json();
+    if (histSel === null) { const f = hist.find(x => x.status !== "running" && x.traded); histSel = f ? f.run : null; }
+    renderHist();
+  } catch (e) { $("histnote").textContent = "History unavailable: " + e.message; }
+}
+function renderHist() {
+  const rows = hist || [];
+  $("histnote").textContent = `${rows.length} runs · updated ${tm(Date.now() / 1000)} ET`;
+  const done = rows.filter(r => r.status !== "running");
+  const T = done.reduce((a, r) => (a.t += r.traded, a.w += r.won, a.p += (r.venue_pnl ?? r.window_pnl ?? 0), a), {t: 0, w: 0, p: 0});
+  const key = r => JSON.stringify([r.posture, (r.ab || []).filter(([, v]) => v)]);
+  const cur = done.find(r => r.traded), same = cur ? done.filter(r => key(r) === key(cur)) : [];
+  const agg = rs => rs.reduce((a, r) => (a.t += r.traded, a.w += r.won, a.p += (r.venue_pnl ?? r.window_pnl ?? 0), a.n += 1, a), {t: 0, w: 0, p: 0, n: 0});
+  const block = (name, A, tip) => `<span title="${tip}">${name}<b class="${A.p >= 0 ? "pos" : "neg"}">${usdS(A.p)}</b></span>` +
+    `<span>won<b>${A.t ? Math.round(100 * A.w / A.t) + "%" : "—"}</b> <span class="sub">${A.w} of ${A.t} windows, ${A.n} runs</span></span>`;
+  $("histsum").innerHTML = (same.length ? block("current settings", agg(same), "Finished runs with the same settings as the latest one") +
+    '<span class="sub" style="align-self:center">|</span>' : "") + block("all runs", agg(done), "Every finished run");
+  $("histrows").innerHTML = rows.map(r => `<tr class="click${r.run === histSel ? " sel" : ""}" data-run="${esc(r.run)}">
+    <td>${dayTime(r.started)}${r.status === "running" ? ' <span class="tag" style="color:var(--green)">running</span>' : ""}</td>
+    <td>${mins(r.minutes)}</td><td>${esc(r.status === "stopped" ? (r.exit_reason || "stopped") : r.status)}</td>
+    <td style="white-space:normal;max-width:360px">${tags(r)}</td>
+    <td>${r.traded}${r.windows > r.traded ? ` <span class="sub">/ ${r.windows}</span>` : ""}</td><td>${pct(r.win_rate)}</td>
+    <td class="${(r.venue_pnl ?? r.window_pnl) > 0 ? "pos" : (r.venue_pnl ?? r.window_pnl) < 0 ? "neg" : ""}">${usdS(r.venue_pnl ?? r.window_pnl)}</td>
+    <td class="pos">${r.avg_win === null ? "—" : usdS(r.avg_win)}</td><td class="neg">${r.avg_loss === null ? "—" : usdS(r.avg_loss)}</td>
+    <td class="neg">${r.worst === null || r.worst >= 0 ? "—" : usdS(r.worst)}</td>
+    <td>${r.halts.length ? `<span class="neg">${r.halts.length}</span>` : "0"}</td></tr>`).join("");
+  renderHistDetail();
+}
+function renderHistDetail() {
+  const r = (hist || []).find(x => x.run === histSel);
+  $("histdetail").hidden = !r; if (!r) return;
+  $("histtitle").textContent = `Run ${r.run} · ${dayTime(r.started)} ET · ${mins(r.minutes)} · ${r.exit_reason || r.status}`;
+  $("histdsum").innerHTML = `<span>win rate<b>${pct(r.win_rate)}</b> <span class="sub">${r.won} of ${r.traded}</span></span>` +
+    `<span>P&amp;L (venue)<b class="${(r.venue_pnl ?? 0) >= 0 ? "pos" : "neg"}">${usdS(r.venue_pnl ?? r.window_pnl)}</b></span>` +
+    `<span>avg win<b class="pos">${r.avg_win === null ? "—" : usdS(r.avg_win)}</b></span>` +
+    `<span>avg loss<b class="neg">${r.avg_loss === null ? "—" : usdS(r.avg_loss)}</b></span>` +
+    `<span>fills<b>${r.fills ?? "—"}</b></span><span>cash<b>${usd(r.cash_start)} → ${usd(r.cash_end)}</b></span>`;
+  const ws = r.window_list || [];
+  $("histstrip").innerHTML = ws.map(w => { const c = !w.fills ? "z" : w.pnl > 0 ? "w" : "l"; const t0 = slugStart(w.slug);
+    return `<div class="chip ${c}" title="${esc(winLabel(w.slug, w.window_s))} ET · ${w.fills} fills · ${usdS(w.pnl)}">:${t0 === null ? "" : String(new Date(t0 * 1000).getMinutes()).padStart(2, "0")}</div>`; }).join("");
+  $("histhalts").innerHTML = r.halts.length ? "Halts: " + r.halts.map(h => `${tm(h.t)} ET ${esc(h.name)}: ${esc(h.reason || "")}`).join(" · ") : "";
+  $("histwins").innerHTML = ws.slice().reverse().map(w => `<tr><td>${esc(winLabel(w.slug, w.window_s))}</td><td>${w.up_won ? "Up won" : "Down won"}</td><td>${esc(w.fills)}</td>
+    <td class="${w.pnl > 0 ? "pos" : w.pnl < 0 ? "neg" : ""}">${usdS(w.pnl)}</td></tr>`).join("") || '<tr><td colspan="4" class="sub">no settled windows</td></tr>';
+}
+$("histrows").addEventListener("click", e => { const tr = e.target.closest("tr[data-run]"); if (!tr) return;
+  histSel = histSel === tr.dataset.run ? null : tr.dataset.run; renderHist(); });
+
+function renderDiag(s) {
+  const mid = s.bid !== null && s.ask !== null ? (s.bid + s.ask) / 2 : null;
+  $("fairx").textContent = fmt(s.fair, 3) + " / " + fmt(s.model, 3) + " / " + fmt(mid, 3);
+  $("hr").textContent = (s.h === null || s.h === undefined ? "—" : fmt(100 * s.h, 2) + "c") + " / " + fmt(s.r, 3);
   $("delta").textContent = fmt(s.delta_c_per_bp, 2);
   $("index").textContent = s.index ? "$" + fmt(s.index, 2) : "—";
   $("k").textContent = (s.k ? "$" + fmt(s.k, 2) : "—") + " / " + (s.k_ours ? "$" + fmt(s.k_ours, 2) : "—");
-  $("dist").textContent = s.dist_bp === null ? "—" : fmt(s.dist_bp, 2) + " bp";
   $("vol").textContent = fmt(s.sigma_bp, 2) + " · " + fmt(s.s_e_bp, 2);
   $("lat").textContent = fmt(s.ack_ms_p50, 0) + " ms · " + fmt(s.lag_ms_p95, 0) + " ms";
   $("conv").textContent = s.convention;
-  $("exch").innerHTML = Object.entries(s.exchanges || {}).map(([n, e]) =>
-    `<span class="dot"><i class="${e.ok ? "ok" : ""}"></i>${esc(n)}</span>`).join("");
+  $("mkx").textContent = s.markout_avg_c === null || s.markout_avg_c === undefined ? "—" : fmt(s.markout_avg_c, 2) + "c";
+  const ex = Object.entries(s.exchanges || {});
+  $("exch").innerHTML = ex.map(([n, e]) => `<span class="dot"><i class="${e.ok ? "ok" : ""}"></i>${esc(n)}</span>`).join("");
+  $("stats").innerHTML = Object.entries(s.stats || {}).map(([k, v]) => `<div>${esc(k.replace(/_/g, " "))}</div><div>${esc(v)}</div>`).join("");
+  const bad = (s.kill_switches || []).filter(x => x.state !== "armed").length + ex.filter(([, e]) => !e.ok).length;
+  $("diagsum").textContent = bad ? ` · ${bad} need attention` : " · all normal";
+  $("diagsum").className = bad ? "neg" : "pos";
+  if ($("diag").open) {
+    const q = $("feedq").value.trim().toLowerCase();
+    $("feed").innerHTML = (s.events || []).slice().reverse().map(e => {
+      const rest = Object.entries(e).filter(([k]) => k !== "t" && k !== "kind")
+        .map(([k, v]) => `${k}=${typeof v === "number" ? +v.toFixed(4) : show(v)}`).join(" ");
+      const line = `${tm(e.t)} ${e.kind} ${rest}`;
+      return q && !line.toLowerCase().includes(q) ? "" : `<div>${tm(e.t)} <span class="k">${esc(e.kind)}</span> ${esc(rest)}</div>`; }).join("");
+  }
+}
+$("diag").open = localStorage.getItem("diagOpen") === "1";
+$("diag").addEventListener("toggle", () => localStorage.setItem("diagOpen", $("diag").open ? "1" : "0"));
 
-  $("fills").innerHTML = (s.fills || []).slice().reverse().map(f =>
-    `<tr><td>${tm(f.t)}</td><td>${esc(slugStart(f.slug) === null ? String(f.slug ?? "").slice(-6) : hm(slugStart(f.slug)))}</td><td class="${f.side === "bid" ? "pos" : "neg"}">${f.exit ? "exit " : ""}${f.side === "bid" ? "BUY" : "SELL"}</td>
-     <td>${fmt(f.price)}</td><td>${fmt(f.qty, 2)}</td><td class="${(f.markout_c || 0) >= 0 ? "pos" : "neg"}">${f.markout_c === null ? "…" : fmt(f.markout_c, 2) + "c"}</td></tr>`).join("");
-  $("results").innerHTML = (s.results || []).slice().reverse().map(r =>
-    `<tr><td>${esc(winLabel(r.slug, r.window_s))}</td><td>${r.up_won ? "UP" : "DOWN"}</td><td>${esc(r.fills)}</td>
-     <td class="${r.pnl >= 0 ? "pos" : "neg"}">${usd(r.pnl)}</td></tr>`).join("");
-  $("stats").innerHTML = Object.entries(s.stats).map(([k, v]) => `<div>${esc(k)}</div><div>${esc(v)}</div>`).join("");
-  $("feed").innerHTML = (s.events || []).slice().reverse().map(e => {
-    const rest = Object.entries(e).filter(([k]) => k !== "t" && k !== "kind")
-      .map(([k, v]) => `${k}=${typeof v === "number" ? +v.toFixed(4) : show(v)}`).join(" ");
-    return `<div>${tm(e.t)} <span class="k">${esc(e.kind)}</span> ${esc(rest)}</div>`; }).join("");
+function render(s) {
+  last = s;
+  renderTop(s); renderCards(s); renderWindow(s); renderTables(s); renderDiag(s);
   renderRuleBanner(s); renderReconBanner(s); HALTS.forEach(h => renderHalt(h, s)); renderSwitches(s);
   draw(s);
 }
@@ -475,34 +681,77 @@ function renderSwitches(s) {
   }
 }
 
+// ---- chart: the current window, with hover read-out ----
+let geom = null;
 function draw(s) {
   const c = $("chart"), dpr = window.devicePixelRatio || 1;
   const W = c.clientWidth, H = c.clientHeight;
   if (c.width !== W * dpr) { c.width = W * dpr; c.height = H * dpr; }
   const g = c.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
-  const h = (s.hist || []).filter(x => x.t > s.now - 300);
-  if (h.length < 2) { g.fillStyle = "#6b7a99"; g.fillText("waiting for data…", 12, 20); return; }
-  const vals = h.flatMap(x => [x.bid, x.ask, x.fair, x.model, x.our_bid, x.our_ask]).filter(v => v !== null && v !== undefined);
-  let lo = Math.min(...vals), hi = Math.max(...vals); const pad = Math.max(0.01, (hi - lo) * 0.12); lo -= pad; hi += pad;
-  const t0 = h[0].t, t1 = s.now, X = t => 44 + (W - 56) * (t - t0) / Math.max(1, t1 - t0), Y = v => 10 + (H - 30) * (hi - v) / (hi - lo);
-  g.strokeStyle = "rgba(34,227,255,0.07)"; g.fillStyle = "#6b7a99"; g.font = "10px ui-monospace, monospace"; g.lineWidth = 1;
+  // 5 min shows the whole live window, start to close; 2 and 1 min trail the clock.
+  const ws = s.window ? s.window.start : s.now - 300, we = s.window ? s.window.end : s.now;
+  const full = spanS >= 300;
+  const t0 = full ? ws : Math.max(ws, s.now - spanS), t1 = full ? we : s.now, span = Math.max(1, t1 - t0);
+  const h = (s.hist || []).filter(x => x.t >= t0 && x.t <= s.now);
+  if (h.length < 2) { g.fillStyle = "#8b949e"; g.font = "13px sans-serif"; g.fillText("waiting for data…", 12, 22); geom = null; return; }
+  const fills = (s.fills || []).filter(f => f.t >= t0 && f.t <= s.now);
+  const vals = h.flatMap(x => [x.bid, x.ask, x.fair, x.model, x.our_bid, x.our_ask]).concat(fills.map(f => f.price))
+    .filter(v => v !== null && v !== undefined);
+  let lo = Math.min(...vals), hi = Math.max(...vals); const pad = Math.max(0.01, (hi - lo) * 0.1); lo -= pad; hi += pad;
+  const L = 46, R = 12, T = 8, B = 22;
+  const X = t => L + (W - L - R) * (t - t0) / span, Y = v => T + (H - T - B) * (hi - v) / (hi - lo);
+  geom = { h, fills, X, Y, t0, L, R, W, H, lo, hi, T, B };
+  g.font = "11px -apple-system, sans-serif"; g.lineWidth = 1;
   for (let i = 0; i <= 5; i++) { const v = lo + (hi - lo) * i / 5, y = Y(v);
-    g.beginPath(); g.moveTo(44, y); g.lineTo(W - 12, y); g.stroke(); g.fillText(v.toFixed(2), 6, y + 3); }
-  g.fillStyle = "rgba(34,227,255,0.13)"; g.beginPath();
-  const band = h.filter(x => x.bid !== null && x.ask !== null);
-  band.forEach((x, i) => i ? g.lineTo(X(x.t), Y(x.ask)) : g.moveTo(X(x.t), Y(x.ask)));
-  band.slice().reverse().forEach(x => g.lineTo(X(x.t), Y(x.bid))); g.closePath(); g.fill();
-  const line = (key, color, dash, glow) => { g.save(); g.strokeStyle = color; g.lineWidth = 2; g.setLineDash(dash);
-    g.shadowColor = color; g.shadowBlur = glow; g.beginPath(); let on = false;
-    for (const x of h) { if (x[key] === null || x[key] === undefined) { on = false; continue; }
+    g.strokeStyle = "#21262d"; g.beginPath(); g.moveTo(L, y); g.lineTo(W - R, y); g.stroke();
+    g.fillStyle = "#8b949e"; g.fillText(v.toFixed(2), 6, y + 4); }
+  const step = span > 200 ? 60 : span > 90 ? 30 : 15;
+  for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) {
+    g.fillStyle = "#8b949e"; g.fillText(hm(t).replace(/ [AP]M$/, "") + (full ? "" : ":" + String(new Date(t * 1000).getSeconds()).padStart(2, "0")), X(t) - 14, H - 6); }
+  if (s.now < t1) { g.strokeStyle = "rgba(230,237,243,.35)"; g.beginPath(); g.moveTo(X(s.now), T); g.lineTo(X(s.now), H - B); g.stroke(); }
+  // the close-out boundary of the live window
+  if (s.window) { const tb = s.window.end - 90; if (tb > t0 && tb < t1) {
+    g.strokeStyle = "rgba(210,153,34,.6)"; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(X(tb), T); g.lineTo(X(tb), H - B); g.stroke(); g.setLineDash([]); } }
+  g.fillStyle = "rgba(139,148,158,.38)";
+  const segs = []; let cur = [];
+  for (const x of h) { const ok = x.bid !== null && x.ask !== null;
+    if (!ok || (cur.length && x.t - cur[cur.length - 1].t > 2)) { if (cur.length > 1) segs.push(cur); cur = []; }
+    if (ok) cur.push(x); }
+  if (cur.length > 1) segs.push(cur);
+  for (const sg of segs) { g.beginPath();
+    sg.forEach((x, i) => i ? g.lineTo(X(x.t), Y(x.ask)) : g.moveTo(X(x.t), Y(x.ask)));
+    sg.slice().reverse().forEach(x => g.lineTo(X(x.t), Y(x.bid))); g.closePath(); g.fill(); }
+  const line = (key, color, dash, w) => { g.save(); g.strokeStyle = color; g.lineWidth = w; g.setLineDash(dash); g.beginPath(); let on = false;
+    let pt = null;
+    for (const x of h) { if (x[key] === null || x[key] === undefined || (pt !== null && x.t - pt > 2)) { on = false; pt = x.t; if (x[key] === null || x[key] === undefined) continue; }
+      pt = x.t;
       on ? g.lineTo(X(x.t), Y(x[key])) : g.moveTo(X(x.t), Y(x[key])); on = true; }
     g.stroke(); g.restore(); };
-  line("model", "#ff3df2", [5, 4], 6); line("fair", "#22e3ff", [], 10);
-  for (const [key, color] of [["our_bid", "#7dff6b"], ["our_ask", "#ff4d6d"]]) {
-    g.fillStyle = color; g.shadowColor = color; g.shadowBlur = 8;
-    for (const x of h) if (x[key] !== null && x[key] !== undefined) g.fillRect(X(x.t) - 1.5, Y(x[key]) - 1.5, 3, 3);
-    g.shadowBlur = 0; }
+  line("model", "#bc8cff", [4, 4], 1.5); line("fair", "#58a6ff", [], 2);
+  for (const [key, color] of [["our_bid", "#3fb950"], ["our_ask", "#f85149"]]) {
+    g.fillStyle = color;
+    for (const x of h) if (x[key] !== null && x[key] !== undefined) g.fillRect(X(x.t) - 1.5, Y(x[key]) - 1.5, 3, 3); }
+  for (const f of fills) {
+    const x = X(f.t), y = Y(f.price), up = f.side === "bid";
+    g.fillStyle = up ? "#3fb950" : "#f85149"; g.strokeStyle = "#0d1117"; g.beginPath();
+    if (up) { g.moveTo(x, y - 7); g.lineTo(x - 6, y + 5); g.lineTo(x + 6, y + 5); }
+    else { g.moveTo(x, y + 7); g.lineTo(x - 6, y - 5); g.lineTo(x + 6, y - 5); }
+    g.closePath(); g.fill(); g.stroke(); }
 }
+$("chart").addEventListener("mousemove", e => {
+  const tip = $("tip"); if (!geom) { tip.style.display = "none"; return; }
+  const rect = $("chart").getBoundingClientRect(), mx = e.clientX - rect.left;
+  let best = null, bd = 1e9;
+  for (const x of geom.h) { const d = Math.abs(geom.X(x.t) - mx); if (d < bd) { bd = d; best = x; } }
+  if (!best || bd > 20) { tip.style.display = "none"; return; }
+  const near = geom.fills.filter(f => Math.abs(geom.X(f.t) - mx) < 8);
+  tip.innerHTML = `<b>${tm(best.t)} ET</b><br>book ${fmt(best.bid)} / ${fmt(best.ask)}<br>fair ${fmt(best.fair, 3)}` +
+    `<br>our bid ${fmt(best.our_bid)} · ask ${fmt(best.our_ask)}` +
+    near.map(f => `<br><span class="${f.side === "bid" ? "pos" : "neg"}">${f.side === "bid" ? "bought" : "sold"} ${fmt(f.qty, 0)} @ ${fmt(f.price)}</span>`).join("");
+  tip.style.display = "block";
+  tip.style.left = Math.min(mx + 12, rect.width - 190) + "px"; tip.style.top = "10px";
+});
+$("chart").addEventListener("mouseleave", () => { $("tip").style.display = "none"; });
 
 async function poll() {
   let s = null;

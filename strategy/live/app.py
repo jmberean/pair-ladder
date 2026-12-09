@@ -230,6 +230,15 @@ class Decision:
     throttle: bool = False       # kill switch 8: keep safe quotes, skip price-drift requotes
 
 
+
+def delta_10s_c(p_model: float, left_s: float) -> float:
+    """Cents a 1-sd 10 s BTC move would move Up, from the model's P(Up) for the averaged
+    settlement: 100 * phi(z) * sqrt(10 / max(20, left - 40)), z = inverse-normal of P(Up). The
+    sim's `delta_cap_c` uses the same formula (outside review, Dec 9)."""
+    nd = statistics.NormalDist()
+    z = nd.inv_cdf(min(max(p_model, 1e-6), 1 - 1e-6))
+    return 100 * nd.pdf(z) * math.sqrt(10.0 / max(20.0, left_s - 40.0))
+
 class LiveApp:
     def __init__(self, client, guard: Guard, p: LiveParams, convention: str,
                  events: EventLog, feed: IndexFeed, books: VenueBooks, stream,
@@ -2045,6 +2054,16 @@ class LiveApp:
                 if t_f is not None and now - t_f < p.fill_pause_s:
                     blocked[side] = f"filled {now - t_f:.1f} s ago"
             wants = [x for x in wants if x.side not in blocked]
+        p_cap = book.mid if p.delta_cap_src == "mid" else fv_base.p_model
+        if p.delta_cap_c > 0 and p_cap is not None:
+            d10 = delta_10s_c(p_cap, left)
+            if d10 > p.delta_cap_c:
+                for side in ("bid", "ask"):
+                    adds = abs(q) < 1e-9 or (side == "bid") == (q > 0)
+                    if adds and side not in blocked:
+                        blocked[side] = (f"10 s move would swing Up {d10:.1f}c "
+                                         f"(cap {p.delta_cap_c:g}c)")
+                wants = [x for x in wants if x.side not in blocked]
         if p.trend_guard_c > 0 and (tr := self._trend(w.slug, book, p.trend_window_s)):
             side_blocked = "bid" if tr < 0 else "ask"
             if abs(tr) * 100 >= p.trend_guard_c - 1e-9:

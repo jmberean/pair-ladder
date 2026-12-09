@@ -2,6 +2,7 @@
 
 GET  /                  the page (strategy/live/dashboard.html, with this run's token)
 GET  /api/state         the app's snapshot, JSON, plus `rule_change` (the pending E10 diff)
+GET  /api/history       past runs from this run's records folder (History tab), read in a thread
 POST /api/stop          stop: cancel every order and end the run
 POST /api/pause         stop quoting (resting quotes are cancelled), keep running
 POST /api/resume        quote again; also cancels a wind-down
@@ -44,6 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from metadata.monitor import extract_rule_snapshot, snapshot_regime_id
+from strategy.live.history import run_history
 
 log = logging.getLogger(__name__)
 PAGE = Path(__file__).with_name("dashboard.html")
@@ -171,6 +173,18 @@ def _parse_body(raw: bytes) -> dict | None:
 
 
 class Dashboard:
+    def history(self) -> list[dict]:
+        """Past runs for the History tab: from the records folder this run writes to."""
+        cap = getattr(self.app, "capture", None)
+        root = getattr(cap, "root", None)
+        if root is None:
+            return []
+        try:
+            return run_history(root, getattr(self.app, "run_id", None))
+        except Exception as e:   # a bad record must not break the dashboard
+            log.warning("history: %r", e)
+            return []
+
     def __init__(self, app, host: str = "127.0.0.1", port: int = 8765) -> None:
         self.app, self.host, self.port = app, host, port
         self.token = secrets.token_urlsafe(16)
@@ -333,6 +347,9 @@ class Dashboard:
                 await self._send(writer, 200, "text/html; charset=utf-8", body)
             elif method == "GET" and path == "/api/state":
                 body = json.dumps(self.state(), default=str).encode()
+                await self._send(writer, 200, "application/json", body)
+            elif method == "GET" and path == "/api/history":
+                body = json.dumps(await asyncio.to_thread(self.history), default=str).encode()
                 await self._send(writer, 200, "application/json", body)
             elif method == "POST" and path.startswith("/api/"):
                 # bytes, not str: compare_digest refuses a non-ASCII str, and that is no token

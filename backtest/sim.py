@@ -163,6 +163,71 @@ class BacktestConfig:
     # many seconds left, don't reopen. 0 = off.
     lock_win_c: float = 0.0
     lock_flat_after_s: float = 0.0
+    # Room meanpos C4: also lock while holding. Once the window's cash plus the position marked at
+    # the touch it would close at (bid for a long, ask for a short), less the taker fee, is up
+    # >= `lock_win_c` cents, quote only the side that reduces the position; flat, the flat lock
+    # above then holds. Needs lock_win_c > 0.
+    lock_mark: bool = False
+    # Window stop-loss (Dec 9 loss anatomy: losing windows avg -17.7c vs wins +9.7c, all in round
+    # trips closed after an adverse move): once the window's cash plus the position marked at the
+    # touch it would close at, less the taker fee, is down `stop_loss_c` cents or more, close the
+    # position with one taker order (a risk exit) and quote nothing more in the window. 0 = off.
+    stop_loss_c: float = 0.0
+    # No averaging down (room losssize C1): while holding and the window's marked P&L (cash plus the
+    # position at the touch it would close at, less the taker fee) is down `add_gate_loss_c` cents
+    # or more, quote only the side that reduces the position. 0 = off.
+    add_gate_loss_c: float = 0.0
+    # z gates (room winsloss C1/C2, Dec 9). z = inverse-normal of the model's P(Up) for the
+    # averaged settlement (index vs K in sd units of what is left). `open_z_gate`: no OPENING quote
+    # (one that adds to |q|, or any quote when flat) against z when |z| >= it: no opening bid with
+    # z < 0, no opening ask with z > 0. 0 = off. `lock_release_z`: the flat lock (lock_win_c) is
+    # skipped while the last position's direction (long Up = +) agrees with z, |z| >= this, and at
+    # least `lock_release_min_s` are left. 0 = off.
+    open_z_gate: float = 0.0
+    lock_release_z: float = 0.0
+    lock_release_min_s: float = 120.0
+    # Open on one side only (Dec 9 round-trip decomposition: favourite-side opens -0.45c a trip and
+    # all 10 trips losing > 30c; longshot opens +0.62c). "longshot": an opening quote (adds to |q|,
+    # or any quote when flat) only on the cheap side, i.e. bid while the mid is below 0.50 and ask
+    # while it is above. "favourite": the reverse. "" = both (live).
+    open_only: str = ""
+    # Loss round 2 (Dec 9, outside review + decomposition):
+    # `flatten_hold_absz`: at the T-90 flatten, hold a position of at most `flatten_hold_maxq`
+    # contracts to settlement (no taker) while |z| >= this. Favourite trips flattened at T-90
+    # averaged -9.4c vs -5.4c held. 0 = off.
+    flatten_hold_absz: float = 0.0
+    flatten_hold_maxq: float = 1.0
+    # `fav_extra_c`: an opening quote on the favourite side (bid while mid > 0.50, ask while < 0.50)
+    # rests this many cents further back, so it only fills after a bigger move. 0 = off.
+    fav_extra_c: float = 0.0
+    # `delta_cap_c`: no opening quote while a 1-sd 10 s BTC move would move Up by more than this
+    # many cents: 100 * phi(z) * sqrt(10 / max(20, T_left - 40)) (the averaged settlement). 0 = off.
+    delta_cap_c: float = 0.0
+    # `ramp_losing_only`: the close ramp concedes only while the window is marked down (cash plus
+    # the position at the touch it would close at < 0) or inside the last `ramp_losing_until_s`
+    # before close; a winning position closes at full price (bigger wins). False = off.
+    ramp_losing_only: bool = False
+    # Adding to a position (outside review Q3.2): `add_block_toward_k` blocks a quote that adds
+    # to |q| while the mid has moved toward 0.50 since the position opened; `add_cooldown_s`
+    # blocks it for this many seconds after the position opened. Closing quotes untouched.
+    add_block_toward_k: bool = False
+    add_cooldown_s: float = 0.0
+    # Far behind the touch (outside review exp 5): an opening quote rests `far_back_c` cents
+    # behind the best price of others (bid below their best bid, ask above their best ask) and is
+    # only re-priced once that target has moved `far_back_deadband_c` cents or more, so quotes age
+    # and fill only on sweeps. Closing quotes keep the normal logic. 0 = off.
+    far_back_c: float = 0.0
+    far_back_deadband_c: float = 3.0
+    # Sim fidelity (audit + outside review, Dec 9). `live_cadence`: the live app's per-side
+    # placement cooldown (`min_requote_ms`) and good-till-date refresh (a quote is cancel-replaced
+    # `gtd_refresh_s` before its `gtd_s` expiry). `queue_credit` False: no queue advance when
+    # orders behind ours cancel (only trades ahead of us move us up). Off/True = the old sim.
+    live_cadence: bool = False
+    queue_credit: bool = True
+    # Where the 10 s move cap takes z from: "model" (the model's P(Up)) or "mid" (the venue mid,
+    # z = inverse-normal of the mid; no dependence on our vol/nowcast; outside review).
+    delta_cap_src: str = "model"
+    ramp_losing_until_s: float = 120.0
 
 
 @dataclass(frozen=True)
@@ -643,7 +708,11 @@ def simulate_window(
     inventory = 0.0
     peak_abs_q = 0.0
     last_fill_ms: dict[str, int] = {}   # side -> last maker fill (fill_pause_s)
+    last_place_ms: dict[str, int] = {}  # side -> last placement (live_cadence cooldown)
     pos_open_ms = [None]                # when the current position opened (close_ramp_c)
+    open_dir = [0]                      # +1 long Up / -1 short Up for the last position opened
+    open_mid = [None]                   # venue mid when the current position opened
+    last_z = [None]                     # z from the latest model fair (open_z_gate, lock_release_z)
     sim_fills: list[BacktestFill] = []
 
     post_only_rejects = 0
@@ -850,6 +919,9 @@ def simulate_window(
 
         if book_refreshed or p_model_at_book is None:
             p_model_at_book = fv_base.p_model
+        pm = fv_base.p_model
+        last_z[0] = (statistics.NormalDist().inv_cdf(min(max(pm, 1e-6), 1 - 1e-6))
+                     if pm is not None else None)
 
         # Spot-driven cancel-first: when quoting centers on mid (`model_weight == 0.0`),
         # propagate between-book spot innovations (`fair.propagate`, the live app's function)
@@ -969,6 +1041,13 @@ def simulate_window(
             t_close = end_ms - int(cfg.flatten_at_s * 1000)
             span = max(t_close - pos_open_ms[0], 1)
             ramp_x = cfg.close_ramp_c * min(1.0, max(0.0, (t_ms - pos_open_ms[0]) / span))
+            if cfg.ramp_losing_only and end_ms - t_ms > cfg.ramp_losing_until_s * 1000:
+                px_c = seen_book.bid if inventory > 0 else seen_book.ask
+                if px_c is not None:
+                    cash = sum((-1 if f.maker_buys_up else 1) * f.price * f.qty - f.fee_usd
+                               for f in sim_fills)
+                    if cash + inventory * px_c >= 0:
+                        ramp_x = 0.0
         if (cfg.close_inside_c > 0 or ramp_x > 0) and abs(inventory) > 1e-9:
             x = (cfg.close_inside_c + ramp_x) / 100
             def inside(w):
@@ -980,6 +1059,67 @@ def simulate_window(
                     return replace(w, price=round(min(w.price + x, cap, 0.99), 2))
                 return w
             wants = [inside(w) for w in wants]
+        def _opening(w):
+            return abs(inventory) <= 1e-9 or (w.side == "bid") == (inventory > 0)
+        if abs(inventory) > 1e-9 and (cfg.add_block_toward_k or cfg.add_cooldown_s > 0):
+            def adding(w):
+                return (w.side == "bid") == (inventory > 0)
+            block = (cfg.add_cooldown_s > 0 and pos_open_ms[0] is not None
+                     and t_ms - pos_open_ms[0] < cfg.add_cooldown_s * 1000)
+            if (cfg.add_block_toward_k and open_mid[0] is not None and seen_book.mid is not None
+                    and abs(seen_book.mid - 0.5) < abs(open_mid[0] - 0.5) - 1e-9):
+                block = True
+            if block:
+                wants = [w for w in wants if not adding(w)]
+        if cfg.fav_extra_c > 0 and seen_book.mid is not None:
+            fav = "bid" if seen_book.mid > 0.5 else "ask"
+            x = cfg.fav_extra_c / 100
+
+            def back(w):
+                if w.side != fav or not _opening(w):
+                    return w
+                px = w.price - x if fav == "bid" else w.price + x
+                return replace(w, price=round(min(0.99, max(0.01, px)), 2))
+            wants = [back(w) for w in wants]
+        cap = cfg.delta_cap_c or p.delta_cap_c          # same name in [live]: the live app's cap
+        src = cfg.delta_cap_src if cfg.delta_cap_src != "model" else p.delta_cap_src
+        zc = last_z[0]
+        if src == "mid" and seen_book.mid is not None:
+            zc = statistics.NormalDist().inv_cdf(min(max(seen_book.mid, 1e-6), 1 - 1e-6))
+        if cap > 0 and zc is not None:
+            nd = statistics.NormalDist()
+            t_eff = max(20.0, float(window_end) - now - 40.0)
+            d10 = 100 * nd.pdf(zc) * math.sqrt(10.0 / t_eff)
+            if d10 > cap:
+                wants = [w for w in wants if not _opening(w)]
+        if cfg.open_only in ("longshot", "favourite") and seen_book.mid is not None:
+            fav_side = "bid" if seen_book.mid > 0.5 else "ask"
+            blocked_side = fav_side if cfg.open_only == "longshot" else (
+                "ask" if fav_side == "bid" else "bid")
+            def opening_(w):
+                return abs(inventory) <= 1e-9 or (w.side == "bid") == (inventory > 0)
+            wants = [w for w in wants if not (opening_(w) and w.side == blocked_side)]
+        if cfg.open_z_gate > 0 and last_z[0] is not None and abs(last_z[0]) >= cfg.open_z_gate:
+            z = last_z[0]
+            def opening(w):
+                return abs(inventory) <= 1e-9 or (w.side == "bid") == (inventory > 0)
+            wants = [w for w in wants if not (opening(w) and (w.side == "bid") == (z < 0))]
+        if cfg.add_gate_loss_c > 0 and abs(inventory) > 1e-9 and sim_fills:
+            px = seen_book.bid if inventory > 0 else seen_book.ask
+            if px is not None:
+                cash = sum((-1 if f.maker_buys_up else 1) * f.price * f.qty - f.fee_usd
+                           for f in sim_fills)
+                fee = _taker_fee_net(p.api_taker_theta, p.taker_rebate, abs(inventory), px)
+                if (cash + inventory * px - fee) * 100 <= -cfg.add_gate_loss_c + 1e-9:
+                    wants = [w for w in wants if (w.side == "ask") == (inventory > 0)]
+        if cfg.lock_mark and cfg.lock_win_c > 0 and abs(inventory) > 1e-9 and sim_fills:
+            px = seen_book.bid if inventory > 0 else seen_book.ask
+            if px is not None:
+                cash = sum((-1 if f.maker_buys_up else 1) * f.price * f.qty - f.fee_usd
+                           for f in sim_fills)
+                fee = _taker_fee_net(p.api_taker_theta, p.taker_rebate, abs(inventory), px)
+                if (cash + inventory * px - fee) * 100 >= cfg.lock_win_c - 1e-9:
+                    wants = [w for w in wants if (w.side == "ask") == (inventory > 0)]
         if p.fill_pause_s > 0:
             wants = [w for w in wants
                      if t_ms - last_fill_ms.get(w.side, -10**18) >= p.fill_pause_s * 1000]
@@ -1006,6 +1146,20 @@ def simulate_window(
             why = "; ".join(f"{s} blocked: {r_}" for s, r_ in blocked.items()) or "inventory limit"
             advance_accounting(t_ms, why)
 
+        def opening_side(side):
+            return abs(inventory) <= 1e-9 or (side == "bid") == (inventory > 0)
+        if cfg.far_back_c > 0:
+            x = cfg.far_back_c / 100
+
+            def far(w):
+                if not opening_side(w.side):
+                    return w
+                ob = seen_book.best_excluding(w.side, empty_own[w.side])
+                if ob is None:
+                    return w
+                px = ob - x if w.side == "bid" else ob + x
+                return replace(w, price=round(min(0.99, max(0.01, px)), 2))
+            wants = [far(w) for w in wants]
         wanted = {w.side: w for w in wants}
         # Cancel-first evaluation of existing resting / pending orders
         for side in ("bid", "ask"):
@@ -1013,6 +1167,15 @@ def simulate_window(
             others_best = seen_book.best_excluding(side, empty_own[side])
             for o in side_orders(side):
                 if o.cancel_sent_ms is not None:
+                    continue
+                if (cfg.live_cadence and p.gtd_s > 0
+                        and t_ms - o.arrive_ms >= (p.gtd_s - p.gtd_refresh_s) * 1000):
+                    send_cancel(o, t_ms)          # live refreshes good-till-date quotes
+                    continue
+                if cfg.far_back_c > 0 and opening_side(side):
+                    band = cfg.far_back_deadband_c / 100 - 1e-9
+                    if want is None or abs(o.price - want.price) >= band:
+                        send_cancel(o, t_ms)
                     continue
                 if not keep_resting(
                     o.side,
@@ -1031,13 +1194,44 @@ def simulate_window(
         # Place new quotes only on sides with no active/pending/cancelling order (cancel-first)
         for side, want in wanted.items():
             if not side_orders(side):
+                if (cfg.live_cadence and p.min_requote_ms > 0
+                        and t_ms - last_place_ms.get(side, -10**18) < p.min_requote_ms):
+                    continue
+                last_place_ms[side] = t_ms
                 send_order(want, t_ms, fv.p)
 
     flat_done = [False]
+    stopped = [False]
 
     def evaluate(t_ms: int, *, book_refreshed: bool = False) -> None:
+        if cfg.stop_loss_c > 0 and cfg.strategy_mode != "naive_touch" and seen_book is not None:
+            if stopped[0]:
+                advance_accounting(t_ms, "window stop-loss: no quotes")
+                cancel_all(t_ms)
+                return
+            if sim_fills and active_exit is None:
+                cash = sum((-1 if f.maker_buys_up else 1) * f.price * f.qty - f.fee_usd
+                           for f in sim_fills)
+                held = abs(inventory) > 1e-9
+                px = (seen_book.bid if inventory > 0 else seen_book.ask) if held else 0.0
+                if px is not None:
+                    fee = (_taker_fee_net(p.api_taker_theta, p.taker_rebate, abs(inventory), px)
+                           if abs(inventory) > 1e-9 else 0.0)
+                    if (cash + inventory * px - fee) * 100 <= -cfg.stop_loss_c + 1e-9:
+                        stopped[0] = True
+                        advance_accounting(t_ms, "window stop-loss")
+                        cancel_all(t_ms)
+                        if abs(inventory) > 1e-9:
+                            send_exit(Exit(side="ask" if inventory > 0 else "bid",
+                                           qty=abs(inventory), price=float(px),
+                                           reason="window stop-loss"), t_ms)
+                        return
         if (cfg.flatten_at_s > 0 and cfg.strategy_mode != "naive_touch"
                 and t_ms >= end_ms - int(cfg.flatten_at_s * 1000)):
+            if (not flat_done[0] and cfg.flatten_hold_absz > 0 and abs(inventory) > 1e-9
+                    and abs(inventory) <= cfg.flatten_hold_maxq + 1e-9 and last_z[0] is not None
+                    and abs(last_z[0]) >= cfg.flatten_hold_absz):
+                flat_done[0] = True           # hold to settlement: no taker order
             if not flat_done[0] and abs(inventory) > 1e-9 and seen_book is not None:
                 side = "ask" if inventory > 0 else "bid"
                 px = seen_book.bid if side == "ask" else seen_book.ask
@@ -1054,7 +1248,11 @@ def simulate_window(
                 and cfg.strategy_mode != "naive_touch" and sim_fills and abs(inventory) <= 1e-9):
             cash = sum((-1 if f.maker_buys_up else 1) * f.price * f.qty - f.fee_usd
                        for f in sim_fills)
-            if ((cfg.lock_win_c > 0 and cash * 100 >= cfg.lock_win_c - 1e-9)
+            z = last_z[0]
+            release = (cfg.lock_release_z > 0 and z is not None and abs(z) >= cfg.lock_release_z
+                       and open_dir[0] * z > 0
+                       and end_ms - t_ms >= cfg.lock_release_min_s * 1000)
+            if ((cfg.lock_win_c > 0 and cash * 100 >= cfg.lock_win_c - 1e-9 and not release)
                     or (cfg.lock_flat_after_s > 0
                         and end_ms - t_ms < cfg.lock_flat_after_s * 1000)):
                 advance_accounting(t_ms, "locked: flat")
@@ -1093,7 +1291,7 @@ def simulate_window(
                     at_or_behind = (
                         o.price <= touch + EPS if o.side == "bid" else o.price >= touch - EPS
                     )
-                    if at_or_behind:
+                    if at_or_behind and cfg.queue_credit:
                         o.queue_ahead = min(o.queue_ahead, shown)
 
         elif kind == "order_arrive":
@@ -1226,6 +1424,8 @@ def simulate_window(
                         pos_open_ms[0] = None
                     elif was_flat or pos_open_ms[0] is None:
                         pos_open_ms[0] = t_ms
+                        open_dir[0] = 1 if inventory > 0 else -1
+                        open_mid[0] = seen_book.mid if seen_book is not None else None
                     in_race = o.cancel_sent_ms is not None
                     sim_fills.append(
                         BacktestFill(
