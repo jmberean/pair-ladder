@@ -339,6 +339,17 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 · First variant with mean > 0 on both days: move the band out to 0.28 to 0.44 (Up 6 to 22c / 78 to
+  94c) and block opens while a 1-sd 10 s BTC move would swing Up by > 9 to 11c** (outside review's "delta cap",
+  `delta_cap_c` in the sim and now the live app, off by default). Sim bench paired with the live posture, explore Dec 7 /
+  confirm Dec 8: band 0.28-0.44 + cap 9c +0.9c / win 65% vs 59%, then +3.8c [+0.7, +7.0] / 72% vs 65%, mean +2.76c a
+  window. Plateau, not a spike: min 0.25 to 0.30, max 0.42 to 0.46, cap 9 to 11 all pass confirm (Dec 8 diff +2.6 to
+  +3.8c, mean +1.6 to +2.8c); cap 7c fails (too few windows), the old max 0.40 gains nothing, lock off loses win share.
+  Other review ideas, all below the bar: favourite-only (Dec 8 -0.9c), favourite-side setback 2/4c, loss-only ramp
+  (win 54%), flatten hold by |z| (+0.2c), add blocks toward K / cooldown (~-0.2c). Next: Dec 9 confirm tonight, then
+  live at band 0.28-0.44 + cap 10c. `reports/bench_gemini_rest_20261209/`, `reports/bench_band_neighbours_20261209/`,
+  `reports/bench_lossround2_20261209/`.
+
 - **2026-12-09 · Band-exception variants under the lock + ramp (sim bench):** band exception off +6 win points
   (65% vs 59%) but -0.4c a window on Dec 7; close outside the band only when losing -0.7c. Kept as is.
 - **2026-12-09 · Live dashboard rebuilt for reading at a glance** (same URL, http://127.0.0.1:8765/): plain-English
