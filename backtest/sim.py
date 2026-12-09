@@ -1065,11 +1065,12 @@ def simulate_window(
                 px = w.price - x if fav == "bid" else w.price + x
                 return replace(w, price=round(min(0.99, max(0.01, px)), 2))
             wants = [back(w) for w in wants]
-        if cfg.delta_cap_c > 0 and last_z[0] is not None:
+        cap = cfg.delta_cap_c or p.delta_cap_c          # same name in [live]: the live app's cap
+        if cap > 0 and last_z[0] is not None:
             nd = statistics.NormalDist()
             t_eff = max(20.0, float(window_end) - now - 40.0)
             d10 = 100 * nd.pdf(last_z[0]) * math.sqrt(10.0 / t_eff)
-            if d10 > cfg.delta_cap_c:
+            if d10 > cap:
                 wants = [w for w in wants if not _opening(w)]
         if cfg.open_only in ("longshot", "favourite") and seen_book.mid is not None:
             fav_side = "bid" if seen_book.mid > 0.5 else "ask"

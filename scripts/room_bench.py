@@ -178,7 +178,7 @@ def validate(spec: dict) -> tuple[list[tuple[str, str, dict, dict]], list[str]]:
 
 
 SHARED = ("close_inside_c", "close_ramp_c", "flatten_at_s", "lock_flat_after_s", "lock_win_c",
-          "reduce_outside_band", "spot_cancel_first")
+          "reduce_outside_band", "spot_cancel_first", "delta_cap_c")
 
 
 def run_job(args) -> dict:
