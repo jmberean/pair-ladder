@@ -45,6 +45,12 @@ class LiveParams:
     # `jump_pause_c` cents within `jump_window_ms`, or its range over `range_window_s` reaches
     # `range_pause_c` cents.
     fill_pause_s: float = 0.0
+    # Close faster (consistency round, Dec 9): with a position, price the closing quote
+    # `close_inside_c` cents more aggressively, plus a concession growing linearly from 0 when the
+    # position opened to `close_ramp_c` cents at the T-x flatten (or the window end); never
+    # crossing the other side's touch (post-only). Odd fill counts lose in the sim. 0 = off.
+    close_inside_c: float = 0.0
+    close_ramp_c: float = 0.0
     # Trend guard (Dec 8 win/loss analysis of 126 live fills: fills against the venue's 60 s
     # trend lose, fills with it win, AUC 0.82): no bid while the venue mid has fallen by
     # trend_guard_c cents or more over trend_window_s, no ask while it has risen as much.
@@ -360,4 +366,5 @@ class LiveParams:
 AB_KEYS = frozenset({"gtd_s", "gtd_refresh_s", "toxicity_pull", "toxicity_pull_pctile",
                      "exit_min_qty", "exit_buffer", "c0", "theta", "spot_cancel_first",
                      "min_requote_ms", "trend_guard_c", "k_side_block",
-                     "parallel_sides", "reduce_outside_band", "model_weight"})
+                     "parallel_sides", "reduce_outside_band", "model_weight",
+                     "close_inside_c", "close_ramp_c"})

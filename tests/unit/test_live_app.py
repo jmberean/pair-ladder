@@ -2647,3 +2647,44 @@ def test_taker_exit_price_improvement_and_venue_fee_are_booked(tmp_path, monkeyp
     assert app.cashm.expected(0.0) == pytest.approx(before + venue_cash_change)
     app.on_private_frame(clock[0], fr)              # a repeat is a no-op
     assert app.cashm.expected(0.0) == pytest.approx(before + venue_cash_change)
+
+
+def test_close_inside_prices_the_closing_quote_harder_but_never_crosses(tmp_path, monkeypatch):
+    clock, books, app = _decide_env(tmp_path, monkeypatch, model_weight=0.0,
+                                    delta_latency_frac=1e6, min_abs_moneyness=0.0,
+                                    max_abs_moneyness=0.5, band_hysteresis=0.0,
+                                    reduce_outside_band=False, flatten_at_s=0.0)
+    w = app.window
+    app.q[SLUG] = 0.0
+    frame(books, clock, bid=0.40, ask=0.45)
+    flat = {x.side: x.price for x in app._decide(w, clock[0]).wants}
+    app.q[SLUG] = 1.0                                   # long 1: the ask closes it
+    base = {x.side: x.price for x in app._decide(w, clock[0]).wants}
+    app.p = replace(app.p, close_inside_c=2.0)
+    d = {x.side: x.price for x in app._decide(w, clock[0]).wants}
+    assert "ask" in base and d["ask"] == pytest.approx(max(base["ask"] - 0.02, 0.41))
+    assert d.get("bid") == base.get("bid")              # the opening side is untouched
+    app.p = replace(app.p, close_inside_c=20.0)         # never at or through the bid
+    d = {x.side: x.price for x in app._decide(w, clock[0]).wants}
+    assert d["ask"] == pytest.approx(0.41)
+    app.q[SLUG] = 0.0
+    assert {x.side: x.price for x in app._decide(w, clock[0]).wants} == flat
+
+
+def test_close_ramp_grows_from_the_position_open_to_the_flatten_time(tmp_path, monkeypatch):
+    clock, books, app = _decide_env(tmp_path, monkeypatch, model_weight=0.0,
+                                    delta_latency_frac=1e6, min_abs_moneyness=0.0,
+                                    max_abs_moneyness=0.5, band_hysteresis=0.0,
+                                    reduce_outside_band=False, flatten_at_s=0.0)
+    w = app.window
+    frame(books, clock, bid=0.30, ask=0.45)
+    app.q[SLUG] = -1.0                                  # short 1: the bid closes it
+    base = {x.side: x.price for x in app._decide(w, clock[0]).wants}["bid"]
+    app.p = replace(app.p, close_ramp_c=4.0)
+    app._pos_open_t[SLUG] = clock[0]
+    assert {x.side: x.price for x in app._decide(w, clock[0]).wants}["bid"] == pytest.approx(base)
+    t_open = clock[0]
+    clock[0] = t_open + (w.end - t_open) / 2
+    frame(books, clock, bid=0.30, ask=0.45)
+    d = {x.side: x.price for x in app._decide(w, clock[0]).wants}
+    assert d["bid"] == pytest.approx(min(base + 0.02, 0.44))

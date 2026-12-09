@@ -275,6 +275,7 @@ class LiveApp:
         # fill id -> (cash flow booked, quantity): a bust reverses exactly what its fill booked
         self._fill_flows: dict[str, tuple[float, float]] = {}
         self._last_fill_t: dict[tuple[str, str], float] = {}   # (slug, side) -> last maker fill
+        self._pos_open_t: dict[str, float] = {}   # slug -> when its position last opened
         self._trend_hist: dict[str, deque] = {}   # slug -> (book recv, mid) for the trend guard
         # windows a previous run left open in the ledger and the venue already paid: book the
         # settlement in the ledger only (the cash is already in the balance we anchored on)
@@ -1143,6 +1144,34 @@ class LiveApp:
         m = self._maker_q.get(o.id, 0.0)
         return max(0.0, q1 - m) - max(0.0, q0 - m)
 
+    def _close_inside(self, w: Window, book, own, q: float, now: float, wants: list) -> list:
+        """Price the quote that closes position `q` more aggressively (params `close_inside_c`,
+        `close_ramp_c`), never at or through the other side's touch (others' orders only)."""
+        p = self.p
+        x = p.close_inside_c
+        t0 = self._pos_open_t.get(w.slug)
+        if p.close_ramp_c > 0 and t0 is not None:
+            t_close = w.end - (p.flatten_at_s if p.flatten_at_s > 0 else 0.0)
+            span = max(t_close - t0, 1e-3)
+            x += p.close_ramp_c * min(1.0, max(0.0, (now - t0) / span))
+        if x <= 0:
+            return wants
+        tick = w.tick
+        out = []
+        for want in wants:
+            if want.side == "ask" and q > 0:
+                bid = book.best_excluding("bid", own["bid"])
+                floor = bid + tick if bid is not None else want.price
+                px = max(want.price - x / 100, floor, tick)
+                want = replace(want, price=round(round(px / tick) * tick, 4))
+            elif want.side == "bid" and q < 0:
+                ask = book.best_excluding("ask", own["ask"])
+                cap = ask - tick if ask is not None else want.price
+                px = min(want.price + x / 100, cap, 1.0 - tick)
+                want = replace(want, price=round(round(px / tick) * tick, 4))
+            out.append(want)
+        return out
+
     def _note_executions(self, t: float, msg) -> None:
         """Take each fill execution of an order this run tracks as the venue's truth.
 
@@ -1275,6 +1304,11 @@ class LiveApp:
             self._true_up_exit_fee(now, o, cum)     # the caller sets leaves after this returns
         signed = qty if o.side == "bid" else -qty
         self._q_unbooked[o.slug] = self._q_unbooked.get(o.slug, 0.0) + signed
+        q_after = q_before + signed
+        if abs(q_after) <= 1e-9:
+            self._pos_open_t.pop(o.slug, None)
+        elif abs(q_before) <= 1e-9 or o.slug not in self._pos_open_t:
+            self._pos_open_t[o.slug] = now
         if o.slug in self.settle_pos:   # a window already past its roll: its settlement counts this
             self.settle_pos[o.slug] += signed
         return signed
@@ -1988,6 +2022,8 @@ class LiveApp:
             wants = self._step_inside_wants(w, book, own, q, now)
         if reduce_only:   # outside the band: only the side that brings q toward 0
             wants = [x for x in wants if (x.side == "ask") == (q > 0)]
+        if (p.close_inside_c > 0 or p.close_ramp_c > 0) and abs(q) > 1e-9:
+            wants = self._close_inside(w, book, own, q, now, wants)
         if self.conv not in ("yes", "no"):   # short intents need the verified convention
             wants = [x for x in wants if not ((x.side == "ask" and q <= 0)
                                               or (x.side == "bid" and q < 0))]

@@ -147,6 +147,9 @@ class BacktestConfig:
     # Consistency round (Dec 9): with a position, price the closing quote this many cents more
     # aggressively (bid up / ask down), never crossing the other side's touch. 0 = off.
     close_inside_c: float = 0.0
+    # Ramped version (room consistency C2): the concession grows linearly from 0 when the
+    # position opened to `close_ramp_c` cents at the flatten time (or window end). 0 = off.
+    close_ramp_c: float = 0.0
     # Quote only while the venue spread is at least this wide (cents); with a position, the
     # closing side keeps quoting. 0 = off. (2c+ spread windows won more, Dec 6 to 8.)
     min_spread_c: float = 0.0
@@ -634,6 +637,7 @@ def simulate_window(
     inventory = 0.0
     peak_abs_q = 0.0
     last_fill_ms: dict[str, int] = {}   # side -> last maker fill (fill_pause_s)
+    pos_open_ms = [None]                # when the current position opened (close_ramp_c)
     sim_fills: list[BacktestFill] = []
 
     post_only_rejects = 0
@@ -954,8 +958,13 @@ def simulate_window(
                     return replace(w, price=max(0.01, round(w.price - x, 2)))
                 return w
             wants = [wider(w) for w in wants]
-        if cfg.close_inside_c > 0 and abs(inventory) > 1e-9:
-            x = cfg.close_inside_c / 100
+        ramp_x = 0.0
+        if cfg.close_ramp_c > 0 and abs(inventory) > 1e-9 and pos_open_ms[0] is not None:
+            t_close = end_ms - int(cfg.flatten_at_s * 1000)
+            span = max(t_close - pos_open_ms[0], 1)
+            ramp_x = cfg.close_ramp_c * min(1.0, max(0.0, (t_ms - pos_open_ms[0]) / span))
+        if (cfg.close_inside_c > 0 or ramp_x > 0) and abs(inventory) > 1e-9:
+            x = (cfg.close_inside_c + ramp_x) / 100
             def inside(w):
                 if w.side == "ask" and inventory > 0:
                     floor = (seen_book.bid + cfg.tick) if seen_book.bid is not None else w.price
@@ -1193,9 +1202,14 @@ def simulate_window(
                 if got > EPS:
                     matched_any = True
                     o.leaves -= got
+                    was_flat = abs(inventory) <= 1e-9
                     inventory += got if is_bid else -got
                     peak_abs_q = max(peak_abs_q, abs(inventory))
                     last_fill_ms[o.side] = t_ms
+                    if abs(inventory) <= 1e-9:
+                        pos_open_ms[0] = None
+                    elif was_flat or pos_open_ms[0] is None:
+                        pos_open_ms[0] = t_ms
                     in_race = o.cancel_sent_ms is not None
                     sim_fills.append(
                         BacktestFill(
