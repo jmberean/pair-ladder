@@ -122,7 +122,7 @@ theta = 1.5                   # requote when fair moves more than theta x h. Was
 chase_touch = false           # keep a safe quote someone improved on (81 of 82 were, Dec 7 run 2)
 size = 1.0                    # contracts per quote
 q_max = 10.0                  # contracts per market (guard: 10)
-late_zone_s = 15.0            # no quotes in the last 15 s with p in 0.2..0.8
+late_zone_s = 15.0            # shadowed: stop_quoting_s (60 s) stops quoting first, so this never acts
 min_abs_moneyness = 0.20      # census band 0.20..0.40 from 50c (hypothesis under test)
 max_abs_moneyness = 0.40
 band_hysteresis = 0.02        # resting quotes stay until 0.18..0.42 (Dec 7: 15 of 19 band exits
@@ -246,7 +246,8 @@ balance_lag_s = 180.0          # a flow not yet on the venue's balance may lag t
 balance_reserves_resting = false   # VERIFY: does currentBalance hold back resting bids?
 balance_reserves_classify = true   # settle it on the first quiet reconcile with a resting bid (audit 3.3)
 # Post-only crossing rejects are counted apart from genuine errors (their own breaker).
-# The regex matches the venue's reject text; VERIFY it on the wire (none recorded yet).
+# The regex matches the venue's reject text, "Order may participate but not initiate in the market"
+# (seen on the wire, 102 events Dec 7 to 10).
 postonly_reject_re = "cross|participat|post.?only"
 postonly_reject_rate_max = 0.5
 postonly_reject_pause_s = 60.0
@@ -275,9 +276,9 @@ macro_events = [
 macro_blackout_s = 120.0
 next_window_lead_s = 60.0
 
-# Dec 8 decision: label even and odd windows A/B with identical settings for a two-hour A/A.
-# After the A/A, replace the trend_guard_c line with the commented R1 override. Judge the
-# K-side block on 5 s markouts, targeting about 56 fill windows per arm.
+# Arm labels (Dec 8). trend_guard_c 0.0 on arm B is the same as arm A: an A/A label, not an
+# experiment. The commented k_side_block line is the R1 override for the next A/B; judge it on
+# 5 s markouts, about 56 fill windows per arm, and swap it in only after the A/A is judged.
 # Variance cuts adopted by the user, Dec 9 (sim, Dec 6 to 8, 283 windows): reduce outside the
 # band, then close any position with one taker order at T-90. Per-window sd $0.56 to $0.25, windows
 # under -$1 7.4% to 0.7%, mean unchanged (scripts/flatten_sim.py). Live A/B run 22143 was clean.
@@ -310,6 +311,14 @@ max_abs_moneyness = 0.44
 [live_alt]
 horizon = "5m"
 late_inv_start_s = 0.0        # the late ramp is a BTC 5m change; alts unchanged
+# Gemini audit #13: the BTC 5m-only knobs inherited from [live] are off here (the T-90 flatten,
+# the lock, the closing ramp, reduce_outside_band and fast ticks were set for BTC 5m).
+# [live.ab] does not carry either.
+flatten_at_s = 0.0
+lock_win_c = 0.0
+close_ramp_c = 0.0
+reduce_outside_band = false
+fast_nowcast = "off"
 c0 = 0.005
 c1 = 0.0                      # h = h_min = 1 tick: joins the touch on a 2c book
 delta_latency_frac = 1.0      # no quote while delta x sigma x sqrt(0.15 s) reaches h (BTC: h/2)
@@ -345,6 +354,14 @@ fill_pause_s = 15.0           # the replay paused the filled side 15 s
 
 [live_1h]
 late_inv_start_s = 0.0        # the late ramp is a BTC 5m change; 1h unchanged
+# Gemini audit #13: the BTC 5m-only knobs inherited from [live] are off here: 1h holds to
+# settlement (no T-90 flatten, no lock or closing ramp), and reduce_outside_band and fast
+# ticks were set for BTC 5m. [live.ab] does not carry here either.
+flatten_at_s = 0.0
+lock_win_c = 0.0
+close_ramp_c = 0.0
+reduce_outside_band = false
+fast_nowcast = "off"
 # 1-hour windows (`--horizon 1h`, on top of [live] or [live]+[live_alt]); docs/plan_1h_test.md.
 # Starting guesses, to be set from the Gate B replay. The census edge is at settlement, so
 # positions are held (exits stay off below exit_min_qty = 5).

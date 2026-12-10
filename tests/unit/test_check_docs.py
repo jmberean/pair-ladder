@@ -72,26 +72,36 @@ def live_args(**kw):
 # ---- the check itself ------------------------------------------------------------------------
 
 
-def test_first_run_records_baselines_and_is_ok(tmp_path):
+def test_first_run_is_a_new_baseline_that_needs_approval(tmp_path):
+    # Gemini audit #20: a page with no approved version is never accepted silently.
     path = tmp_path / "docs.json"
     rep = cli.run_doc_check(path, fetch=Fetch(pages_v1()))
-    assert rep.ok and rep.exit_code == 0 and not rep.pending
     assert rep.first_run == sorted(US_DOC_PAGES)
+    assert rep.pending and not rep.ok and rep.exit_code == 1
+    assert any("new baseline, needs --approve" in ln for ln in cli.format_doc_check(rep))
     saved = json.loads(path.read_text())
-    assert set(saved["baselines"]) == set(US_DOC_PAGES)
-    assert saved["notices_baseline"]
+    assert saved["baselines"] == {} and saved["notices_baseline"] is None
+
+    # Still unapproved on the next run, and the approval makes it the baseline.
+    again = cli.run_doc_check(path, fetch=Fetch(pages_v1()))
+    assert again.first_run == sorted(US_DOC_PAGES) and again.exit_code == 1
+    acc = cli.run_doc_check(path, approve=True, fetch=Fetch(pages_v1()))
+    assert acc.accepted and acc.ok and acc.exit_code == 0
+    saved = json.loads(path.read_text())
+    assert set(saved["baselines"]) == set(US_DOC_PAGES) and saved["notices_baseline"]
+    assert cli.run_doc_check(path, fetch=Fetch(pages_v1())).ok
 
 
 def test_unchanged_pages_stay_ok(tmp_path):
     path = tmp_path / "docs.json"
-    cli.run_doc_check(path, fetch=Fetch(pages_v1()))
+    cli.run_doc_check(path, approve=True, fetch=Fetch(pages_v1()))
     rep = cli.run_doc_check(path, fetch=Fetch(pages_v1()))
     assert rep.ok and rep.first_run == [] and rep.changed == {} and rep.notices is None
 
 
 def test_changed_page_stays_pending_until_approved(tmp_path):
     path = tmp_path / "docs.json"
-    cli.run_doc_check(path, fetch=Fetch(pages_v1()))
+    cli.run_doc_check(path, approve=True, fetch=Fetch(pages_v1()))
     changed = with_page(pages_v1(), "fees", "version two, new fee")
 
     rep = cli.run_doc_check(path, fetch=Fetch(changed))
@@ -112,7 +122,7 @@ def test_changed_page_stays_pending_until_approved(tmp_path):
 
 def test_approve_accepts_the_current_versions(tmp_path):
     path = tmp_path / "docs.json"
-    cli.run_doc_check(path, fetch=Fetch(pages_v1()))
+    cli.run_doc_check(path, approve=True, fetch=Fetch(pages_v1()))
     changed = with_page(pages_v1(), "fees", "version two")
 
     rep = cli.run_doc_check(path, approve=True, fetch=Fetch(changed))
@@ -127,7 +137,7 @@ def test_approve_accepts_the_current_versions(tmp_path):
 
 def test_notices_change_is_pending_and_flags_maintenance(tmp_path):
     path = tmp_path / "docs.json"
-    cli.run_doc_check(path, fetch=Fetch(pages_v1()))
+    cli.run_doc_check(path, approve=True, fetch=Fetch(pages_v1()))
     v2 = dict(pages_v1())
     v2["notices"] = f"<html><body>{NOTICES_MAINT}</body></html>"
 
@@ -144,7 +154,7 @@ def test_notices_change_is_pending_and_flags_maintenance(tmp_path):
 
 def test_failed_fetch_is_not_verified_and_keeps_the_old_baseline(tmp_path):
     path = tmp_path / "docs.json"
-    cli.run_doc_check(path, fetch=Fetch(pages_v1()))
+    cli.run_doc_check(path, approve=True, fetch=Fetch(pages_v1()))
     before = cli.load_doc_monitor(path).baseline_snapshot("fees").sha256
     changed = with_page(pages_v1(), "fees", "version two")
 
@@ -186,12 +196,17 @@ def test_injected_monitor_is_used_and_saved(tmp_path):
         def approve_notices(self, body):
             return []
 
+        has_notices_baseline = False
+
+        def discard_unapproved(self, names, notices=False):
+            return None
+
         def to_dict(self):
             return {"fake": True}
 
     path = tmp_path / "fake.json"
     rep = cli.run_doc_check(path, fetch=Fetch({"fees": "x"}), monitor=FakeMonitor())
-    assert rep.ok and rep.first_run == ["fees"]    # the fake has no baseline yet
+    assert rep.pending and rep.exit_code == 1 and rep.first_run == ["fees"]  # no baseline yet
     assert json.loads(path.read_text()) == {"fake": True}
 
 
@@ -233,7 +248,7 @@ def test_fetch_reports_failures_per_page_and_identifies_the_client():
 def test_check_docs_command_exit_codes(tmp_path, monkeypatch, capsys):
     path = tmp_path / "docs.json"
     monkeypatch.setattr(cli, "fetch_doc_pages", Fetch(pages_v1()))
-    assert cli.main(["check-docs", "--state", str(path)]) == 0           # establishes baselines
+    assert cli.main(["check-docs", "--state", str(path), "--approve"]) == 0  # establishes baselines
 
     monkeypatch.setattr(cli, "fetch_doc_pages",
                         Fetch(with_page(pages_v1(), "changelog", "new entry")))
@@ -260,7 +275,7 @@ def test_check_docs_default_state_is_under_the_live_data_root(tmp_path):
 
 def test_us_live_refuses_to_start_while_a_doc_page_is_pending(tmp_path, monkeypatch, capsys):
     cfg = live_cfg(tmp_path)
-    cli.run_doc_check(cli.doc_state_path(cfg), fetch=Fetch(pages_v1()))
+    cli.run_doc_check(cli.doc_state_path(cfg), approve=True, fetch=Fetch(pages_v1()))
     monkeypatch.setattr(cli, "fetch_doc_pages", Fetch(with_page(pages_v1(), "fees", "v2")))
 
     def no_client(*a, **kw):
@@ -274,7 +289,7 @@ def test_us_live_refuses_to_start_while_a_doc_page_is_pending(tmp_path, monkeypa
 
 def test_us_live_pre_flight_refuses_when_a_page_cannot_be_checked(tmp_path, monkeypatch, capsys):
     cfg = live_cfg(tmp_path)
-    cli.run_doc_check(cli.doc_state_path(cfg), fetch=Fetch(pages_v1()))
+    cli.run_doc_check(cli.doc_state_path(cfg), approve=True, fetch=Fetch(pages_v1()))
     canned = cli.DocCheck(changed={}, notices=None, errors={"notices": "ConnectError: down"},
                           first_run=[], approved=[], accepted=False)
     monkeypatch.setattr(cli, "run_doc_check", lambda *a, **kw: canned)
@@ -299,7 +314,7 @@ def test_us_live_skip_flag_never_fetches(tmp_path, monkeypatch, capsys):
 
 def test_us_live_pre_flight_passes_on_clean_pages(tmp_path, monkeypatch):
     cfg = live_cfg(tmp_path)
-    cli.run_doc_check(cli.doc_state_path(cfg), fetch=Fetch(pages_v1()))
+    cli.run_doc_check(cli.doc_state_path(cfg), approve=True, fetch=Fetch(pages_v1()))
     fetch = Fetch(pages_v1())
     monkeypatch.setattr(cli, "fetch_doc_pages", fetch)
     monkeypatch.setattr(cli, "_us_client", raise_reached)
@@ -311,7 +326,7 @@ def test_us_live_pre_flight_passes_on_clean_pages(tmp_path, monkeypatch):
 
 def test_us_live_starts_once_the_change_is_approved(tmp_path, monkeypatch):
     cfg = live_cfg(tmp_path)
-    cli.run_doc_check(cli.doc_state_path(cfg), fetch=Fetch(pages_v1()))
+    cli.run_doc_check(cli.doc_state_path(cfg), approve=True, fetch=Fetch(pages_v1()))
     changed = with_page(pages_v1(), "fees", "v2")
     cli.run_doc_check(cli.doc_state_path(cfg), approve=True, fetch=Fetch(changed))
     monkeypatch.setattr(cli, "fetch_doc_pages", Fetch(changed))

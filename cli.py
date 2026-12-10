@@ -466,10 +466,14 @@ class DocCheck:
     first_run: list[str]
     approved: list[str]
     accepted: bool
+    # --approve was asked for while a page could not be fetched: nothing was approved.
+    refused: bool = False
 
     @property
     def pending(self) -> bool:
-        return bool((self.changed or self.notices is not None) and not self.accepted)
+        """A change, or a page with no approved baseline yet, that nobody has approved."""
+        return bool((self.changed or self.notices is not None or self.first_run)
+                    and not self.accepted)
 
     @property
     def ok(self) -> bool:
@@ -477,7 +481,10 @@ class DocCheck:
 
     @property
     def exit_code(self) -> int:
-        """0 ok, 1 a page changed since approval, 2 a page could not be checked."""
+        """0 ok, 1 a change or a new baseline awaiting --approve, 2 a page could not be checked
+        (including a refused --approve)."""
+        if self.refused:
+            return 2
         if self.pending:
             return 1
         return 2 if self.errors else 0
@@ -496,6 +503,7 @@ def run_doc_check(state_path: Path, *, approve: bool = False,
     mon = monitor if monitor is not None else load_doc_monitor(state_path)
     bodies, errors = (fetch or fetch_doc_pages)(mon.pages)
     first_run = sorted(n for n in bodies if mon.baseline_snapshot(n) is None)
+    notices_first = not mon.has_notices_baseline and "notices" in bodies
     for name, body in bodies.items():
         url = mon.pages.get(name)
         if name == "notices":
@@ -504,16 +512,24 @@ def run_doc_check(state_path: Path, *, approve: bool = False,
     changed = mon.pending_page_diffs()
     notices = mon.pending_notices_diff()
 
+    # Approval is all or nothing: with a page unverified, the approved set is not touched
+    # (Gemini audit #20).
+    refused = approve and bool(errors)
+    accepted = approve and not errors
     approved: list[str] = []
-    if approve:
+    if accepted:
         for name, body in bodies.items():
             mon.approve_page(name, body, url=mon.pages.get(name))
             approved.append(name)
         if "notices" in bodies:
             mon.approve_notices(bodies["notices"])
+    else:
+        # A first-run baseline nobody approved is not kept: the next check sees it as new again.
+        mon.discard_unapproved(first_run, notices=notices_first)
     save_doc_monitor(mon, state_path)
     return DocCheck(changed=changed, notices=notices, errors=dict(errors),
-                    first_run=first_run, approved=sorted(approved), accepted=approve)
+                    first_run=first_run, approved=sorted(approved), accepted=accepted,
+                    refused=refused)
 
 
 def format_doc_check(rep: DocCheck, *, max_diff_lines: int = 60) -> list[str]:
@@ -535,10 +551,13 @@ def format_doc_check(rep: DocCheck, *, max_diff_lines: int = 60) -> list[str]:
             lines.append(f"    + {'[MAINTENANCE] ' if n.is_maintenance else ''}{n.title}")
         for n in nd.removed:
             lines.append(f"    - {n.title}")
-    if rep.first_run:
-        lines.append("  baseline recorded (first run): " + ", ".join(rep.first_run))
+    if rep.first_run and not rep.accepted:
+        lines.append("  new baseline, needs --approve (no approved version yet): "
+                     + ", ".join(rep.first_run))
     if rep.approved:
         lines.append("  approved as baseline: " + ", ".join(rep.approved))
+    if rep.refused:
+        lines.append("  APPROVE REFUSED: a page could not be fetched, so nothing was approved")
     if rep.ok:
         lines.append("  OK: no doc page differs from its approved version")
     elif rep.pending:
@@ -674,6 +693,16 @@ def _run_capture(go, capture, run_dir: Path, run_id: str, anchor, report_flag: s
     return rc if rc else (0 if capture.failed is None else 1)
 
 
+def _overlay(base: dict, section: dict) -> dict:
+    """`base` with `section` on top. The [live.ab] A/B block is tuned for BTC 5m: a section
+    that sets its own settings (an alt coin's or a horizon's) drops it unless it sets its own
+    `ab` (Gemini audit #13). A missing section changes nothing."""
+    out = {**base, **section}
+    if section and "ab" not in section:
+        out.pop("ab", None)
+    return out
+
+
 def _asset_params(cfg: dict, asset: str, horizon: str | None = None):
     """LiveParams for `asset`: [live] as is for BTC; for an alt coin, [live] with [live_alt]
     on top and asset set. A horizon other than the block's own (e.g. "1h") adds
@@ -689,10 +718,10 @@ def _asset_params(cfg: dict, asset: str, horizon: str | None = None):
             print(f"[guard] allowed_slug_prefixes does not include {prefix!r}: add it to "
                   f"quote {asset.upper()}")
             return None
-        live = {**live, **cfg.get("live_alt", {}), "asset": asset}
+        live = {**_overlay(live, cfg.get("live_alt", {})), "asset": asset}
     if horizon:
         horizon_seconds(horizon)   # refuses a horizon the window lookup cannot follow
-        live = {**live, **cfg.get(f"live_{horizon}", {}), "horizon": horizon}
+        live = {**_overlay(live, cfg.get(f"live_{horizon}", {})), "horizon": horizon}
     if asset == "btc" and not horizon:
         return LiveParams.from_config(cfg)
     return LiveParams.from_config({**cfg, "live": live})
@@ -804,7 +833,7 @@ def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
         feed = (IndexFeed(rcfg, Store(rcfg["data"]["root"], "btc-usd-live", venue="index"),
                           nowcast_ms=20, ret_s=p.sigma_return_s, halflife_s=p.sigma_halflife_s)
                 if p.asset == "btc" else _spot_feed(rcfg, p))
-        run_info = _run_info(cfg, live_dir, guard)
+        run_info = {**_run_info(cfg, live_dir, guard), "doc_check_skipped": bool(a.skip_doc_check)}
         async with client:
             from ledger.store import Ledger
             ledger = Ledger(Path(cfg["data_root"]) / "ledger")
@@ -851,7 +880,8 @@ def cmd_us_paper(a: argparse.Namespace, cfg: dict) -> int:
     if getattr(a, "fast_nowcast", None):
         p = dataclasses.replace(p, fast_nowcast=a.fast_nowcast)
     if getattr(a, "step_inside", False):
-        p = dataclasses.replace(p, **cfg.get("live_step", {}))
+        # The A/B block does not apply to the step-inside arm unless [live_step] sets its own.
+        p = dataclasses.replace(p, **{"ab": (), **cfg.get("live_step", {})})
         print(f"step-inside mode: {cfg.get('live_step')}")
     if getattr(a, "ab", None):
         extra = dict(p.ab)
