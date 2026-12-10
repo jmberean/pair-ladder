@@ -59,11 +59,21 @@ def call_codex(prompt: str) -> str:
         rr.CODEX_MODEL = old
 
 
+# Headless agy auto-denies any command without an allow-rule and then returns an empty answer
+# (Dec 9: it tried to run Python on the data files). Say up front what it may use.
+AGY_TOOLS_NOTE = (
+    "\n\n---\nTools: you may read any file in the repo and run only these commands: "
+    + ", ".join(rr.AGY_READS) + ". Any other command (python, uv, duckdb, ...) is denied and "
+    "ends your turn with no answer. Where a number needs code, read the data with the allowed "
+    "commands or say what to compute and mark it unverified.\n")
+
+
 def call_agy(prompt: str) -> str:
     old = rr.AGY_VET_MODEL
     rr.AGY_VET_MODEL = AGY_MODEL
     try:
-        return rr.call_agy(prompt, TIMEOUT, "xhigh")   # any effort but "low" picks AGY_VET_MODEL
+        # any effort but "low" picks AGY_VET_MODEL
+        return rr.call_agy(prompt + AGY_TOOLS_NOTE, TIMEOUT, "xhigh")
     finally:
         rr.AGY_VET_MODEL = old
 
