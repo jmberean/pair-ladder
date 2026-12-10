@@ -2825,10 +2825,18 @@ class LiveApp:
                 res["price"] = px
             piece = min(cap, remaining)
             n0 = self.attempts
+            n_exit0 = sum(1 for o in self.orders.values() if o.exit and o.slug == w.slug)
+            q0 = self._q_now(w.slug)
             await self._place(w, Want(side, px, piece), mid, exit=True)
             if self.attempts == n0:
                 break
             sent = True
+            if (sum(1 for o in self.orders.values() if o.exit and o.slug == w.slug) == n_exit0
+                    and abs(self._q_now(w.slug) - q0) < 1e-9):
+                # The send left nothing resting and filled nothing (a reject): do not fire the
+                # next piece into the same refusal; the automatic retry comes back after 1 s.
+                res["partial"] = "exit neither rests nor filled"
+                break
         resting = any(o.exit and o.slug == w.slug for o in self.orders.values())
         flat = abs(self.q.get(w.slug, 0.0)) < 1e-9
         res["ok"] = sent and (resting or flat)
