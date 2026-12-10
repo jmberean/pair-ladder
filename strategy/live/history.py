@@ -7,27 +7,37 @@ every settled window for a drill-down. Sources: `summary_<run>.json` (end state,
 (`window_result`, latched kill switches, the `start` row).
 
 The live app calls `run_history` from a worker thread (the dashboard's GET /api/history), so
-nothing here runs on the trading loop. Events files are scanned once per change (mtime cache), and
-only lines that mention one of the three kinds are parsed.
+nothing here runs on the trading loop. Events files are scanned once per change (cache keyed by
+(st_mtime_ns, st_size), so a same-mtime rewrite of a different size is seen), only the newest
+`_MAX_FILES` are kept, and only lines that mention one of the three kinds are parsed.
+
+Gemini audit #22 (cache key and eviction) and #15 (carried windows: a window this run did not
+open, settled after a 2-hour rotation, has no cost basis here; its row says "carried": true and is
+left out of the scorecard).
 """
 from __future__ import annotations
 
 import json
 import threading
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from pathlib import Path
 
-_CACHE: dict[Path, tuple[float, dict]] = {}
+_MAX_FILES = 10
+_CACHE: OrderedDict[Path, tuple[tuple[int, int], dict]] = OrderedDict()
 _LOCK = threading.Lock()
 _KEYS = ('"window_result"', '"latched"', '"kind":"start"', '"kind": "start"')
 
 
 def _scan_events(path: Path) -> dict:
     """{run: {"windows": [...], "halts": [...], "start": {...}}} for one events file, cached."""
-    mt = path.stat().st_mtime
+    st = path.stat()
+    # st_mtime as a float can repeat for two writes within one tick; the size and the exact ns
+    # mtime together catch a rewrite that the float key would have missed.
+    key = (st.st_mtime_ns, st.st_size)
     with _LOCK:
         hit = _CACHE.get(path)
-        if hit and hit[0] == mt:
+        if hit and hit[0] == key:
+            _CACHE.move_to_end(path)
             return hit[1]
     out: dict = defaultdict(lambda: {"windows": [], "halts": [], "start": None})
     with path.open(errors="replace") as f:
@@ -45,7 +55,8 @@ def _scan_events(path: Path) -> dict:
             if kind == "window_result":
                 out[run]["windows"].append({"slug": e.get("slug"), "pnl": e.get("pnl"),
                                             "fills": e.get("fills"), "up_won": e.get("up_won"),
-                                            "window_s": e.get("window_s"), "t": e.get("t")})
+                                            "window_s": e.get("window_s"), "t": e.get("t"),
+                                            "carried": e.get("carried") is True})
             elif kind == "kill_switch" and e.get("state") == "latched":
                 out[run]["halts"].append({"t": e.get("t"), "name": e.get("name"),
                                           "reason": e.get("reason")})
@@ -54,7 +65,10 @@ def _scan_events(path: Path) -> dict:
                 out[run]["start"] = {"t": e.get("t"), "cash": e.get("cash"), "ab": ab}
     res = dict(out)
     with _LOCK:
-        _CACHE[path] = (mt, res)
+        _CACHE[path] = (key, res)
+        _CACHE.move_to_end(path)
+        while len(_CACHE) > _MAX_FILES:   # the oldest-used file goes; today's stays hot
+            _CACHE.popitem(last=False)
     return res
 
 
@@ -84,7 +98,10 @@ def run_history(root: str | Path, current_run: str | None = None) -> list[dict]:
         params = man.get("params") or {}
         ident = man.get("identity") or {}
         ws = sorted(e["windows"], key=lambda w: w.get("t") or 0)
-        traded = [w for w in ws if (w.get("fills") or 0) > 0 and w.get("pnl") is not None]
+        # Carried windows (opened by an earlier run) are kept for the drill-down but do not count:
+        # their P&L omits the cost paid before this run started.
+        scored = [w for w in ws if not w.get("carried")]
+        traded = [w for w in scored if (w.get("fills") or 0) > 0 and w.get("pnl") is not None]
         wins = [w["pnl"] for w in traded if w["pnl"] > 0]
         losses = [w["pnl"] for w in traded if w["pnl"] < 0]
         started = (summ or {}).get("started") or man.get("started") or (e["start"] or {}).get("t")
@@ -105,7 +122,7 @@ def run_history(root: str | Path, current_run: str | None = None) -> list[dict]:
             "venue_pnl": (summ or {}).get("venue_delta_usd"),
             "window_pnl": round(sum(w["pnl"] for w in traded), 4) if traded else 0.0,
             "fills": (summ or {}).get("fills"),
-            "windows": len(ws), "traded": len(traded), "won": len(wins),
+            "windows": len(scored), "traded": len(traded), "won": len(wins),
             "win_rate": len(wins) / len(traded) if traded else None,
             "avg_win": sum(wins) / len(wins) if wins else None,
             "avg_loss": sum(losses) / len(losses) if losses else None,

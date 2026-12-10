@@ -262,7 +262,8 @@ def _us_client(cfg: dict, keyed: bool, *, io_log=None, scrubber=None):
     guard = Guard(Caps.from_config(cfg), cfg["us"]["short_price_convention"])
     signer = load_signer(cfg) if keyed else None
     return UsClient(UsSettings.from_config(cfg), signer, guard.check, io_log=io_log,
-                    scrubber=scrubber, guard_release=guard.release), guard
+                    scrubber=scrubber, guard_release=guard.release,
+                    kill_check=guard.killed), guard
 
 
 def cmd_fit_blend(a: argparse.Namespace, cfg: dict) -> int:
@@ -346,6 +347,9 @@ def cmd_us_probe(a: argparse.Namespace, cfg: dict) -> int:
         print("us-probe places real (post-only, far from the touch) orders on Polymarket US."
               "\nRe-run with --live to proceed.")
         return 2
+    if why := _account_lock(cfg):
+        print(f"us-probe not started: {why}")
+        return 2
 
     async def go():
         client, guard = _us_client(cfg, keyed=True)
@@ -375,6 +379,9 @@ def cmd_us_maker(a: argparse.Namespace, cfg: dict) -> int:
     if not a.live:
         print("us-maker quotes real money on Polymarket US (hard cap: "
               f"${cfg['guard']['max_loss_usd']:.2f} worst case). Re-run with --live.")
+        return 2
+    if why := _account_lock(cfg):
+        print(f"us-maker not started: {why}")
         return 2
 
     async def go() -> dict:
@@ -459,10 +466,14 @@ class DocCheck:
     first_run: list[str]
     approved: list[str]
     accepted: bool
+    # --approve was asked for while a page could not be fetched: nothing was approved.
+    refused: bool = False
 
     @property
     def pending(self) -> bool:
-        return bool((self.changed or self.notices is not None) and not self.accepted)
+        """A change, or a page with no approved baseline yet, that nobody has approved."""
+        return bool((self.changed or self.notices is not None or self.first_run)
+                    and not self.accepted)
 
     @property
     def ok(self) -> bool:
@@ -470,7 +481,10 @@ class DocCheck:
 
     @property
     def exit_code(self) -> int:
-        """0 ok, 1 a page changed since approval, 2 a page could not be checked."""
+        """0 ok, 1 a change or a new baseline awaiting --approve, 2 a page could not be checked
+        (including a refused --approve)."""
+        if self.refused:
+            return 2
         if self.pending:
             return 1
         return 2 if self.errors else 0
@@ -489,6 +503,7 @@ def run_doc_check(state_path: Path, *, approve: bool = False,
     mon = monitor if monitor is not None else load_doc_monitor(state_path)
     bodies, errors = (fetch or fetch_doc_pages)(mon.pages)
     first_run = sorted(n for n in bodies if mon.baseline_snapshot(n) is None)
+    notices_first = not mon.has_notices_baseline and "notices" in bodies
     for name, body in bodies.items():
         url = mon.pages.get(name)
         if name == "notices":
@@ -497,16 +512,24 @@ def run_doc_check(state_path: Path, *, approve: bool = False,
     changed = mon.pending_page_diffs()
     notices = mon.pending_notices_diff()
 
+    # Approval is all or nothing: with a page unverified, the approved set is not touched
+    # (Gemini audit #20).
+    refused = approve and bool(errors)
+    accepted = approve and not errors
     approved: list[str] = []
-    if approve:
+    if accepted:
         for name, body in bodies.items():
             mon.approve_page(name, body, url=mon.pages.get(name))
             approved.append(name)
         if "notices" in bodies:
             mon.approve_notices(bodies["notices"])
+    else:
+        # A first-run baseline nobody approved is not kept: the next check sees it as new again.
+        mon.discard_unapproved(first_run, notices=notices_first)
     save_doc_monitor(mon, state_path)
     return DocCheck(changed=changed, notices=notices, errors=dict(errors),
-                    first_run=first_run, approved=sorted(approved), accepted=approve)
+                    first_run=first_run, approved=sorted(approved), accepted=accepted,
+                    refused=refused)
 
 
 def format_doc_check(rep: DocCheck, *, max_diff_lines: int = 60) -> list[str]:
@@ -528,10 +551,13 @@ def format_doc_check(rep: DocCheck, *, max_diff_lines: int = 60) -> list[str]:
             lines.append(f"    + {'[MAINTENANCE] ' if n.is_maintenance else ''}{n.title}")
         for n in nd.removed:
             lines.append(f"    - {n.title}")
-    if rep.first_run:
-        lines.append("  baseline recorded (first run): " + ", ".join(rep.first_run))
+    if rep.first_run and not rep.accepted:
+        lines.append("  new baseline, needs --approve (no approved version yet): "
+                     + ", ".join(rep.first_run))
     if rep.approved:
         lines.append("  approved as baseline: " + ", ".join(rep.approved))
+    if rep.refused:
+        lines.append("  APPROVE REFUSED: a page could not be fetched, so nothing was approved")
     if rep.ok:
         lines.append("  OK: no doc page differs from its approved version")
     elif rep.pending:
@@ -667,6 +693,16 @@ def _run_capture(go, capture, run_dir: Path, run_id: str, anchor, report_flag: s
     return rc if rc else (0 if capture.failed is None else 1)
 
 
+def _overlay(base: dict, section: dict) -> dict:
+    """`base` with `section` on top. The [live.ab] A/B block is tuned for BTC 5m: a section
+    that sets its own settings (an alt coin's or a horizon's) drops it unless it sets its own
+    `ab` (Gemini audit #13). A missing section changes nothing."""
+    out = {**base, **section}
+    if section and "ab" not in section:
+        out.pop("ab", None)
+    return out
+
+
 def _asset_params(cfg: dict, asset: str, horizon: str | None = None):
     """LiveParams for `asset`: [live] as is for BTC; for an alt coin, [live] with [live_alt]
     on top and asset set. A horizon other than the block's own (e.g. "1h") adds
@@ -682,10 +718,10 @@ def _asset_params(cfg: dict, asset: str, horizon: str | None = None):
             print(f"[guard] allowed_slug_prefixes does not include {prefix!r}: add it to "
                   f"quote {asset.upper()}")
             return None
-        live = {**live, **cfg.get("live_alt", {}), "asset": asset}
+        live = {**_overlay(live, cfg.get("live_alt", {})), "asset": asset}
     if horizon:
         horizon_seconds(horizon)   # refuses a horizon the window lookup cannot follow
-        live = {**live, **cfg.get(f"live_{horizon}", {}), "horizon": horizon}
+        live = {**_overlay(live, cfg.get(f"live_{horizon}", {})), "horizon": horizon}
     if asset == "btc" and not horizon:
         return LiveParams.from_config(cfg)
     return LiveParams.from_config({**cfg, "live": live})
@@ -698,6 +734,32 @@ def _spot_feed(rcfg: dict, p):
     ws = rcfg.get("signals", {}).get("coinbase_ws", "wss://advanced-trade-ws.coinbase.com")
     return SpotFeed(f"{p.asset.upper()}-USD", ws_url=ws, ret_s=p.sigma_return_s,
                     halflife_s=p.sigma_halflife_s)
+
+
+_ACCOUNT_LOCK = None   # held for the life of a process that may send orders
+
+
+def _account_lock(cfg: dict) -> str | None:
+    """One order-sending process per account (Codex audit #11, Dec 9): each process has its own
+    in-memory guard, so two could each spend the same $10 budget. An exclusive, non-blocking
+    flock on data/live_us/live/.account.lock, released when the process exits. Returns why it
+    can't start, or None."""
+    import fcntl
+    global _ACCOUNT_LOCK
+    path = Path(cfg["data_root"]) / "live" / ".account.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+")  # noqa: SIM115 - held open for the process's life on purpose
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return f"another order-sending process holds {path}: stop it first"
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"{os.getpid()}\n")
+    fh.flush()
+    _ACCOUNT_LOCK = fh
+    return None
 
 
 def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
@@ -722,6 +784,9 @@ def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
     kill = Path(cfg["guard"]["kill_file"])
     if kill.exists():
         print(f"kill file {kill} exists: remove it to start")
+        return 2
+    if why := _account_lock(cfg):
+        print(f"us-live not started: {why}")
         return 2
     p = _asset_params(cfg, getattr(a, "asset", "btc"), getattr(a, "horizon", None))
     if p is None or _rebate_expired(p):
@@ -768,7 +833,7 @@ def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
         feed = (IndexFeed(rcfg, Store(rcfg["data"]["root"], "btc-usd-live", venue="index"),
                           nowcast_ms=20, ret_s=p.sigma_return_s, halflife_s=p.sigma_halflife_s)
                 if p.asset == "btc" else _spot_feed(rcfg, p))
-        run_info = _run_info(cfg, live_dir, guard)
+        run_info = {**_run_info(cfg, live_dir, guard), "doc_check_skipped": bool(a.skip_doc_check)}
         async with client:
             from ledger.store import Ledger
             ledger = Ledger(Path(cfg["data_root"]) / "ledger")
@@ -815,7 +880,8 @@ def cmd_us_paper(a: argparse.Namespace, cfg: dict) -> int:
     if getattr(a, "fast_nowcast", None):
         p = dataclasses.replace(p, fast_nowcast=a.fast_nowcast)
     if getattr(a, "step_inside", False):
-        p = dataclasses.replace(p, **cfg.get("live_step", {}))
+        # The A/B block does not apply to the step-inside arm unless [live_step] sets its own.
+        p = dataclasses.replace(p, **{"ab": (), **cfg.get("live_step", {})})
         print(f"step-inside mode: {cfg.get('live_step')}")
     if getattr(a, "ab", None):
         extra = dict(p.ab)

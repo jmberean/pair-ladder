@@ -61,7 +61,7 @@ from census.stats import RatioStat, ratio_stat
 from census.us_data import day_bounds, load_prints
 from census.us_sides import infer_sides
 from ledger.fees import us_taker_fee
-from model.blend_fit import load_index
+from model.blend_fit import load_index_span
 from recorder import tns as tns_mod
 from recorder.store import Store
 from recorder.us_settle import load_markets
@@ -90,10 +90,14 @@ _PRI_ORDER_ARRIVE = 2
 _PRI_EXIT_ARRIVE = 2
 _PRI_CANCEL_ACK = 3
 _PRI_TAKER_FILL = 4
-_PRI_MARKOUT = 5
-_PRI_SPOT_TICK = 6
-_PRI_STRATEGY_BOOK = 7
-_PRI_BOUNDARY = 8
+# Queue shrink from a venue book runs after the same-millisecond prints (audit #24): a book
+# recorded after a print already shows the print's volume gone, so shrinking before the print
+# would consume that volume twice.
+_PRI_QUEUE_SYNC = 5
+_PRI_MARKOUT = 6
+_PRI_SPOT_TICK = 7
+_PRI_STRATEGY_BOOK = 8
+_PRI_BOUNDARY = 9
 
 
 # ---- Configuration & data structures -----------------------------------------------------
@@ -228,6 +232,14 @@ class BacktestConfig:
     # z = inverse-normal of the mid; no dependence on our vol/nowcast; outside review).
     delta_cap_src: str = "model"
     ramp_losing_until_s: float = 120.0
+    # Audit #26, as-of K. None = K known from the window's first second (the old replay). A number
+    # = the venue stamps K that many seconds after `window_start`; no quote before that (live waits
+    # for the stamp: "K not stamped yet"). Each run starts with this unset, so the default is old.
+    k_stamp_delay_s: float | None = None
+    # Audit #26, mismatch veto: once K is stamped, no quoting in the window if the proxy opening
+    # average (mean of the 60 one-second prints ending at window_start - 1) differs from the
+    # stamped K by more than `params.k_match_bp`, as live's K-mismatch check does. Off by default.
+    k_match_veto: bool = False
 
 
 @dataclass(frozen=True)
@@ -520,11 +532,19 @@ def _make_print_lookup(
 
 
 def _taker_fee_net(theta: float, rebate: float, qty: float, price: float) -> float:
-    """Exact US banker's-rounded per-order taker fee in USD, net of rebate."""
+    """Exact US banker's-rounded per-order taker fee in USD, net of rebate. `price` is not
+    rounded to the cent first: an order's average price can carry more decimals."""
     if qty <= EPS:
         return 0.0
-    gross = float(us_taker_fee(f"{theta}", f"{qty:.6f}", f"{price:.2f}"))
+    gross = float(us_taker_fee(f"{theta}", f"{qty:.6f}", f"{price:.6f}"))
     return gross * (1.0 - rebate)
+
+
+def _open_average(feed: SimIndexFeed, window_start: float, n: int = 60) -> float | None:
+    """Mean of the `n` one-second prints ending at `window_start - 1` (the proxy opening
+    average live compares with the stamped K), or None when any is missing."""
+    vals = [feed.print_at(int(window_start) - 1 - i) for i in range(n)]
+    return None if any(v is None for v in vals) else sum(vals) / n
 
 
 # The between-book propagation (audit B5) lives in `strategy/live/fair.py`, shared with the
@@ -711,8 +731,14 @@ def simulate_window(
     last_place_ms: dict[str, int] = {}  # side -> last placement (live_cadence cooldown)
     pos_open_ms = [None]                # when the current position opened (close_ramp_c)
     open_dir = [0]                      # +1 long Up / -1 short Up for the last position opened
+    # Gemini audit #6: the win lock latches for the rest of the window, as live `_locked` does.
+    # Once the lock_win_c condition has fired, flat means no quotes and holding means only the
+    # quotes that reduce the position, even if a later fill and a losing close take the cash
+    # back below lock_win_c. Never set when lock_win_c == 0.
+    win_locked = [False]
     open_mid = [None]                   # venue mid when the current position opened
     last_z = [None]                     # z from the latest model fair (open_z_gate, lock_release_z)
+    k_mismatch: list[bool | None] = [None]   # proxy K vs stamped K (k_match_veto), once known
     sim_fills: list[BacktestFill] = []
 
     post_only_rejects = 0
@@ -787,6 +813,12 @@ def simulate_window(
         oid = next_oid
         next_oid += 1
         arrive_ms = t_ms + lat.order_latency_ms
+        if ext.reason.startswith("forced"):
+            # Live flattens only after every cancel is acknowledged and the position is read
+            # back (audit #23: "orders still settling after the cancel; try again"). Our cancels
+            # are acked at their ack times, so the flatten leaves after the last of them.
+            acks = [o.cancel_ack_ms for o in orders.values() if o.cancel_ack_ms is not None]
+            arrive_ms = max(arrive_ms, max(acks, default=t_ms))
         active_exit = _SimExitOrder(
             oid=oid,
             side=ext.side,
@@ -895,6 +927,21 @@ def simulate_window(
         i_hat = feed.i_hat()
         if i_hat is None:
             advance_accounting(t_ms, "no index print")
+            cancel_all(t_ms)
+            return
+
+        # As-of K (audit #26): live quotes only once the venue has stamped K, and not at all when
+        # the stamped K disagrees with our proxy opening average (`k_match_bp`).
+        if cfg.k_stamp_delay_s is not None and (
+                k is None or now < float(window_start) + cfg.k_stamp_delay_s):
+            advance_accounting(t_ms, "K not stamped yet")
+            cancel_all(t_ms)
+            return
+        if cfg.k_match_veto and k is not None and k_mismatch[0] is None:
+            ko = _open_average(feed, window_start)
+            k_mismatch[0] = ko is not None and abs(ko - k) / k * 1e4 > p.k_match_bp
+        if k_mismatch[0]:
+            advance_accounting(t_ms, "K mismatch")
             cancel_all(t_ms)
             return
 
@@ -1036,6 +1083,11 @@ def simulate_window(
                     return replace(w, price=max(0.01, round(w.price - x, 2)))
                 return w
             wants = [wider(w) for w in wants]
+        if win_locked[0] and abs(inventory) > 1e-9:
+            # Latched win lock (Gemini audit #6): only the quote that reduces the position, sized
+            # to it as live `_decide` does (`min(x.qty, abs(q))`), so it cannot flip the sign.
+            wants = [replace(w, qty=min(w.qty, abs(inventory)))
+                     for w in wants if (w.side == "ask") == (inventory > 0)]
         ramp_x = 0.0
         if cfg.close_ramp_c > 0 and abs(inventory) > 1e-9 and pos_open_ms[0] is not None:
             t_close = end_ms - int(cfg.flatten_at_s * 1000)
@@ -1233,8 +1285,16 @@ def simulate_window(
                     and abs(last_z[0]) >= cfg.flatten_hold_absz):
                 flat_done[0] = True           # hold to settlement: no taker order
             if not flat_done[0] and abs(inventory) > 1e-9 and seen_book is not None:
+                # Live refuses a flatten off a stale or closed book ("book not usable") and
+                # retries; the sim waits for the next event the same way (audit #23).
+                usable = (seen_state == "MARKET_STATE_OPEN"
+                          and t_ms / 1000.0 - seen_book.recv <= p.book_stale_s)
                 side = "ask" if inventory > 0 else "bid"
                 px = seen_book.bid if side == "ask" else seen_book.ask
+                if not usable:
+                    advance_accounting(t_ms, "flatten: no usable book")
+                    cancel_all(t_ms)
+                    return
                 if px is not None:
                     flat_done[0] = True
                     advance_accounting(t_ms, "flatten at T-x")
@@ -1242,6 +1302,13 @@ def simulate_window(
                                    reason="forced flatten at T-x"), t_ms)
                     return
             advance_accounting(t_ms, "flattened: no quotes")
+            cancel_all(t_ms)
+            return
+        # Gemini audit #6: a latched win lock stays latched (live `_locked`). Flat, it quotes
+        # nothing; holding, `_eval_plan_strategy` keeps only the reducing quote.
+        if (cfg.lock_win_c > 0 and win_locked[0] and cfg.strategy_mode != "naive_touch"
+                and abs(inventory) <= 1e-9):
+            advance_accounting(t_ms, "locked: flat")
             cancel_all(t_ms)
             return
         if ((cfg.lock_win_c > 0 or cfg.lock_flat_after_s > 0)
@@ -1252,9 +1319,13 @@ def simulate_window(
             release = (cfg.lock_release_z > 0 and z is not None and abs(z) >= cfg.lock_release_z
                        and open_dir[0] * z > 0
                        and end_ms - t_ms >= cfg.lock_release_min_s * 1000)
-            if ((cfg.lock_win_c > 0 and cash * 100 >= cfg.lock_win_c - 1e-9 and not release)
-                    or (cfg.lock_flat_after_s > 0
-                        and end_ms - t_ms < cfg.lock_flat_after_s * 1000)):
+            win_hit = cfg.lock_win_c > 0 and cash * 100 >= cfg.lock_win_c - 1e-9 and not release
+            if win_hit:
+                # Live has no z-release, so only the lock_win_c condition latches (not the
+                # lock_flat_after_s path, which is a time rule).
+                win_locked[0] = True
+            if win_hit or (cfg.lock_flat_after_s > 0
+                           and end_ms - t_ms < cfg.lock_flat_after_s * 1000):
                 advance_accounting(t_ms, "locked: flat")
                 cancel_all(t_ms)
                 return
@@ -1281,7 +1352,12 @@ def simulate_window(
             vb, vst = payload  # type: ignore[misc]
             venue_book = vb
             venue_state = vst
-            # Conservative queue shrinkage on true venue depth changes
+            # Conservative queue shrinkage on true venue depth changes: applied after this
+            # millisecond's prints (`queue_sync`, audit #24)
+            if cfg.queue_credit:
+                push(t_ms, _PRI_QUEUE_SYNC, "queue_sync", None)
+
+        elif kind == "queue_sync":
             for o in orders.values():
                 if o.state != "open":
                     continue
@@ -1291,7 +1367,7 @@ def simulate_window(
                     at_or_behind = (
                         o.price <= touch + EPS if o.side == "bid" else o.price >= touch - EPS
                     )
-                    if at_or_behind and cfg.queue_credit:
+                    if at_or_behind:
                         o.queue_ahead = min(o.queue_ahead, shown)
 
         elif kind == "order_arrive":
@@ -1354,18 +1430,29 @@ def simulate_window(
                 max_red = max(0.0, -inventory)
                 opp_levels = venue_book.asks
                 crosses_fn = lambda px, lim=active_exit.price: px <= lim + EPS  # noqa: E731
+            # One limit order at the touch it was sent with (audit #23): it fills at that price or
+            # better against the book on arrival, and any remainder is unfilled. Forced flattens
+            # are limited the same way (they used to walk every deeper level).
             rem = min(active_exit.qty, max_red)
-            forced = active_exit.reason.startswith("forced")
+            maker_buys = active_exit.side == "bid"
+            exit_fills: list[tuple[float, float]] = []
             for lv_px, lv_sz in opp_levels:
                 if rem <= EPS:
                     break
-                if not forced and not crosses_fn(lv_px):
+                if not crosses_fn(lv_px):
                     break
                 got = min(rem, lv_sz) if lv_sz > EPS else rem
                 if got <= EPS:
                     continue
-                fee_usd = _taker_fee_net(p.api_taker_theta, p.taker_rebate, got, lv_px)
-                maker_buys = active_exit.side == "bid"
+                exit_fills.append((float(lv_px), got))
+                rem -= got
+            # The commission is rounded once per order, on its total quantity at the average
+            # price, not once per level (audit #23).
+            tot_q = sum(q for _, q in exit_fills)
+            order_fee = (_taker_fee_net(p.api_taker_theta, p.taker_rebate, tot_q,
+                                        sum(px * q for px, q in exit_fills) / tot_q)
+                         if tot_q > EPS else 0.0)
+            for i, (lv_px, got) in enumerate(exit_fills):
                 inventory += got if maker_buys else -got
                 peak_abs_q = max(peak_abs_q, abs(inventory))
                 sim_fills.append(
@@ -1373,16 +1460,15 @@ def simulate_window(
                         window_start=window_start,
                         ts_ns=t_ms * 1_000_000,
                         maker_buys_up=maker_buys,
-                        price=float(lv_px),
+                        price=lv_px,
                         qty=got,
                         is_exit=True,
-                        fee_usd=fee_usd,
+                        fee_usd=order_fee if i == 0 else 0.0,
                         in_cancel_race=False,
                         trade_through=False,
                         queue_at_place=0.0,
                     )
                 )
-                rem -= got
             evaluate(t_ms)
 
         elif kind == "cancel_ack":
@@ -1399,20 +1485,28 @@ def simulate_window(
             # Taker buying Up lifts asks; taker selling Up hits bids
             hit_side = "ask" if taker_buys_up else "bid"
             matched_any = False
-            for o in list(orders.values()):
-                if o.state != "open" or o.side != hit_side:
-                    continue
+            # Audit #24: the print's own volume is the most any of our orders can take from it.
+            # Orders are offered the print in price priority (the level nearest the print first),
+            # and each fill draws down the budget, so one print never fills more than it traded.
+            budget = float(qty)
+            cands = [o for o in orders.values() if o.state == "open" and o.side == hit_side]
+            cands.sort(key=lambda o: -o.price if hit_side == "bid" else o.price)
+            for o in cands:
+                if budget <= EPS:
+                    break
                 is_bid = o.side == "bid"
                 not_ours = (price > o.price + EPS) if is_bid else (price < o.price - EPS)
                 if not_ours:
                     continue
                 through = (price < o.price - EPS) if is_bid else (price > o.price + EPS)
                 if through:
-                    got = o.leaves
+                    got = min(o.leaves, budget)
                 else:
-                    left = qty - o.queue_ahead
-                    o.queue_ahead = max(0.0, o.queue_ahead - qty)
-                    got = min(max(left, 0.0), o.leaves)
+                    ahead = min(o.queue_ahead, budget)     # the print clears the queue first
+                    o.queue_ahead = max(0.0, o.queue_ahead - budget)
+                    budget -= ahead
+                    got = min(budget, o.leaves)
+                budget -= got
                 if got > EPS:
                     matched_any = True
                     o.leaves -= got
@@ -1646,6 +1740,28 @@ class Dec6Dataset:
     index_prints: tuple[int, np.ndarray]
     spot_updates: list[tuple[int, float]]
     spot_source: str
+    # Audit #22: the reconstructed index is two-sided below this second (exclusive end). Windows
+    # whose warm-up reaches below it are dropped from `windows` and listed here.
+    index_noncausal_until: int | None = None
+    dropped_noncausal: tuple[str, ...] = ()
+
+
+def window_is_causal(window_start: int, noncausal_until: int | None,
+                     warmup_s: int = 3600) -> bool:
+    """True when every index print a replay of this window reads (its warm-up from
+    `window_start - max(warmup_s, 120)` on, then the window) comes after `noncausal_until`."""
+    if noncausal_until is None:
+        return True
+    return int(window_start) - max(int(warmup_s), 120) >= int(noncausal_until)
+
+
+def _max_book_gap_s(server_ms: np.ndarray, lo_ms: int, hi_ms: int) -> float:
+    """Longest stretch in seconds, from `lo_ms` to `hi_ms`, with no book frame (book frames
+    at `server_ms`; the window's two ends count as frames). A book that is up at both ends
+    can still be silent for minutes inside the window, which the end-point check misses."""
+    t = server_ms[(server_ms >= lo_ms) & (server_ms <= hi_ms)]
+    pts = np.concatenate(([lo_ms], np.sort(t), [hi_ms]))
+    return float(np.diff(pts).max()) / 1000.0
 
 
 def _load_coinbase_spot(root: Path, lo_s: int, hi_s: int) -> list[tuple[int, float]]:
@@ -1714,8 +1830,13 @@ def load_dec6_dataset(
     day: str = "2026-12-06",
     product: str = "btc-5m",
     require_spot: bool = True,
+    causal_only: bool = True,
 ) -> Dec6Dataset:
-    """Load Dec 6 BTC 5m full-book windows with US books, T&S, 1s BRTI prints, and Coinbase spot."""
+    """Load Dec 6 BTC 5m full-book windows with US books, T&S, 1s BRTI prints, and Coinbase spot.
+
+    `causal_only` (audit #22): the reconstructed index before the end of the settlement cache
+    uses later averages, so windows whose warm-up reaches into it are dropped (listed in
+    `dropped_noncausal`). Pass False only for settlement checks that never read the sim."""
     lo, hi = day_bounds(day)
     us_store = Store(root, product, venue="us")
     book_cols = [
@@ -1750,6 +1871,28 @@ def load_dec6_dataset(
         )
         .sort("window_start")
     )
+
+    # Audit #37: the window's book coverage between its ends, not only at the ends
+    bk_ms = {k[0]: np.sort(g["server_ms"].to_numpy()) for k, g in
+             books.partition_by("slug", as_dict=True).items()}
+    empty_ms = np.empty(0, dtype=np.int64)
+    gap = [_max_book_gap_s(bk_ms.get(str(r["slug"]), empty_ms),
+                           int(r["window_start"]) * 1000, int(r["window_end"]) * 1000)
+           if str(r["slug"]) in bk_ms else float("nan")
+           for r in win.iter_rows(named=True)]
+    win = win.with_columns(max_book_gap_s=pl.Series("max_book_gap_s", gap, dtype=pl.Float64))
+
+    index_t0, index_x, index_end = load_index_span(root, asset="btc")
+    dropped: list[str] = []
+    if causal_only:
+        keep = []
+        for r in win.iter_rows(named=True):
+            if window_is_causal(int(r["window_start"]), index_end):
+                keep.append(True)
+            else:
+                keep.append(False)
+                dropped.append(str(r["slug"]))
+        win = win.filter(pl.Series(keep, dtype=pl.Boolean))
 
     t_min = int(win["window_start"].min())
     t_max = int(win["window_end"].max())
@@ -1786,14 +1929,15 @@ def load_dec6_dataset(
         .partition_by("slug", as_dict=True)
         .items()
     }
-    index_prints = load_index(root, asset="btc")
     return Dec6Dataset(
         windows=win,
         books_by_slug=books_by_slug,
         fills_by_slug=fills_by_slug,
-        index_prints=index_prints,
+        index_prints=(index_t0, index_x),
         spot_updates=spot,
         spot_source="coinbase_btc_usd_ticker_trades",
+        index_noncausal_until=index_end,
+        dropped_noncausal=tuple(dropped),
     )
 
 

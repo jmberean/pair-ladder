@@ -54,40 +54,63 @@ VARIANTS: dict[str, tuple[dict, dict]] = {
 
 
 MAX_GAP_S = 5
+GAP_MARGIN_S = 600   # a window starting this close after a gap is skipped too (warm-up)
 
 
-def extend_index(t0: int, x: np.ndarray) -> tuple[int, np.ndarray, list[tuple[int, int]]]:
+def proxy_rows() -> pl.DataFrame:
+    """Every recorded proxy row (`brti_proxy_ws`). `avail_ms`, when the file has it, is when the
+    row was computed; older files only have the scheduled `calc_ms`."""
+    files = sorted((ROOT / "data/index/btc-usd/brti_proxy_ws").glob("date=*/*.parquet"))
+    if not files:
+        return pl.DataFrame(schema={"calc_ms": pl.Int64, "avail_ms": pl.Int64, "value": pl.Float64})
+    frames = []
+    for f in files:
+        cols = ["calc_ms", "value"] + (["avail_ms"] if "avail_ms" in pl.read_parquet_schema(f)
+                                       else [])
+        frames.append(pl.read_parquet(f, columns=cols))
+    return pl.concat(frames, how="diagonal_relaxed")
+
+
+def extend_index(t0: int, x: np.ndarray, proxy: pl.DataFrame | None = None
+                 ) -> tuple[int, np.ndarray, list[tuple[int, int]]]:
     """The cached settlement series (rebuilt 1 s prints) ends Dec 6 22:00 UTC. Extend it with
     our own streamed proxy (`brti_proxy_ws`, 0.3 bp sd vs real BRTI, the value the live app
-    trades on): last value at or before each whole second, forward-filled. Returns the gaps
-    longer than MAX_GAP_S so windows overlapping them can be skipped."""
-    files = sorted((ROOT / "data/index/btc-usd/brti_proxy_ws").glob("date=*/*.parquet"))
-    px = (pl.concat([pl.read_parquet(f, columns=["calc_ms", "value"]) for f in files])
-          # Second s gets the last calc at or before s*1000 (ceil): flooring took the value from
-          # up to 0.8 s later, a look-ahead (sim audit, Dec 9).
-          .sort("calc_ms").with_columns((-(-pl.col("calc_ms") // 1000)).alias("s"))
-          .group_by("s").agg(pl.col("value").last()).sort("s"))
+    trades on).
+
+    Audit #27: only VALID proxy values are grouped, so a run of failed (null, NaN) rows is a
+    gap in the seconds, not a value carried forward. A second with no valid value is NaN in the
+    returned array, which the simulator reads as a missing print (the feed goes stale and the
+    window does not quote). Each value is published at the second its row became available
+    (`avail_ms`, else `calc_ms`), so a late wakeup never shows a value early. Returns the
+    gaps longer than MAX_GAP_S so windows overlapping them can be skipped (`gap_overlaps`)."""
+    px = proxy_rows() if proxy is None else proxy
     end = t0 + len(x)
-    px = px.filter(pl.col("s") >= end)
-    if px.is_empty():
+    stamp = (pl.coalesce("avail_ms", "calc_ms") if "avail_ms" in px.columns
+             else pl.col("calc_ms"))
+    ok = (px.filter(pl.col("value").is_not_null() & pl.col("value").is_finite()
+                    & (pl.col("value") > 0))
+          .with_columns(stamp_ms=stamp.cast(pl.Int64))
+          .with_columns(s=-(-pl.col("stamp_ms") // 1000))     # ceil: available by that second
+          .sort("stamp_ms")
+          .group_by("s").agg(pl.col("value").last()).sort("s")
+          .filter(pl.col("s") >= end))
+    if ok.is_empty():
         return t0, x, []
-    s = px["s"].to_numpy()
-    v = px["value"].to_numpy()
-    hi = int(s[-1]) + 1
-    ext = np.full(hi - end, np.nan)
+    s = ok["s"].to_numpy()
+    v = ok["value"].to_numpy()
+    ext = np.full(int(s[-1]) + 1 - end, np.nan)
     ext[s - end] = v
     gaps, last = [], end - 1
     for t in s:
         if t - last > MAX_GAP_S:
             gaps.append((int(last), int(t)))
         last = t
-    # forward fill
-    idx = np.where(~np.isnan(ext), np.arange(ext.size), 0)
-    np.maximum.accumulate(idx, out=idx)
-    ext = ext[idx]
-    if np.isnan(ext[0]):
-        ext[np.isnan(ext)] = x[-1]
     return t0, np.concatenate([x, ext]), gaps
+
+
+def gap_overlaps(ws: int, we: int, gaps: list[tuple[int, int]]) -> bool:
+    """True if a window (its warm-up and its span) touches an index gap."""
+    return any(a < we and b > ws - GAP_MARGIN_S for a, b in gaps)
 
 
 def run_one(day: str, name: str, limit: int | None) -> dict:
@@ -105,7 +128,7 @@ def run_one(day: str, name: str, limit: int | None) -> dict:
         if limit and i >= limit:
             break
         ws_, we_ = int(r["window_start"]), int(r["window_end"])
-        if any(a < we_ and b > ws_ - 600 for a, b in gaps):
+        if gap_overlaps(ws_, we_, gaps):
             skipped_gap += 1
             continue
         slug = str(r["slug"])
@@ -124,12 +147,17 @@ def run_one(day: str, name: str, limit: int | None) -> dict:
             "exits": w.exits_triggered, "exit_fees": w.exit_fees_usd,
             "rt": getattr(a, "round_trip_pnl", None), "lo": getattr(a, "leftover_pnl", None),
             "uptime": w.quote_uptime_s / max(w.window_duration_s, 1e-9),
+            # audit #37: the longest stretch with no book frame inside the window
+            "book_gap_s": float(r["max_book_gap_s"]) if r.get("max_book_gap_s") is not None
+            else None,
         })
     pn = [x["pnl"] for x in rows]
     n = len(pn)
     sd = statistics.pstdev(pn) if n > 1 else 0.0
     return {
-        "day": day, "variant": name, "windows": n, "skipped_gap": skipped_gap, "secs": round(time.time() - t0, 1),
+        "day": day, "variant": name, "windows": n, "skipped_gap": skipped_gap,
+        "skipped_noncausal": len(ds.dropped_noncausal), "secs": round(time.time() - t0, 1),
+        "book_gap_over_60s": sum(1 for x in rows if (x["book_gap_s"] or 0) > 60),
         "total": round(sum(pn), 4), "mean": round(sum(pn) / n, 4) if n else None,
         "se": round(sd / math.sqrt(n), 4) if n else None, "sd": round(sd, 4),
         "worst": round(min(pn), 4) if pn else None,
@@ -163,7 +191,8 @@ def main() -> None:
                 res = {"day": d, "variant": v, "error": repr(e)[:500]}
             fh.write(json.dumps(res) + "\n")
             fh.flush()
-            summ = {k: res.get(k) for k in ("day", "variant", "windows", "skipped_gap", "total", "mean",
+            summ = {k: res.get(k) for k in ("day", "variant", "windows", "skipped_gap", "skipped_noncausal",
+                                            "book_gap_over_60s", "total", "mean",
                                             "se", "worst", "p_lt_minus1", "fills", "exits",
                                             "secs", "error") if k in res}
             print(json.dumps(summ), flush=True)

@@ -55,6 +55,9 @@ class Caps:
                    tuple(g["allowed_slug_prefixes"]), Path(g["kill_file"]))
 
 
+UP_INTENTS = ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_SHORT")   # orders that add to net Up
+
+
 @dataclass
 class Guard:
     caps: Caps
@@ -64,11 +67,15 @@ class Guard:
     cash: float | None = None
     resting_cost: float = 0.0
     open_orders: int = 0
+    unposted: float = 0.0        # debits booked but not yet in `cash` (see `sync`)
     net_up: dict[str, float] = field(default_factory=dict)
     pending: list[float] = field(default_factory=list)
     tripped: str | None = None
     # (slug, intent) -> (price, qty) of each resting reducing order, from the last sync
     resting_legs: dict[tuple[str, str], list[tuple[float, float]]] = field(default_factory=dict)
+    # slug -> (contracts resting that would add to net Up, contracts that would subtract), from
+    # the last sync: the position cap counts them as filled (Codex audit #5, Dec 9)
+    resting_dir: dict[str, list[float]] = field(default_factory=dict)
     # (slug, intent, price, qty) of each pending charge, parallel to `pending`
     _pending_keys: list[tuple] = field(default_factory=list, init=False, repr=False)
 
@@ -81,11 +88,18 @@ class Guard:
         self.anchor_cash = float(cash)
         self.start_cash = float(cash)
 
-    def sync(self, cash: float, open_orders: list[dict], net_up: dict[str, float]) -> None:
-        """Replace state from a reconciliation: balance, open orders, positions."""
+    def sync(self, cash: float, open_orders: list[dict], net_up: dict[str, float],
+             unposted: float = 0.0) -> None:
+        """Replace state from a reconciliation: balance, open orders, positions.
+
+        `open_orders` is the venue's listing plus every order the app still tracks that the
+        listing omits (a new order can be hidden for a few seconds; its reservation must not be
+        released by that, audit #3). `unposted` is the debit booked but not yet in `cash`: the
+        spend is reserved until the balance shows it (audit #4)."""
         if self.start_cash is None:
             self.start_cash = self.anchor_cash if self.anchor_cash is not None else cash
         self.cash = cash
+        self.unposted = max(0.0, float(unposted))
         self.net_up = dict(net_up)
         self.open_orders = len(open_orders)
         self.resting_cost = sum(
@@ -94,6 +108,11 @@ class Guard:
                             self.convention)
             for o in open_orders)
         self.resting_legs = {}
+        self.resting_dir = {}
+        for o in open_orders:
+            qty = float(o.get("leavesQuantity", o.get("quantity", 0)))
+            d = self.resting_dir.setdefault(o.get("marketSlug") or "?", [0.0, 0.0])
+            d[0 if o["intent"] in UP_INTENTS else 1] += qty
         for o in open_orders:
             intent = o["intent"]
             if intent not in REDUCE_INTENTS:
@@ -115,7 +134,7 @@ class Guard:
     def loss_used(self) -> float:
         if self.start_cash is None or self.cash is None:
             raise GuardError("guard has not been synced")
-        return (max(0.0, self.start_cash - self.cash) + self.resting_cost
+        return (max(0.0, self.start_cash - (self.cash - self.unposted)) + self.resting_cost
                 + sum(self.pending))
 
     def killed(self) -> str | None:
@@ -156,10 +175,15 @@ class Guard:
             raise GuardError("open order cap reached")
         intent = req["intent"]
         q = self.net_up.get(slug, 0.0)
-        after = q + (qty if intent in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_SHORT")
-                     else -qty)
-        if abs(after) > self.caps.max_position_contracts:
-            raise GuardError(f"position would reach {after:+g}, cap "
+        up = intent in UP_INTENTS
+        # Count every resting and pending order on the same side as filled (Codex audit #5): the
+        # cap must hold in the worst case, not just against the synced position.
+        rest_up, rest_dn = self.resting_dir.get(slug, [0.0, 0.0])
+        pend_up = sum(k[3] for k in self._pending_keys if k[0] == slug and k[1] in UP_INTENTS)
+        pend_dn = sum(k[3] for k in self._pending_keys if k[0] == slug and k[1] not in UP_INTENTS)
+        after = (q + rest_up + pend_up + qty) if up else (q - rest_dn - pend_dn - qty)
+        if abs(after) > self.caps.max_position_contracts and abs(after) > abs(q):
+            raise GuardError(f"position could reach {after:+g} with resting orders, cap "
                              f"{self.caps.max_position_contracts:g}")
         cost = worst_case_cost(intent, px, qty, self.convention)
         if intent in REDUCE_INTENTS:

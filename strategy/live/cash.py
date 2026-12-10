@@ -87,12 +87,21 @@ def taker_fee_gross(theta: float, qty: float, price: float) -> float:
 
 
 class CashModel:
-    def __init__(self, tol_usd: float, lag_s: float, reserve_resting: bool) -> None:
+    def __init__(self, tol_usd: float, lag_s: float, reserve_resting: bool,
+                 residual_usd: float = 0.25) -> None:
         self.tol_usd, self.lag_s, self.reserve_resting = tol_usd, lag_s, reserve_resting
+        # limit on the accumulated residual. Its own limit, not the per-read tolerance: cent-level
+        # gaps inside the tolerance are routine (fee rounding, rebate uncertainty) and would sum
+        # past 2c within a run; the guard's loss checks use the real balance either way.
+        self.residual_usd = residual_usd
         self.base: float | None = None
         self.reserved0 = 0.0
         self.flows: deque[tuple[float, float]] = deque()
         self.fee_slack = 0.0
+        # the sum of the small differences re-anchored inside the tolerance since the last
+        # anchor or operator resync: drift that never trips the tolerance on its own (audit #12)
+        self.residual = 0.0
+        self.residual_over = False    # the residual is beyond the tolerance: held for review
         self._resync = False
         self.last: CashCheck | None = None
 
@@ -108,6 +117,15 @@ class CashModel:
         net = gross * (1.0 - rebate)
         self.flow(t, -net)
         self.fee_slack += gross - net
+
+    def unposted_debits(self, now: float) -> float:
+        """Debits booked within the lag window that the balance does not show yet, while the
+        balance is pending or unexplained. The guard reserves them until they post (audit #4;
+        Gemini audit #8: an unexplained gap is no reason to lend that cash again). Credits are not
+        counted: a credit the balance has not shown is speculative."""
+        if self.last is None or self.last.status not in ("pending", "unexplained"):
+            return 0.0
+        return max(0.0, -sum(a for t, a in self.flows if now - t <= self.lag_s and a < 0))
 
     def request_resync(self) -> None:
         """Re-anchor on the next balance read (manual reset after an unexplained change)."""
@@ -125,14 +143,21 @@ class CashModel:
               awaiting: Sequence[float] = ()) -> CashCheck:
         if self.base is None or self._resync:
             self._anchor(balance, reserved)
+            self.residual, self.residual_over = 0.0, False
             self.last = CashCheck("explained", 0.0, balance, 0.0)
             return self.last
         exp = self.expected(reserved)
         diff = balance - exp
         tol = self.tol_usd + self.fee_slack
         if abs(diff) <= tol:
+            if abs(diff) > 1e-6:
+                self.residual += diff
             self._anchor(balance, reserved)
             status = "explained"
+            self.residual_over = abs(self.residual) > self.residual_usd
+            if self.residual_over:         # repeated small drifts that were never explained
+                status = "unexplained"
+                diff = self.residual
         else:
             recent = sum(a for t, a in self.flows if now - t <= self.lag_s)
             status = "pending" if recent and abs(diff + recent) <= tol else "unexplained"

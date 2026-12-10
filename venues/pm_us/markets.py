@@ -7,6 +7,7 @@ ASSET_PRICE_MARKET_TYPE_UP_DOWN; asset.symbol and horizon say which one (e.g. "b
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -26,19 +27,44 @@ class Window:
     def seconds_left(self, now: float) -> float:
         return self.end - now
 
+    @property
+    def rules_ok(self) -> bool:
+        """True when the market states every rule quoting depends on: a tick in (0, 0.05], a
+        positive minimum quantity and a fee coefficient."""
+        return (0.0 < self.tick <= 0.05 and self.min_qty > 0
+                and self.fee_coefficient is not None)
+
 
 def _ts(s: str) -> float:
     return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
 
 
+def _rule(m: dict, key: str) -> float | None:
+    """A numeric trading rule from the market, or None when it is missing or not a finite
+    number (audit #33: a missing rule is refused, never defaulted)."""
+    v = m.get(key)
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
 def parse_window(m: dict) -> Window | None:
+    """The Up/Down window a market describes, or None. A missing trading rule reads as 0 (tick,
+    minimum quantity) or None (fee coefficient); `Window.rules_ok` is then False and nothing is
+    quoted or sent on that window (audit #33: refuse, never default)."""
     a = m.get("assetPriceTerms") or {}
     if a.get("marketType") != UP_DOWN or not a.get("windowStart") or not a.get("windowEnd"):
         return None
+    tick = _rule(m, "orderPriceMinTickSize")
+    min_qty = _rule(m, "minimumTradeQty")
+    fee = _rule(m, "feeCoefficient")
     return Window(m["slug"], _ts(a["windowStart"]), _ts(a["windowEnd"]),
-                  float(m.get("orderPriceMinTickSize") or 0.01),
-                  float(m.get("minimumTradeQty") or 0.01),
-                  m.get("feeCoefficient"), m)
+                  tick if tick is not None else 0.0,
+                  min_qty if min_qty is not None else 0.0, fee, m)
 
 
 def updown_windows(markets: list[dict], asset: str, horizon: str) -> list[Window]:

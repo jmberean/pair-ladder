@@ -48,14 +48,19 @@ class LiveBook:
     deep_bids: list[tuple[float, float]] = field(default_factory=list)
     deep_asks: list[tuple[float, float]] = field(default_factory=list)
     deep_as_of: float = 0.0
+    # When depth last changed (set/replace), not when any message arrived: a socket that stays
+    # up but stops sending book updates must age out of the index (Codex audit #21, Dec 9).
+    depth_t: float = 0.0
 
     def reset(self) -> None:
         self.bids.clear()
         self.asks.clear()
         self.synced = False
         self.seq = None
+        self.depth_t = 0.0
 
     def set(self, side: dict[float, float], price: float, qty: float) -> None:
+        self.depth_t = time.time()
         if qty <= 0:
             side.pop(price, None)
         else:
@@ -65,6 +70,7 @@ class LiveBook:
         self.bids = {float(p): float(q) for p, q in bids if float(q) > 0}
         self.asks = {float(p): float(q) for p, q in asks if float(q) > 0}
         self.synced = True
+        self.depth_t = time.time()
 
     def snapshot(self, t: float, keep_within: float) -> ExchangeBook | None:
         """Sorted, screened, trimmed book valid at time t, or None if not usable."""
@@ -77,7 +83,8 @@ class LiveBook:
             wb, wa = min(self.bids), max(self.asks)  # stream's worst prices
             bids += [(p, q) for p, q in self.deep_bids if bb * (1 - keep_within) <= p < wb]
             asks += [(p, q) for p, q in self.deep_asks if wa < p <= ba * (1 + keep_within)]
-        return clean_book(self.exchange, t, bids, asks)
+        # Retrieval time is when depth last changed (5.1 ages it), never later than t.
+        return clean_book(self.exchange, min(t, self.depth_t) if self.depth_t else t, bids, asks)
 
 
 Handler = Callable[[LiveBook, dict], None]

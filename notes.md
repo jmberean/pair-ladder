@@ -6,10 +6,14 @@ date and a pointer to the evidence. When an entry turns out wrong, strike it thr
 say what replaced it. Longer write-ups live in `docs/results/`; the plan's status table
 tracks state, this file tracks knowledge.
 
-## Status (2026-12-09, ~5:00 PM ET)
+## Status (2026-12-10, ~7:00 AM ET)
 
-Live pilots on BTC 5m under the $10 guard, 2-hour runs back to back; the current run is `20261209T235533Z-50290`
-(started 6:55 PM ET, band 0.28-0.44 A/B on odd windows). Posture: band exception, T-90 flatten, lock 1c, close ramp 8c, fast-tick nowcast; A/B
+Overnight (Dec 9 10:56 PM to Dec 10 7:16 AM ET), 4 clean live runs: +$1.06, +$0.01, -$1.18 and about -$0.05, so roughly -$0.16 in all. The live band A/B reached 60 windows per arm: band 0.28-0.44 (arm B) beat the base band in all 5 runs by +4.9c a window (run-block CI +2.2 to +7.4), with B's own mean +2.9c (CI +0.05 to +5.0) and 90% of windows won (`docs/results/band_ab_live_20261210.md`). Decision for you: switch both arms to band B; I kept the A/B running instead of switching on my own, because B's lower bound is only at zero. Codex's review of the Gemini fix found 5 real send-path bugs, now fixed (`aa1765b`); since 6:00 AM ET the venue has listed no crypto 5m windows (unscheduled), so the last run idled.
+
+## Earlier status (2026-12-09, ~5:00 PM ET)
+
+Live pilots on BTC 5m under the $10 guard, 2-hour runs back to back; the current run is `20261210T015556Z-60511`
+(started 8:55 PM ET, band 0.28-0.44 A/B on odd windows, Codex audit fixes in). Posture: band exception, T-90 flatten, lock 1c, close ramp 8c, fast-tick nowcast; A/B
 model_weight 0.25 on odd windows (read at 60 traded windows per arm). With the lock + ramp: 33 of 45 traded
 windows won (73%, was 54%), -$0.49; avg win ~+6c vs avg loss ~-21c, so the open problem is the mean. Recorders up.
 Dec 9 Time & Sales check (fast-feed replay, lock confirm on Dec 9) runs by itself after ~6:30 PM ET.
@@ -161,6 +165,11 @@ times (all fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261210T081456Z-97689` | `aa1765b`; lock + ramp; band A/B on odd windows | 120 | 631 | 135 | 0.101 | - | 55/84 | - | **-$1.18 venue** ($37.56 to $36.38; app -$1.19) | duration, clean: no latched halts, 0 mismatches, 0 stage errors; 24 traded windows, 15 won (62%), mean -5.0c, avg win +6.1c, avg loss -30.0c; arm A -11.0c over 10 windows, B -0.7c over 12 |
+| `20261210T061405Z-94567` | council-reviewed Gemini fix, `aa1765b`; lock + ramp; band A/B on odd windows | 120 | 593 | 184 | 0.090 | - | 57/92 | - | **+$0.01 venue** ($37.54 to $37.56; app -$0.13, the gap is the unscored last window) | duration, clean: no latched halts, 0 mismatches, 0 stage errors, no flatten retries; 24 traded windows, 18 won (75%), mean -0.5c, avg win +5.5c, avg loss -22.2c; arm A lost $0.81 over its first 5 windows; band A/B after 4 runs: A 47 windows -0.5c [-4.4, +2.9] (worst-10% -30.4c), B 49 windows +3.8c [+2.3, +5.2] (worst-10% -6.6c) |
+| `20261210T035649Z-83681` | Codex audit fixes, `025ba1d` (pre Gemini fix); lock + ramp; band A/B on odd windows | 120 | 487 | 156 | 0.071 | - | 57/94 | - | **+$1.06 venue** ($36.48 to $37.54; app +$1.00, ledger +$1.05) | duration, clean, no latched halts, 0 mismatches, 0 stage errors; 24 traded windows scored, **23 won (96%)**, mean +4.2c; avg win +$0.05, one loss -$0.22; last window flattened at the stop, outcome not yet recorded; band A/B after 3 runs: A 36 windows +0.6c (sd 10.5c, worst-10% -24.3c), B 36 windows +4.1c (sd 4.6c, worst-10% -3.8c) |
+| `20261210T015556Z-60511` | Codex audit fixes (both waves); lock + ramp; band A/B on odd windows | 120 | 481 | 102 | 0.086 | - | 62/96 | - | **+$0.16 venue** ($36.32 to $36.48) | duration, clean, no latched halts, 0 mismatches; 24 traded windows, 18 won (75%); avg win +$0.04, avg loss -$0.11; worst window -$0.18 |
+| `20261209T235533Z-50290` | lock + ramp; band 0.28-0.44 A/B on odd windows | 120 | 415 | 121 | - | - | - | - | **+$0.66 venue** ($35.66 to $36.32) | duration, clean, no halts; 23 traded windows, 22 won (96%); avg win +$0.05, avg loss -$0.39 (one loss); arms not read until 60 traded windows each |
 | `20261209T215453Z-39774` | lock + ramp, fast nowcast, model-weight A/B (History tab code) | 120 | 503 | 162 | - | - | - | - | **-$0.15 venue** ($35.81 to $35.66) | duration, clean, no halts; 22 traded windows, 18 won (82%); avg win +$0.07, avg loss -$0.37: the big-loss pattern the band targets |
 | `20261209T214609Z-38779` | same posture | 8 | 50 | 13 | - | - | - | - | +$0.25 venue ($35.56 to $35.81) | STOP by Claude at a flat window boundary (4:54 PM ET) to load the History tab code; 1 window, won; next run `20261209T215453Z-39774` |
 | `20261209T194524Z-31204` | same as 23475 (lock 1c + ramp 8c, fast nowcast, model-weight A/B) | 120 | 724 | 167 | 12% | - | 65/101 | - | **-$0.28 venue** ($35.84 to $35.56; app = venue) | duration, clean, no halts; 23 traded windows, 17 won (74%); avg win +$0.06, avg loss -$0.21 (worst -$0.37); settle markout -0.2c [-1.0, +0.7] |
@@ -189,6 +198,9 @@ times (all fixed).
 
 | Run (paper) | Code | Min | Placed | Fills | Uptime | Quote life p50 | 5 s markout c | Net c/contract | P&L | Note |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261210T023555Z-68350` | Codex audit second wave (#3/#4, #12-#17, #19, #31, #33, partial fills tracked) | 10 | - | 16 | - | - | - | - | -$0.08 paper | smoke: clean, 0 stage errors, 0 mismatches, 0 skipped orders, 0 guard blocks; 1 K3 nowcast pause (normal); flatten on stop found it flat |
+| `20261210T013909Z-59215` | Codex audit fixes + index depth age (#21) | 10 | - | 10 | - | - | - | - | -$0.01 paper | smoke: clean, 0 stage errors, 0 mismatches; 3 K3 nowcast pauses (normal); Crypto.com WS returning 502, index ran without it |
+| `20261210T012852Z-57710` | Codex audit fixes (#1, #2, #5-#11, #17, #18, #20, #30, #38) | 10 | - | 26 | - | - | - | - | -$0.25 paper | smoke after order-path changes: clean, 0 stage errors, 0 mismatches, 0 skipped orders |
 | `20261209T164207Z-18242` | `lock_win_c 1` + `close_ramp_c 8` in `[live]`, fast nowcast main (`a531366`) | 15 | 49 | 10 | 8% | - | -1.0 | +1.3 settle | +$0.09 venue (app +$0.08) | smoke: lock fired (480 s "locked"), 3 windows all traded and flat; 0 stage errors, 0 mismatches, 0 exits; one K3 nowcast trip |
 | `20261209T042929Z-63819` | band exception + `flatten_at_s = 90` in `[live]` (dirty) | 20 | 240 | 66 | 25% | - | -1.3 | -2.2 settle | -$1.55 ledger (venue -$1.48) | flatten check passed: fired once (04:40, short 3 bought back at 0.67 at T-89; Up won, so holding would have lost ~$1 more), no quotes in the zone (204 rows); K14 latched once at $3.04 worst case; K11 latched on a +$0.07 paper fee gap (paper venue doesn't charge the taker fee the app books), released |
 | `20261209T005041Z-18438` | `reduce_outside_band` on arm B (`--ab`, dirty) | 60 | 680 | 88 | 28% | - | -0.4 | +3.1 settle | +$2.14 ledger = venue (app +$2.44) | clean: 0 stage errors, no kill switches, 1 reject; reduce-only quoting fired (173 decision rows); arm A +$1.69 on 6 windows, arm B +$0.75 on 6 (noise at this n); mechanics check passed |
@@ -210,6 +222,8 @@ times (all fixed).
 | `20261207T152043Z-1421` | `f620d03` | 10 | 166 | 20 (19 ct) | 29% | 1.06 s | +2.2 [1.9, 2.6] | +2.9 [1.2, 5.9] | +$0.55 app | 2 windows; paper fills optimistic |
 
 ## Polymarket US venue (seen on the wire)
+
+- 2026-12-10 6:00 AM ET (11:00 UTC): **no crypto 5m Up/Down window listed after 10:55 UTC.** Slug lookups for BTC, ETH, SOL and XRP 5m return 404 (`us-record` logged 304 lookahead misses by 6:46 AM). The open crypto listing has no `updown-5m` market on its first page. The markets socket stalls with no frames for 60 s and reconnects, and the raw hour file is 1.2 MB against 171 MB the hour before. Dec 9 had all 288 windows, so this is not a daily schedule. It is unscheduled, like the Dec 6 22:44 UTC halt. Live run `20261210T101611Z-1409` sat idle without error (calendar: next window not listed).
 
 - **2026-12-09 · The combo taker fee change moved to Dec 11, 1:00 PM ET** (was Dec 10), and the fee page now
   says the 70% API taker rebate covers the new combo term. Combo only; single-market Up/Down fees unchanged.
@@ -340,6 +354,87 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- 2026-12-10 5:15 AM ET: **band A/B readout at 60 windows per arm** (`docs/results/band_ab_live_20261210.md`). Arm B (band 0.28 to 0.44) beat A in all 5 runs: B +2.9c per window [+0.05, +5.0] with 90% won, A -2.0c with 75% won; difference +4.9c, run-block CI [+2.2, +7.4]. B also cuts the tail (worst-10% -15.6c vs -42.5c). Decision: keep the A/B running unchanged and recommend B for both arms to the user. Switching both arms is a live strategy change, and B's own lower bound is only at zero. Overnight live P&L since 10:56 PM ET: +$1.06, +$0.01, -$1.18.
+
+- 2026-12-10 ~1 AM ET: council review of the Gemini fix (codex only; agy out of quota). Codex held it with 8 findings. 5 were real and are fixed in `aa1765b`: any 5xx on a create is now unknown state (a Cloudflare 520 used to count as a plain reject, so a flatten retry could sell twice); an automatic flatten checks for halts after its own reconcile and before every piece (the operator FLATTEN still works under a halt); a reducing quote or exit is checked against the position at send time, so it can't turn into BUY_SHORT on a flat book (the diff's `_q_now` switch had made that reachable); the operator's latest PAUSE or RESUME during a flatten wins. The other 3 err toward a halt and are recorded, not changed (`docs/results/gemini_audit_triage_20261209.md`). Paper smoke `20261210T060211Z-93945` was clean; live `20261210T061405Z-94567` started 1:14 AM ET on this code.
+
+- **2026-12-09 11:30 PM ET · Band B rerun on the fixed sim (lock latch, 1 h block bootstrap;
+  `scratchpad/bench_fixed/run.log`, session 060626725980).** Unchanged: explore +4.6c, confirm diff +3.2c [block
+  +0.5, +6.4], own confirm mean -0.03c, so still no promotion by rule (it stays an A/B arm only). Layered on band B,
+  none fixes the mean: longshot-only opens (win share 52%), add gate 5c (-0.31c), delta cap 3c (trades 11 of 122
+  windows), q_max 3 (a no-op: identical rows), ramp on losing only (-0.47c). Live arm B so far +4.0c a window on 24
+  (sd 5.2c) vs the sim's -0.03c: the sim reads B much worse than live, a gap to calibrate before trusting either.
+  Calibrating arm B needs the Dec 10 trading day's Time & Sales (B-arm live windows all fall on it; ~6:30 PM ET Dec 10).
+  Second bench (`scratchpad/bench_band2`): band edges 0.30-0.44 (-0.08c), 0.32-0.44 (explore FAIL), 0.28-0.42
+  (-0.43c); on band B: ramp 4c (explore FAIL), ramp 12c (-0.31c), lock 2c (-0.16c), flatten at T-120 (explore FAIL),
+  **c0 0.01: confirm diff +3.5c [block +0.5, +6.7], own mean +0.28c**, but win share on both-traded windows 67% vs
+  70% fails the rule. Decision: no new arm; c0 on band B goes to a finer bench (0.0125, 0.015, 0.02).
+  Third bench (`scratchpad/bench_c0`): c0 0.0125/0.015/0.02 on band B fail explore (win share on both-traded
+  windows falls); c0 0.01 + lock 2c fails explore. **Band 0.30-0.44 + c0 0.01 ("C1"): explore PASS +3.2c, confirm
+  diff +4.2c [block +1.6, +7.2], own mean +0.99c, win 68% vs 66% overall but 68% vs 69% on both-traded windows**, so
+  FAIL by 1 point on that one test. Decision (11:50 PM ET): no promotion and the search stops here (~19 variants
+  were tried against the Dec 8-9 confirm days, so the best of them is biased up). **Pre-registered holdout for C1:
+  Dec 10 trading day, once its Time & Sales is out (~6:30 PM ET Dec 10), same rule (own mean > 0, paired diff block
+  lower bound > -1c, win share on both-traded >= base).** If it passes there, it may replace arm B's params as an A/B
+  arm, never all windows.
+- **2026-12-10 12:06 AM ET · Paper smoke of the Gemini-fix code (HEAD `218365d`, run `20261210T044556Z-90274`,
+  20 min): pass.** 0 stage errors, no K9/K11, no Traceback, 19 placed, 8 fills; one 6.8 s watchdog tick in the first
+  7 s (startup seeding) and one K3 nowcast trip that cleared in 4 s. Next live run goes on this code once the
+  council review is read.
+- **2026-12-09 11:40 PM ET · Windows unsettled at the stop are now scored (`10ab0b8`).** The app writes
+  `window_result` only for windows that settle while it runs, so each run's last window (often the one flattened
+  at stop) was missing from win share and mean. `pilot_report.py` now reports "traded windows" with those rebuilt
+  from fill rows and the recorded outcome (`data/us/btc-5m/markets/`), using the app's formula. Check: on the last
+  8 runs, rebuilt P&L equals the app's on every app-scored window (max diff 0.0) and outcomes agree 100%. 5 of 8
+  runs had one such window. Decision: score offline, not in the app (the app must not wait for settlement at stop).
+- **2026-12-09 11:30 PM ET · agy's lead "toxicity_pull halts both sides before the reduce_only filter": true in
+  code, kept by design, no change.** `_decide` returns on the pull before the reduce-only/lock filter, so a locked
+  or out-of-band window loses its reducing quote for that second. But the exit manager still runs (`exit=ext` is
+  passed on that return), the pull lasts only while the 1 s move is above p90, and the reducing side is the one a
+  toxic taker would lift during the move. `toxicity_pull = false` in `config/live_us.toml`, so it is inert live.
+  Revisit only if the pull is turned on.
+- **2026-12-09 · Gemini full audit (24 findings; `docs/results/gemini_audit_triage_20261209.md`).** Checked
+  against code and data first: #7 (stale exchange books in the proxy) refuted on live data (7 of 7 venues in 9,320 of
+  9,331 rows). Real money-path gaps fixed: the T-90/wind-down flatten retried only on "refused" (a send failure or a
+  cancelled remainder left the position to settle; now up to 5 retries 1 s apart, never with an unknown create), and
+  any halt blocked it (K3 nowcast trips 90 times in the last 90 s on Dec 9-10; K3 and K14_WINDOW no longer block);
+  one cash check per read; K11 auto-release refuses past the residual limit; flatten re-reads the touch per piece and
+  stops when a send neither rests nor fills; carried windows out of the summary, breakers and History; roll reconcile
+  backs off 1 s; RESUME during a flatten is kept. Sim now latches the win lock like live. Bench confirm gates on a 1 h
+  block bootstrap (the day-block CI had 1 to 2 days). Alt/1h no longer inherit BTC 5m's flatten, lock, ramp and A/B.
+  Lesson: Agent worktrees start from `main`, not the working branch; three of six agents began 61 commits behind.
+  Merged on the branch (1,257 tests); not live until the council has checked the app diff.
+- **2026-12-09 · Bench of band B, q_max 2, c0 0.015 (`scratchpad/bench_qmax/run.log`).** Band 0.28-0.44 passes
+  explore (+4.6c) and confirm diff (+3.2c, window CI above 0) but its own mean is -0.03c, so no promotion by rule; it
+  stays the live A/B arm. q_max 2 adds nothing; c0 0.015 + close_inside 1 fails explore win share.
+- **2026-12-09 · Sim vs live on the same windows (Dec 9 trading day, 115 windows live traded; `scripts/sim_live_calib_20261209.py`,
+  `reports/sim_live_calib_20261209_base.md`).** Live +1.40c a window, faithful sim (base posture, live cadence, no
+  queue credit) -1.07c; live minus sim +2.5c [-3.0, +7.8], not significant, so the post-audit sim is not shown to be
+  too harsh on the windows live trades (the -3.2c confirm mean is over every window, many live never trades). Per
+  window the sim is a weak predictor (correlation +0.23) and fills fewer (6.1 vs 9.1 a window, mostly in the early
+  runs on older postures; on the current posture's runs 23475/31204 they are close, 4.0/7.3 live vs 5.3/4.7 sim).
+  Queue credit on changes nothing (6.5 fills, -1.16c). Use: sim results are paired-comparison evidence, not P&L
+  forecasts; mean-level claims need live.
+- **2026-12-09 · Codex audit, second wave (agents A and B, reviewed by the lead).** Live app: #3, #4, #12-#17, #19,
+  #31, #33 fixed (`tests/unit/test_audit_live_recon.py`). Biggest real one: the venue reports partly filled live
+  orders as `ORDER_STATE_PARTIALLY_FILLED` (2,195 times in our raw logs) and the old suffix test on "FILLED" treated
+  it as terminal, so partly filled orders were dropped from tracking while their rest still sat on the book. #12 as
+  the agent wrote it (accumulated gaps over the 2c tolerance latch K11) would have halted on routine cent rounding;
+  the lead gave it its own limit, `k11_residual_usd = 0.25`, and kept W2-11's one auto-release. Not fixed: #14
+  price improvement in the ledger (needs per-execution prices), K14 ignoring unposted debits. Sim/bench/recorders:
+  #22-#29, #36, #37 (commit b4e7f76). **The faithful sim is harsher:** base posture confirm (Dec 8+) mean went from
+  -1.5c to -3.2c a window; band 0.28-0.44 is +3.2c paired [+0.8, +5.9] over base on confirm but its own mean is
+  -0.03c, so under the new rule (variant mean > 0) it is no longer promoted. It stays a live A/B, which is the real
+  test. Live (~+0.4c a window over 93 windows) is now better than the sim says: the next instrument check is the
+  sim against live on the same windows. Recorders still run the old code (no `avail_ms`, no SIGTERM flush) until
+  restarted, which needs the user.
+- **2026-12-09 · Codex full audit: 38 findings, 9 fixed tonight, the rest ranked** (`docs/results/codex_audit_triage_20261209.md`).
+  Fixed (tests added, live from the next start): no automatic flatten under a halt (#1); kill file rechecked after the
+  limiter wait (#2); guard position cap counts resting/pending orders (#5); send-time maker fence for the T-90 cutoff,
+  halts, pause/STOP, GTD and wind-down (#6, #7, #9); a 2xx create without an order id is an unknown state (#8); one
+  order-sending process per account via flock (#11); the profit lock latches per window (#30). Lesson: the decision is
+  made at the start of a tick, but awaited cancels and creates can carry it past a state change; check at send time.
+
 - **2026-12-09 · Dec 9 holdout, other reads.** (1) Lock 1c + ramp 8c vs the old posture (fixed index, old fill model):
   win share 56% -> 76% (+36% relative), mean -1.1c [-5.0, +2.7]; lock alone 75%, +0.3c. The win-share goal holds out of
   sample; the ramp's +0.9c on Dec 6 to 8 became -1.4c on Dec 9 (a wash). `reports/consistency_dec9_confirm.txt`.
@@ -405,6 +500,11 @@ times (all fixed).
   status, win-rate / P&L / avg win / avg loss summary, whole-window chart with fills, clickable windows, diagnostics
   folded, and a History tab of past runs (`strategy/live/history.py`, GET /api/history, read in a thread; live from
   the next app start). Halt banners, resets and controls unchanged.
+- **2026-12-09 · Direct consult replaces web-pasted prompts** (`scripts/consult.py`): one or two turns with GPT-6.2
+  Astra (effort max) and Gemini 4 Hydrogen XHigh, read-only on the repo, with the live digest and idea registry
+  prepended; turn 2 has each review the other and revise. Shows in the room viewer (http://127.0.0.1:8790/) as a
+  `brainstorm_room_consult_*` room. Smoke 21:27 ET: both answered correctly in ~30 s; agy returned an empty turn-2
+  answer once (known flake), so each call now retries once.
 - **2026-12-09 · Brainstorm room v3: rooms test their own ideas** (`scripts/room_bench.py`, knob specs on the live
   posture, explore Dec 7 / confirm Dec 8+, pre-registered rule with a materiality bar; risk knobs refused).
   Memory additions now merge automatically (11 rooms' had never been merged) and every room sees a registry of all
@@ -1141,6 +1241,10 @@ times (all fixed).
 
 ## Operations
 
+- **2026-12-09 11:35 PM ET · Live event logs are `data/live_us/live/events_YYYY-MM-DD.jsonl` (UTC date, with dashes).**
+  A monitor on `events_20261210.jsonl` (the overnight goal's spelling) watched a file that never exists, silently.
+  Add `No such file` to every monitor filter so a wrong path speaks up.
+
 **Background recorders (live register; update on every start, stop or crash).** Three run
 detached (parent PID 1, under `caffeinate -ims`), independent of any Claude session. Check:
 `ps -eo pid,lstart,command | grep -E "pl (us-record|stream-brti|record-signals)" | grep .venv`, and
@@ -1149,11 +1253,11 @@ a quiet log is normal). Stop with `kill <pid>` (SIGTERM flushes); ask the user f
 
 | Recorder | PID | Since | Writes | Log | Used by |
 |---|---|---|---|---|---|
-| `pl us-record -v` | 19932 | Dec 8 16:54 UTC (sharded restart) | `data/us/` (raw_ws, prints, books, settled; 4.5 GB) | `data/logs/us_record_20261208T165454Z.log` | census, E2/E3, replays, side inference |
-| `pl stream-brti --nowcast-ms 20 -v` | 73669 | Dec 8 04:29 UTC | `data/index/btc-usd/` (232 MB) | `data/logs/stream_brti_20261208T0429Z.log` | live app vol seeding, K/proxy checks, E5 |
-| `pl record-signals -v` | 73671 | Dec 8 04:29 UTC | `data/signals/` (203 MB) | `data/logs/signals_20261208T0429Z.log` | E7 toxicity, trend studies |
+| `pl us-record -v` | 72466 | Dec 10 03:19 UTC (audit fixes: SIGTERM flush, trade dedupe) | `data/us/` (raw_ws, prints, books, settled; 4.5 GB) | `data/logs/us_record_20261210T0318Z.log` | census, E2/E3, replays, side inference |
+| `pl stream-brti --nowcast-ms 20 -v` | 72433 | Dec 10 03:18 UTC (audit fixes: SIGTERM flush, `avail_ms`) | `data/index/btc-usd/` (232 MB) | `data/logs/stream_brti_20261210T0318Z.log` | live app vol seeding, K/proxy checks, E5 |
+| `pl record-signals -v` | 72441 | Dec 10 03:18 UTC (audit fixes: SIGTERM flush) | `data/signals/` (203 MB) | `data/logs/signals_20261210T0318Z.log` | E7 toxicity, trend studies |
 
-Checked 2026-12-09 13:23 UTC: all three wrote within the last minute (a network blip at 13:22 UTC caused handshake timeouts; they recovered). (The PIDs' `lstart` reads
+Restarted 2026-12-10 03:18 UTC with the user's approval (SIGTERM, 2 to 5 s stops; gap under 1 min); all three wrote within 2 minutes after. Earlier: checked 2026-12-09 13:23 UTC: all three wrote within the last minute (a network blip at 13:22 UTC caused handshake timeouts; they recovered). (The PIDs' `lstart` reads
 Dec 7 23:29 local for the last two, i.e. 04:29 UTC Dec 8.)
 
 - **2026-12-07 · Detached recorders ignore Ctrl-C (SIGINT).** Started with `nohup bash -c ... &`,

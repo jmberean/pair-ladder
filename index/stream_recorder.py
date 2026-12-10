@@ -31,6 +31,7 @@ from index.ws_feeds import (
     snapshot_all,
     specs,
 )
+from recorder.shutdown import install_sigterm_stop
 from recorder.store import Store
 
 
@@ -77,10 +78,14 @@ class StreamRecorder:
 
     def sample(self, t: float) -> None:
         t0 = time.perf_counter()
+        # Audit #27: `t` is the scheduled grid time. After a late wakeup the books are read later
+        # than `t`, so the row also carries when it was computed; replays publish it from then on.
+        avail = time.time()
         snap = snapshot_all(self.books, t, self.keep_within)
         res = self.proxy.compute(snap, t)
         row = {
             "calc_ms": int(round(t * 1000)),
+            "avail_ms": int(round(avail * 1000)),
             "value": res.value, "raw": res.raw, "n_used": len(res.used),
             "used": ",".join(res.used), "excluded": json.dumps(res.excluded, sort_keys=True),
             "cap": res.cap, "spacing": res.spacing, "utilized_depth": res.utilized_depth,
@@ -174,6 +179,9 @@ class StreamRecorder:
 
     async def run(self, duration_s: float | None = None, warmup_s: float = 5.0) -> StreamStats:
         stop = asyncio.Event()
+        # SIGTERM ends the run through the same path as the duration (audit #36): the finally
+        # below flushes what is in memory.
+        remove_sigterm = install_sigterm_stop(stop)
         tasks = [asyncio.create_task(run_feed(s, self.books[s.name], self.ua, stop))
                  for s in self.specs]
         tasks += [asyncio.create_task(run_deep_supplement(self.books[n], url, parse,
@@ -187,7 +195,8 @@ class StreamRecorder:
             step = self.sample_ms  # integer ms: adding a float 0.2 s drifts off the grid
             next_ms = (int(time.time() * 1000) // step + 1) * step
             last_flush = time.time()
-            while duration_s is None or time.time() - start < duration_s:
+            while (not stop.is_set()
+                   and (duration_s is None or time.time() - start < duration_s)):
                 await asyncio.sleep(max(0.0, next_ms / 1000 - time.time()))
                 self.sample(next_ms / 1000)
                 self.stats.ticks += 1
@@ -204,6 +213,7 @@ class StreamRecorder:
                 self.stats.compute_ms_p50 = round(c[len(c) // 2], 3)
                 self.stats.compute_ms_p95 = round(c[int(len(c) * 0.95)], 3)
         finally:
+            remove_sigterm()
             stop.set()
             for t in tasks:
                 t.cancel()

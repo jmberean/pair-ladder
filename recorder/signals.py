@@ -39,6 +39,7 @@ import httpx
 import polars as pl
 from websockets.asyncio.client import connect
 
+from recorder.shutdown import install_sigterm_stop
 from recorder.store import Store
 from recorder.us_stream import iso_ns, num
 
@@ -267,13 +268,18 @@ class SignalRecorder:
 
     async def run(self, duration_s: float | None = None) -> dict:
         t0 = time.time()
+        # SIGTERM stops the run through the same path as the duration (audit #36): the finally
+        # flushes the rows in memory, even if a feed task failed.
+        stop = asyncio.Event()
+        remove_sigterm = install_sigterm_stop(stop)
         tasks = [asyncio.create_task(self.coinbase())]
         if self.p.kalshi_enabled:
             tasks.append(asyncio.create_task(self.kalshi()))
         last_raw = last_tab = t0
         try:
-            while duration_s is None or time.time() - t0 < duration_s:
-                await asyncio.sleep(0.5)
+            while not stop.is_set() and (duration_s is None or time.time() - t0 < duration_s):
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=0.5)
                 now = time.time()
                 if now - last_raw >= self.p.raw_flush_s:
                     self.flush_raw()
@@ -282,10 +288,14 @@ class SignalRecorder:
                     self.flush_tables()
                     last_tab = now
         finally:
+            remove_sigterm()
             for t in tasks:
                 t.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
+            for t in tasks:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
                     await t
-            self.flush_raw()
-            self.flush_tables()
+            try:
+                self.flush_raw()
+            finally:
+                self.flush_tables()
         return {"seconds": round(time.time() - t0, 1), **asdict(self.stats)}

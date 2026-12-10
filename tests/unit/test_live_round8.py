@@ -205,7 +205,7 @@ def _long_one(clock, venue, books, app):
 def _spy_flatten(app):
     calls = []
 
-    async def spy(w, why):
+    async def spy(w, why, **kw):
         calls.append(why)
         return {"ok": False}
     app._flatten = spy

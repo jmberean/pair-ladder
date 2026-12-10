@@ -20,6 +20,7 @@ quote that the venue expires by itself if we stop refreshing it (plan 7.7).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from venues.pm_us.venue_checks import GTD, good_till_iso
@@ -63,9 +64,16 @@ def up_price(intent: str, venue_px: float, convention: str) -> float:
     return venue_price(intent, venue_px, convention)  # the map is its own inverse
 
 
+def price_text(px: float, tick: float = 0.01) -> str:
+    """The wire price with the precision of the market's tick: two decimals for a cent tick,
+    three for 0.001 (audit #33: a sub-cent price was rounded to the cent on the wire)."""
+    decimals = max(2, round(-math.log10(tick)))
+    return f"{px:.{decimals}f}"
+
+
 def order_request(q: Quote, net_up: float, convention: str, *, post_only: bool = True,
                   tif: str = "TIME_IN_FORCE_GOOD_TILL_CANCEL",
-                  good_till: float | None = None) -> dict:
+                  good_till: float | None = None, tick: float = 0.01) -> dict:
     if not 0.01 <= q.price_up <= 0.99:
         raise ValueError(f"price {q.price_up} outside 0.01..0.99")
     intent = intent_for(q.side, net_up)
@@ -79,7 +87,7 @@ def order_request(q: Quote, net_up: float, convention: str, *, post_only: bool =
         "marketSlug": q.slug,
         "intent": intent,
         "type": "ORDER_TYPE_LIMIT",
-        "price": {"value": f"{px:.2f}", "currency": "USD"},
+        "price": {"value": price_text(px, tick), "currency": "USD"},
         "quantity": qty,
         "tif": GTD if good_till is not None else tif,
         "participateDontInitiate": post_only,

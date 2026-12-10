@@ -270,6 +270,88 @@ def _ci(d: dict, nd: int = 3) -> str:
     return f"{d['value']:.{nd}f}{ci} (n={d.get('n_clusters')} windows)"
 
 
+# ---- traded windows (incl. those unsettled at shutdown) -----------------------------------
+def outcome_of(window_start: float, product_dirs: list[Path] | None = None) -> bool | None:
+    """Up won? for the window starting at `window_start`, from the US recorder's settled record
+    (data/us/<product>/markets/date=D/<start>.parquet). None if not recorded or not resolved."""
+    from datetime import UTC, datetime
+
+    import polars as pl
+
+    ws = int(window_start)
+    day = datetime.fromtimestamp(ws, UTC).strftime("%Y-%m-%d")
+    for d in product_dirs or [ROOT / "data" / "us" / "btc-5m" / "markets"]:
+        f = d / f"date={day}" / f"{ws}.parquet"
+        if not f.exists():
+            continue
+        try:
+            df = pl.read_parquet(f, columns=["up_won", "status"])
+        except Exception:
+            continue
+        for row in df.iter_rows(named=True):
+            if row["up_won"] is not None and "RESOLVED" in str(row["status"] or ""):
+                return bool(row["up_won"])
+    return None
+
+
+def window_pnl(fills: list[dict], up_won: bool, taker_rebate: float) -> float:
+    """The app's window_result P&L (strategy/live/app.py `_settlements`), from fill rows:
+    sum of qty * (up - price) for a bid and qty * (price - up) for an ask, less the taker fee
+    net of the rebate on exits. Ghost fills count, as in the app."""
+    up = 1.0 if up_won else 0.0
+    pnl = 0.0
+    for f in fills:
+        pnl += f["qty"] * ((up - f["price"]) if f["side"] == "bid" else (f["price"] - up))
+        if f.get("exit"):
+            pnl -= float(f.get("fee_gross_est") or 0.0) * (1.0 - taker_rebate)
+    return pnl
+
+
+def traded_windows(run: dict, outcome=outcome_of) -> dict:
+    """Every window with a fill in this run, scored. The app's `window_result` where it wrote one;
+    otherwise (the window was still unsettled when the run stopped) the same P&L rebuilt from the
+    fill rows and the recorded outcome. Carried windows (a position from an earlier run) stay out,
+    as in the app. Win share and means are over windows scored either way."""
+    res = {r["slug"]: r for r in _ev(run, "window_result")}
+    by_slug: dict[str, list[dict]] = defaultdict(list)
+    for r in run["streams"]["fills"]:
+        if r.get("kind") == "fill" and r.get("slug"):
+            by_slug[r["slug"]].append(r)
+    rebate = float(run["params"].get("taker_rebate", 0.0) or 0.0)
+    rows = []
+    for slug in sorted(set(by_slug) | set(res)):
+        r = res.get(slug)
+        if r is not None:
+            if r.get("carried"):
+                continue
+            rows.append({"slug": slug, "pnl": float(r["pnl"]), "source": "app"})
+            continue
+        fl = by_slug[slug]
+        ws = next((f.get("window_start") for f in fl if f.get("window_start")), None)
+        up = outcome(ws) if ws is not None else None
+        if up is None:
+            rows.append({"slug": slug, "pnl": None, "source": "unscored"})
+        else:
+            rows.append({"slug": slug, "pnl": round(window_pnl(fl, up, rebate), 4),
+                         "source": "offline"})
+    scored = [x["pnl"] for x in rows if x["pnl"] is not None]
+    wins = [x for x in scored if x > 1e-9]
+    losses = [x for x in scored if x < -1e-9]
+    n = len(scored)
+    return {
+        "rows": rows,
+        "n": n,
+        "n_app": sum(x["source"] == "app" for x in rows),
+        "n_offline": sum(x["source"] == "offline" for x in rows),
+        "n_unscored": sum(x["source"] == "unscored" for x in rows),
+        "win_share": None if not n else round(len(wins) / n, 4),
+        "mean_c": None if not n else round(100 * sum(scored) / n, 3),
+        "total_usd": round(sum(scored), 4),
+        "avg_win_c": None if not wins else round(100 * sum(wins) / len(wins), 3),
+        "avg_loss_c": None if not losses else round(100 * sum(losses) / len(losses), 3),
+    }
+
+
 def build(run: dict) -> dict:
     p = run["params"]
     man = run["manifest"]
@@ -642,6 +724,7 @@ def build(run: dict) -> dict:
         "unknown_state": _ev(run, "unknown_state"),
         "gates": gates,
         "windows": len(wins),
+        "traded": traded_windows(run),
         "fills_n": len(fills),
         "features": {"fills": len(fills), "shadow": len(shd)},
     }
@@ -1044,6 +1127,14 @@ def render(r: dict) -> str:
         f"markout or per-contract KPI): {g['n']} fills, {g['contracts']} contracts, {g['windows']} "
         f"windows; P&L inside the app's window net {g['pnl_in_app_net_usd']} USD"
     )
+    tw = r.get("traded") or {}
+    if tw:
+        w(
+            f"traded windows {tw['n']} scored (app {tw['n_app']}, rebuilt after the stop "
+            f"{tw['n_offline']}, unscored {tw['n_unscored']})  win share {_f(tw['win_share'])}  "
+            f"mean {_f(tw['mean_c'])} c/window  total {tw['total_usd']} USD  "
+            f"avg win {_f(tw['avg_win_c'])} c  avg loss {_f(tw['avg_loss_c'])} c"
+        )
     w(
         f"windows settled {r['windows']}  queue at quote (p50) {_f(r['queue']['at_quote_p50'])}  "
         f"at fill (p50) {_f(r['queue']['at_fill_p50'])}  time to fill p50 {_f(r['queue']['time_to_fill_s_p50'])} s  "
