@@ -2810,3 +2810,37 @@ def test_reduce_only_sizes_the_close_to_a_partial_position(tmp_path, monkeypatch
     app._locked.add(SLUG)                                  # a latched lock: same rule
     d = app._decide(w, clock[0])
     assert d.reduce_only and all(x.side == "ask" and x.qty <= 0.30 + 1e-9 for x in d.wants)
+
+
+def test_a_failed_reconcile_holds_quotes_until_one_succeeds(tmp_path, monkeypatch):
+    """Codex audit #18: the hold lasted one tick because the read timestamps had advanced."""
+    clock = [T0 + 100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    venue, books, app = make_app(tmp_path, clock)
+    app.feed.level = K * (1 + 7e-4)
+    frame(books, clock)
+    run(app, clock)
+    real = app._reconcile
+
+    async def broken(*a, **k):
+        # Codex's case: positions were read (timestamps advance), then the balance read fails.
+        app._last_reconcile = app._last_pos_reconcile = clock[0]
+        raise RuntimeError("balance read timed out")
+    app._reconcile = broken
+    app._last_reconcile = app._last_pos_reconcile = float("-inf")     # due now
+    clock[0] += 1.2
+    frame(books, clock)
+    run(app, clock)                                   # the failing read
+    assert "reconcile failed" in (app.decision.reason or ""), app.decision.reason
+    app._reconcile = broken
+    for _ in range(2):                                # before any read is due again: still held
+        clock[0] += 0.1
+        app._force_reconcile = False
+        frame(books, clock)
+        run(app, clock)
+        assert "reconcile failed" in (app.decision.reason or ""), app.decision.reason
+    app._reconcile = real
+    clock[0] += 1.2
+    frame(books, clock)
+    run(app, clock)
+    assert "reconcile failed" not in (app.decision.reason or "")

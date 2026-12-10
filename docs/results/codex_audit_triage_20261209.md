@@ -17,6 +17,7 @@ Each critical finding was checked against the code before fixing. Status as of 8
 | 11 | Two order-sending processes would each have a $10 guard | flock on `data/live_us/live/.account.lock` in `us-live`, `us-maker`, `us-probe`; cross-process test. |
 | 30 | Profit lock could reopen after a cancel-race fill | Lock latches per window; holding after it, only the reducing side quotes. |
 | 10, 32 | Reduce-only gates could keep or post a quote larger than the position (crossing flat); a fractional position got no reducing maker in wind-down | Reduce-only decisions (band exception, wind-down, latched lock) size the closing quote to |q| and cancel any resting quote larger than the position. Test. |
+| 18 | A failed reconcile held quotes for one tick (timestamps had advanced) | The hold persists until a complete reconcile succeeds, with a forced retry. Test reproduces the one-tick release on the old code. |
 | 35 | A dashboard render error could leave halt banners stale | Halt banners and resets render first, each panel isolated; a halt outranks pause in the status pill. Live now (page read per load). |
 
 ## Open, in priority order (next)
@@ -27,7 +28,6 @@ Live money/safety:
 - #15: stale open-order snapshot can be read as a bust. Require explicit bust evidence.
 - #13, #14: execution economics on early / late private frames and ledger corrections for price improvement and partial commissions (cash model is right; ledger and session P&L can be off by cents).
 - #17: a refused flatten uses its one attempt; retry reversible refusals within the window; surface over-cap positions.
-- #18: a failed reconcile holds quotes for one tick only. Keep the hold until a full successful pass.
 - #20: K14 window-loss check doesn't include the proposed order. Shared pre-trade window-loss calc.
 - #12: K11 can absorb small unexplained changes (8c auto-anchor; sub-2c drift). Accumulate unexplained residuals.
 - #19: restart with a carried position can book fictitious session profit. Import a starting basis.

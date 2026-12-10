@@ -362,6 +362,7 @@ class LiveApp:
         self.flatten_result: dict | None = None
         self._last_reconcile = -math.inf
         self._last_pos_reconcile = -math.inf
+        self._recon_failed = False      # the last reconcile failed: hold until one succeeds
         self._last_balance = -math.inf
         self._last_place_t: dict[tuple[str, str], float] = {}
         self._last_hist = 0.0
@@ -2761,7 +2762,11 @@ class LiveApp:
             if self.private is not None and not self.private.live
             else self.p.reconcile_orders_s
         )
-        recon_ok = True
+        # A failed reconcile holds quotes until a complete one succeeds, not for one tick (Codex
+        # audit #18): its timestamps had already advanced, so the next tick wouldn't retry.
+        recon_ok = not self._recon_failed
+        if self._recon_failed:
+            self._force_reconcile = True
         # Nothing tracked and nothing sent since the last read: the periodic open-order read finds
         # nothing new, so it is a backstop for orphans only (kill switch 9). 61% of the listing
         # reads in Dec 8 run 85164 came back empty (W4-3, 2026-12-08).
@@ -2785,6 +2790,7 @@ class LiveApp:
                 "reconcile", self._reconcile, w, now,
                 deadline=self.p.reconcile_deadline_s,
             )
+        self._recon_failed = not recon_ok
         await self._stage("index_lookup", self._k, w, now, deadline=self.p.read_deadline_s)
         self._research(self._markouts, now)
         await self._stage("settlements", self._settlements, now, deadline=self.p.read_deadline_s)
