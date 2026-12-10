@@ -2352,6 +2352,19 @@ class LiveApp:
         adds = abs(q) < 1e-9 or (want.side == "bid") == (q > 0)
         if adds and (self.wind_down or w.slug in self._locked):
             return "winding down" if self.wind_down else "window locked"
+        if adds:
+            # The window's worst-case loss counting this order too (Codex audit #20): K14 sees the
+            # window only between ticks, so an order sent now could take it past l_w_usd.
+            intent = intent_for(want.side, q)
+            try:
+                cost = worst_case_cost(intent, venue_price(intent, want.price, self.conv),
+                                       want.qty, self.conv)
+            except Exception:   # e.g. a short under an unverified convention: order_request
+                return None     # refuses it with its own message
+            used = self.window_loss(w.slug)
+            if used + cost > self.p.l_w_usd + 1e-9:
+                return (f"window loss limit: {used:.2f} used + {cost:.2f} this order > "
+                        f"{self.p.l_w_usd:g}")
         return None
 
     async def _place(self, w: Window, want: Want, p_fair: float, exit: bool = False) -> None:

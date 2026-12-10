@@ -2861,3 +2861,23 @@ def test_a_refused_timed_flatten_retries_and_an_operator_pause_survives_it(tmp_p
     app._flatten_started_t = clock[0]
     app._operator_pause_t = clock[0] + 0.2                   # pressed while it was awaited
     assert app.manual_pause_set_during_flatten()
+
+
+def test_maker_fence_counts_the_order_itself_against_the_window_loss_limit(tmp_path, monkeypatch):
+    """Codex audit #20: $2.70 of window loss plus a 75c bid would pass K14's last look."""
+    clock, books, app = _decide_env(tmp_path, monkeypatch, model_weight=0.0,
+                                    delta_latency_frac=1e6, min_abs_moneyness=0.0,
+                                    max_abs_moneyness=0.5, band_hysteresis=0.0,
+                                    reduce_outside_band=False, flatten_at_s=0.0)
+    from strategy.live.quoter import Want
+    w = app.window
+    app.p = replace(app.p, l_w_usd=3.0)
+    app.q[SLUG] = 0.0
+    app.window_fills[SLUG] = [Fill(t=clock[0], slug=SLUG, side="bid", price=0.5, qty=1.0,
+                                   mid=None, cash=-2.70)]
+    used = app.window_loss(SLUG)                         # 2.70 plus anything already resting
+    assert 2.70 <= used < 3.0
+    why = app._maker_fence(w, Want("bid", 0.75, 1.0), 0.0)
+    assert why and why.startswith("window loss limit")
+    room = round(3.0 - used - 0.01, 2)
+    assert app._maker_fence(w, Want("bid", room, 1.0), 0.0) is None     # what still fits

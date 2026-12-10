@@ -19,6 +19,7 @@ Each critical finding was checked against the code before fixing. Status as of 8
 | 10, 32 | Reduce-only gates could keep or post a quote larger than the position (crossing flat); a fractional position got no reducing maker in wind-down | Reduce-only decisions (band exception, wind-down, latched lock) size the closing quote to |q| and cancel any resting quote larger than the position. Test. |
 | 17 | A refused automatic flatten used its one attempt | Refusals (they send nothing) retry, spaced 1 s. Over-cap positions still refused by the guard (open). |
 | 7 (pause) | PAUSE pressed during an awaited flatten was overwritten when the old pause state was restored | The operator's PAUSE time is recorded and survives the restore. |
+| 20 | K14 window-loss check didn't include the order about to be sent | The send-time fence adds the order's worst-case cost to the window's and refuses above `l_w_usd`. Test. |
 | 18 | A failed reconcile held quotes for one tick (timestamps had advanced) | The hold persists until a complete reconcile succeeds, with a forced retry. Test reproduces the one-tick release on the old code. |
 | 35 | A dashboard render error could leave halt banners stale | Halt banners and resets render first, each panel isolated; a halt outranks pause in the status pill. Live now (page read per load). |
 
@@ -30,7 +31,6 @@ Live money/safety:
 - #15: stale open-order snapshot can be read as a bust. Require explicit bust evidence.
 - #13, #14: execution economics on early / late private frames and ledger corrections for price improvement and partial commissions (cash model is right; ledger and session P&L can be off by cents).
 - #17 (rest): a confirmed position above the max order size is offered as one over-cap order and refused; split or surface it.
-- #20: K14 window-loss check doesn't include the proposed order. Shared pre-trade window-loss calc.
 - #12: K11 can absorb small unexplained changes (8c auto-anchor; sub-2c drift). Accumulate unexplained residuals.
 - #19: restart with a carried position can book fictitious session profit. Import a starting basis.
 - #31: flatten-on-stop cancels its exit at once (no grace for a resting remainder).
