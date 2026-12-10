@@ -43,9 +43,9 @@ def test_flatten_retries_after_the_first_send_raised(tmp_path, monkeypatch):
     runs = []
     real_flatten = app._flatten
 
-    async def counting(w, why):
+    async def counting(w, why, **kw):
         runs.append(clock[0])
-        return await real_flatten(w, why)
+        return await real_flatten(w, why, **kw)
     app._flatten = counting
     n = len(venue.created)
     _tick(app, books, clock, 0.0)
@@ -87,9 +87,9 @@ def test_flatten_retries_are_bounded(tmp_path, monkeypatch):
     runs = []
     real_flatten = app._flatten
 
-    async def counting(w, why):
+    async def counting(w, why, **kw):
         runs.append(clock[0])
-        return await real_flatten(w, why)
+        return await real_flatten(w, why, **kw)
     app._flatten = counting
     for _ in range(12):
         _tick(app, books, clock, 1.1)
@@ -302,7 +302,7 @@ def test_resume_pressed_during_a_timed_flatten_is_not_overwritten(tmp_path, monk
     app.manual_pause = True
     clock[0] = app.window.end - 89.0
 
-    async def fake_flatten(w, why):
+    async def fake_flatten(w, why, **kw):
         app._flatten_started_t = clock[0]
         app.manual_pause = True
         app.manual_pause = False                      # what the dashboard's RESUME does
@@ -314,3 +314,65 @@ def test_resume_pressed_during_a_timed_flatten_is_not_overwritten(tmp_path, monk
     run(app, clock)
     assert app.window.slug in app._wd_flattened
     assert app.manual_pause is False
+
+
+# ---- council review of the Gemini fix (Dec 10) -------------------------------------------------
+def test_automatic_flatten_refuses_under_a_cash_halt_but_the_operator_flatten_does_not(
+        tmp_path, monkeypatch):
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    app.switches.update(K11, clock[0], True, "test")
+    n = len(venue.created)
+    res = asyncio.run(app._flatten(app.window, "auto", auto=True))
+    assert res.get("refused", "").startswith("halt: k11") and not _takers(venue, n)
+    res = asyncio.run(app._flatten(app.window, "operator"))
+    assert len(_takers(venue, n)) == 1
+
+
+def test_flatten_stops_when_k9_latches_between_pieces(tmp_path, monkeypatch):
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    venue.pos = app.q[SLUG] = 3.0
+    app.g.caps = replace(app.g.caps, max_order_contracts=1.0)
+    venue.bid = 0.70                                       # exits rest, so more pieces are due
+    real = app._reconcile
+    n = len(venue.created)
+
+    async def recon(*a, **k):
+        await real(*a, **k)
+        if _takers(venue, n):
+            app.recon_mismatch = "test"
+    app._reconcile = recon
+    res = asyncio.run(app._flatten(app.window, "test"))
+    assert len(_takers(venue, n)) == 1
+    assert "K9" in res.get("partial", "")
+
+
+def test_a_reducing_ask_on_a_flat_position_is_not_sent(tmp_path, monkeypatch):
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch, conv="yes")   # shorts allowed
+    from strategy.live.quoter import Want
+    monkeypatch.setattr(app, "_q_now", lambda slug: 0.0)  # a fill booked since the decision
+    n = len(venue.created)
+    asyncio.run(app._place(app.window, Want("ask", 0.80, 1.0), 0.75, reduce_only=True))
+    asyncio.run(app._place(app.window, Want("ask", 0.74, 1.0), 0.75, exit=True))
+    assert len(venue.created) == n
+
+
+def test_a_reducing_order_is_sized_to_the_position_at_send_time(tmp_path, monkeypatch, conv="yes"):
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch, conv="yes")
+    from strategy.live.quoter import Want
+    app.orders.clear()
+    n = len(venue.created)
+    asyncio.run(app._place(app.window, Want("ask", 0.74, 3.0), 0.75, exit=True))
+    assert [r["quantity"] for r in venue.created[n:]] == [1.0]
+
+
+@pytest.mark.parametrize("presses, paused", [(("pause", "resume"), False),
+                                             (("resume", "pause"), True), ((), False)])
+def test_the_operator_s_latest_press_during_a_flatten_wins(tmp_path, monkeypatch, presses,
+                                                          paused):
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    app._flatten_started_t = clock[0]
+    for i, p in enumerate(presses):
+        setattr(app, f"_operator_{p}_t", clock[0] + 0.1 * (i + 1))
+    app.manual_pause = True
+    app._restore_pause_after_flatten(SLUG, False)
+    assert app.manual_pause is paused

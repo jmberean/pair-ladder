@@ -239,6 +239,8 @@ class Dashboard:
         elif path == "/api/pause":
             a.manual_pause = True
             a._operator_pause_t = time.time()   # kept across an automatic flatten (audit #7)
+            # a retried automatic flatten must not restore a pause state from before this press
+            getattr(a, "_flatten_was_paused", {}).clear()
             a.log("operator", action="pause")
         elif path == "/api/resume":
             # RESUME clears a wind-down too: the page's Resume button serves both (2026-12-08).
@@ -248,6 +250,7 @@ class Dashboard:
             a.manual_pause = False
             a.wind_down = False
             a._operator_resume_t = time.time()
+            getattr(a, "_flatten_was_paused", {}).clear()
             a.log("operator", action="resume", wind_down_cancelled=cancelled_wind_down)
         elif path == "/api/wind-down":
             a.wind_down = True

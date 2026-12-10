@@ -26,3 +26,19 @@ Source: `gemini_resp.md` (24 findings). Each was checked against the code or dat
 | 24 | Confirmed | ruff lints `.agents/` | Agent E |
 
 The money-path fixes (A) get a lead review and a council check once codex and agy have quota again, and do not go live before then.
+
+
+## Council review of the fix (Dec 10, ~1 AM ET; codex only, agy out of quota)
+
+Codex held the diff with 8 findings, each checked against the code.
+
+1. A create answered with an ambiguous 5xx outside {408, 500, 502-504} (e.g. a Cloudflare 520) was an `ApiError`, so a flatten retry could sell twice. **Fixed:** any 5xx on a create or modify is `OrderStateUnknown` (`venues/pm_us/client.py`), so the run stops and reconciles.
+2. The automatic-flatten halt check was read before the flatten's own reconcile. **Fixed:** `_flatten(auto=True)` refuses under any blocking halt after its reconcile and re-reads it before every later piece. The operator FLATTEN still works under a halt, by design (Dec 7). Stale feeds and the product rule pause are not checked, on purpose: the flatten takes the touch and uses no fair value, and `_place` checks `rules_ok`.
+3. The cash points (late-found payout, base moved before the residual refusal, over-reservation while unexplained) all err toward a latched K11 or a blocked order, never a send. Recorded, not changed.
+4. K9 latching between pieces: **fixed** (checked after each between-piece reconcile). A zero-fill terminal ack cannot burn pieces: the order stays in `orders` until a reconcile drops it, so `remaining` shrinks.
+5. Carried windows are kept out of the breakers on purpose. Offline scoring of carried windows the app never closed is a reporting gap. Recorded.
+6. The roll backoff adds no send path. Recorded.
+7. A reducing quote could go out as BUY_SHORT when a fill since the decision left the position flat (the diff's switch to `_q_now` made this reachable). **Fixed:** `_place(reduce_only=..., exit=...)` checks that the order still reduces at send time, caps it at |q| and checks `min_qty`.
+8. PAUSE then RESUME during one flatten ended paused. **Fixed:** the operator's latest press wins (`_restore_pause_after_flatten`). A press between retries clears the cached pause state.
+
+Tests: `tests/unit/test_gemini_audit_app.py` (council section) and `tests/unit/test_us_client_guard.py`. 1270 unit and fault tests pass.

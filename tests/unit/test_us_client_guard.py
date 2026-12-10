@@ -168,3 +168,16 @@ def test_websockets_loggers_are_held_at_warning_on_import():
     import venues.pm_us.client  # noqa: F401  (the import sets the level)
 
     assert logging.getLogger("websockets").level == logging.WARNING
+
+
+async def test_create_answered_a_cloudflare_520_is_unknown_state_and_sent_once():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(520, text="origin error")
+
+    async with make(handler) as c:
+        with pytest.raises(OrderStateUnknown):
+            await c.create(order())
+    assert len(calls) == 1

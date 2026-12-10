@@ -309,7 +309,9 @@ class UsClient:
                     # already be placed (audit W6-7): reconcile before acting again
                     raise OrderStateUnknown(f"{method} {path}: HTTP {r.status_code}, not a success")
                 if r.status_code not in RETRY_STATUS or not retry:
-                    if not retry and r.status_code in UNKNOWN_STATUS:
+                    # any 5xx on a create or modify (a Cloudflare 520 too) may have placed it
+                    # (council review, Dec 10): reconcile before acting again
+                    if not retry and (r.status_code in UNKNOWN_STATUS or r.status_code >= 500):
                         raise OrderStateUnknown(f"{method} {path}: HTTP {r.status_code}")
                     raise ApiError(r.status_code, self._text(r), path)
                 last = ApiError(r.status_code, self._text(r), path)

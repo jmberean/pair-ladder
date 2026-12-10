@@ -2427,14 +2427,15 @@ class LiveApp:
             # W4-6 (2026-12-08): both creates go out together. Each passes the guard before its
             # first await, so the guard sees them one at a time. Both finish (and are tracked)
             # before an error from either is raised.
-            res = await asyncio.gather(*(self._place(w, x, d.fair.p) for x in to_place),
+            res = await asyncio.gather(*(self._place(w, x, d.fair.p, reduce_only=d.reduce_only)
+                                         for x in to_place),
                                        return_exceptions=True)
             for r in res:
                 if isinstance(r, BaseException):
                     raise r
             return
         for want in to_place:
-            await self._place(w, want, d.fair.p)
+            await self._place(w, want, d.fair.p, reduce_only=d.reduce_only)
 
     async def _wait_next(self) -> None:
         """Wait for the next tick. With `tick_floor_ms` (W4-2, 2026-12-08) a venue book frame
@@ -2489,7 +2490,8 @@ class LiveApp:
                         f"{self.p.l_w_usd:g}")
         return None
 
-    async def _place(self, w: Window, want: Want, p_fair: float, exit: bool = False) -> None:
+    async def _place(self, w: Window, want: Want, p_fair: float, exit: bool = False,
+                     reduce_only: bool = False) -> None:
         if not w.rules_ok:                    # audit #33: the wire price needs the stated tick
             self.log("order_skipped", side=want.side, price=want.price,
                      why="market rules incomplete")
@@ -2499,6 +2501,19 @@ class LiveApp:
                      why="a create's outcome is unknown: reconcile first")
             return
         q = self._q_now(w.slug)   # Gemini audit #23: with fills not yet booked
+        if exit or reduce_only:
+            # A reducing order is re-sized against the position now (council review of the Gemini
+            # fix, Dec 10): a fill booked since the decision can leave it nothing to reduce, and
+            # an ask on a flat book would go out as BUY_SHORT and open a position.
+            reduces = q > 1e-9 if want.side == "ask" else q < -1e-9
+            qty = min(want.qty, abs(q))
+            if not reduces or qty < w.min_qty - 1e-9:
+                self.log("order_skipped", side=want.side, price=want.price, exit=exit,
+                         why=f"reducing order has nothing to reduce (q {q:g})" if not reduces
+                         else f"reducing order below the minimum trade quantity {w.min_qty:g}")
+                return
+            if qty < want.qty - 1e-9:
+                want = replace(want, qty=qty)
         now = time.time()
         # The maker cutoff is checked again at send time: the decision's clock is from the start
         # of the tick, and awaited reconciles and cancels can carry it past the cutoff (council
@@ -2733,13 +2748,37 @@ class LiveApp:
                  or (self.flatten_result or {}).get("result"))
         self._wd_flattened.discard(slug)
 
+    def _auto_flatten_halts(self) -> list[str]:
+        """Halts an automatic flatten waits on (Codex audit #1, Gemini audit #2): all but "next
+        window not listed", K3 and K14_WINDOW. Read again before every piece (council review of
+        the Gemini fix, Dec 10): the flatten's own reconcile can latch K9 or K11."""
+        return [h for h in self.switches.halt_reasons()
+                if not h.startswith("calendar_next_window")
+                and h.split(":", 1)[0] not in (K3, K14_WINDOW)]
+
+    def _restore_pause_after_flatten(self, slug: str, was_paused: bool) -> None:
+        """The pause an automatic flatten set is undone; the operator's latest press during it wins
+        (Gemini audit #17; council review Dec 10: PAUSE then RESUME must end resumed)."""
+        st = self._flatten_started_t
+        pt, rt = self._operator_pause_t, self._operator_resume_t
+        p_in = pt is not None and pt >= st
+        r_in = rt is not None and rt >= st
+        if r_in and (not p_in or rt >= pt):
+            self.manual_pause = False
+            self._flatten_was_paused[slug] = False
+        elif p_in:
+            self.manual_pause = True
+            self._flatten_was_paused[slug] = True
+        else:
+            self.manual_pause = was_paused
+
     def manual_pause_set_during_flatten(self) -> bool:
         """True if the operator pressed PAUSE while an automatic flatten was awaited, so
         restoring the earlier pause state doesn't overwrite it (Codex audit #7)."""
         t = self._operator_pause_t
         return t is not None and t >= self._flatten_started_t
 
-    async def _flatten(self, w: Window, why: str) -> dict:
+    async def _flatten(self, w: Window, why: str, auto: bool = False) -> dict:
         """Close this window's position with one taker order at the touch, on the operator's word
         (dashboard FLATTEN, or `--flatten-on-stop` at an orderly stop). Quoting is paused first
         and stays paused. Refuses, and says why, unless the position is freshly reconciled
@@ -2769,6 +2808,8 @@ class LiveApp:
             refused = "reconciliation freeze (K9): position not trusted"
         elif self._unknown_state is not None:
             refused = "a create's outcome is unknown"
+        elif auto and (hb := self._auto_flatten_halts()):
+            refused = f"halt: {hb[0]}"
         elif any(o.slug == w.slug for o in self.orders.values()):
             refused = "orders still settling after the cancel; try again"
         elif abs(q) < 1e-9:
@@ -2803,6 +2844,16 @@ class LiveApp:
                     await asyncio.wait_for(self._reconcile(w, time.time(), force_positions=True),
                                            timeout=self.p.reconcile_deadline_s)
                 except Exception:
+                    break
+                # The reconcile between pieces can latch K9 or K11 (council review, Dec 10).
+                if self.recon_mismatch is not None or self.switches.active(K9):
+                    res["partial"] = "reconciliation freeze (K9)"
+                    break
+                if self._unknown_state is not None:
+                    res["partial"] = "a create's outcome is unknown"
+                    break
+                if auto and (hb := self._auto_flatten_halts()):
+                    res["partial"] = f"halt: {hb[0]}"
                     break
             q_now = self.q.get(w.slug, 0.0)
             resting_q = sum(o.leaves for o in self.orders.values() if o.exit and o.slug == w.slug)
@@ -3052,10 +3103,7 @@ class LiveApp:
         # Gemini audit #2: K3 (nowcast residual) and K14_WINDOW (window loss) say nothing about the
         # position, cash or the book (90 k3_nowcast trips fell inside the last 90 s on Dec 9-10,
         # each leaving a position to settle); `_flatten` re-checks the book and reconciles itself.
-        auto_ok_names = (K3, K14_WINDOW)
-        auto_ok = not [h for h in self.switches.halt_reasons()
-                       if not h.startswith("calendar_next_window")
-                       and h.split(":", 1)[0] not in auto_ok_names]
+        auto_ok = not self._auto_flatten_halts()
         if auto_ok:
             self._retry_refused_flatten(w, now)
         if (auto_ok and self.p.flatten_at_s > 0 and abs(self.q.get(w.slug, 0.0)) > 1e-9
@@ -3065,13 +3113,9 @@ class LiveApp:
             self._wd_flattened.add(w.slug)
             # a retry must not read our own pause from the first try as the operator's
             was_paused = self._flatten_was_paused.setdefault(w.slug, self.manual_pause)
-            await self._stage("flatten", self._flatten, w, f"flatten at T-{self.p.flatten_at_s:g}")
-            # Gemini audit #17: a RESUME pressed during the flatten wins over the earlier pause.
-            rt = self._operator_resume_t
-            if rt is not None and rt >= self._flatten_started_t:
-                was_paused = False
-                self._flatten_was_paused[w.slug] = False
-            self.manual_pause = was_paused or self.manual_pause_set_during_flatten()
+            await self._stage("flatten", self._flatten, w, f"flatten at T-{self.p.flatten_at_s:g}",
+                              auto=True)
+            self._restore_pause_after_flatten(w.slug, was_paused)
             self._flatten_last_t[w.slug] = time.time()
         if (auto_ok and self.wind_down and abs(self.q.get(w.slug, 0.0)) > 1e-9
                 and w.end - now <= self.p.stop_quoting_s and w.slug not in self._wd_flattened):
@@ -3081,7 +3125,8 @@ class LiveApp:
             # retried (Gemini audit #1); past the retries the position settles and the wind-down
             # waits for it, as before.
             self._wd_flattened.add(w.slug)
-            await self._stage("flatten", self._flatten, w, "wind-down: still open at the stop")
+            await self._stage("flatten", self._flatten, w, "wind-down: still open at the stop",
+                              auto=True)
             self._flatten_last_t[w.slug] = time.time()
         if self.wind_down and recon_ok and self._wind_down_wait() is None:
             # Nothing open, nothing held in this window, nothing awaiting settlement: stop the way

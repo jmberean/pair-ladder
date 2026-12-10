@@ -204,7 +204,7 @@ def both_sides_decision(clock, app, books):
 
 
 def fake_place(monkeypatch, app, log, raise_on=None):
-    async def place(w, want, p_fair, exit=False):
+    async def place(w, want, p_fair, exit=False, **kw):
         log.append(f"start:{want.side}")
         await asyncio.sleep(0)
         if want.side == raise_on:
