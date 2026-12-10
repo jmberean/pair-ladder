@@ -415,6 +415,11 @@ times (all fixed).
   status, win-rate / P&L / avg win / avg loss summary, whole-window chart with fills, clickable windows, diagnostics
   folded, and a History tab of past runs (`strategy/live/history.py`, GET /api/history, read in a thread; live from
   the next app start). Halt banners, resets and controls unchanged.
+- **2026-12-09 · Direct consult replaces web-pasted prompts** (`scripts/consult.py`): one or two turns with GPT-6.2
+  Astra (effort max) and Gemini 4 Hydrogen XHigh, read-only on the repo, with the live digest and idea registry
+  prepended; turn 2 has each review the other and revise. Shows in the room viewer (http://127.0.0.1:8790/) as a
+  `brainstorm_room_consult_*` room. Smoke 21:27 ET: both answered correctly in ~30 s; agy returned an empty turn-2
+  answer once (known flake), so each call now retries once.
 - **2026-12-09 · Brainstorm room v3: rooms test their own ideas** (`scripts/room_bench.py`, knob specs on the live
   posture, explore Dec 7 / confirm Dec 8+, pre-registered rule with a materiality bar; risk knobs refused).
   Memory additions now merge automatically (11 rooms' had never been merged) and every room sees a registry of all
