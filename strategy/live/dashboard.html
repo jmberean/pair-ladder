@@ -282,11 +282,11 @@ function renderTop(s) {
   const quoting = (s.quotes || []).some(q => !q.exit);
   const pill = $("pill");
   let cls = "idle", txt = "idle";
-  if (s.manual_pause) { cls = "paused"; txt = "paused"; }
+  if (s.halt) { cls = "down"; txt = "halted"; }              // a halt outranks pause and wind-down
+  else if (s.manual_pause) { cls = "paused"; txt = "paused"; }
   else if (s.wind_down) { cls = "paused"; txt = "winding down"; }
   else if (s.recon_frozen) { cls = "down"; txt = "halted: reconcile"; }
   else if (s.rule_paused) { cls = "paused"; txt = "rule change"; }
-  else if (s.halt) { cls = "down"; txt = "halted"; }
   else if (s.paused) { cls = "paused"; txt = "breaker"; }
   else if (!s.window || (s.window.state && s.window.state !== "MARKET_STATE_OPEN")) { cls = "down"; txt = "market closed"; }
   else if (quoting) { cls = "live"; txt = "quoting"; }
@@ -492,11 +492,18 @@ function renderDiag(s) {
 $("diag").open = localStorage.getItem("diagOpen") === "1";
 $("diag").addEventListener("toggle", () => localStorage.setItem("diagOpen", $("diag").open ? "1" : "0"));
 
+// Safety first (Codex audit #35): halt banners and their reset controls render before anything
+// else, and every panel renders on its own, so one panel's error can't leave a halt hidden.
 function render(s) {
   last = s;
-  renderTop(s); renderCards(s); renderWindow(s); renderTables(s); renderDiag(s);
-  renderRuleBanner(s); renderReconBanner(s); HALTS.forEach(h => renderHalt(h, s)); renderSwitches(s);
-  draw(s);
+  const errs = [];
+  const safe = (name, f) => { try { f(); } catch (e) { console.error(name, e); errs.push(name + ": " + e.message); } };
+  safe("rule", () => renderRuleBanner(s)); safe("recon", () => renderReconBanner(s));
+  HALTS.forEach(h => safe(h.box, () => renderHalt(h, s)));
+  safe("top", () => renderTop(s)); safe("cards", () => renderCards(s)); safe("window", () => renderWindow(s));
+  safe("tables", () => renderTables(s)); safe("diag", () => renderDiag(s)); safe("switches", () => renderSwitches(s));
+  safe("chart", () => draw(s));
+  if (errs.length) $("whyraw").textContent = "(page error in " + errs.join("; ") + ")";
 }
 
 function textEl(tag, cls, text) {

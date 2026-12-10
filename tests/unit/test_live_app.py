@@ -2792,3 +2792,21 @@ def test_maker_fence_refuses_at_send_time(tmp_path, monkeypatch):
     app.wind_down = True
     assert app._maker_fence(w, bid, 0.0) == "winding down"            # opening: refused
     assert app._maker_fence(w, Want("ask", 0.45, 1.0), 1.0) is None   # reducing a long: allowed
+
+
+def test_reduce_only_sizes_the_close_to_a_partial_position(tmp_path, monkeypatch):
+    """Codex audit #10, #32: reduce-only must never quote past flat; a 0.30 long gets a 0.30 ask."""
+    clock, books, app = _decide_env(tmp_path, monkeypatch, model_weight=0.0,
+                                    delta_latency_frac=1e6, min_abs_moneyness=0.0,
+                                    max_abs_moneyness=0.5, band_hysteresis=0.0,
+                                    reduce_outside_band=False, flatten_at_s=0.0)
+    w = app.window
+    frame(books, clock, bid=0.40, ask=0.45)
+    app.q[SLUG] = 0.30
+    app.wind_down = True
+    d = app._decide(w, clock[0])
+    assert d.reduce_only and [(x.side, x.qty) for x in d.wants] == [("ask", pytest.approx(0.30))]
+    app.wind_down = False
+    app._locked.add(SLUG)                                  # a latched lock: same rule
+    d = app._decide(w, clock[0])
+    assert d.reduce_only and all(x.side == "ask" and x.qty <= 0.30 + 1e-9 for x in d.wants)

@@ -228,6 +228,7 @@ class Decision:
     shock: bool = False
     halt: str | None = None      # cancel everything and stop quoting, with this reason
     throttle: bool = False       # kill switch 8: keep safe quotes, skip price-drift requotes
+    reduce_only: bool = False    # quotes may only bring q toward 0, never past it (audit #10)
 
 
 
@@ -2087,12 +2088,16 @@ class LiveApp:
                 wants = [want for want in wants if want.side != side]
                 reasons.append(f"k-side block: {side}")
         if self.wind_down:   # only the side that brings q toward 0, never past it
-            wants = [x for x in wants
-                     if (x.side == "ask") == (q > 0) and x.qty <= abs(q) + 1e-9]
+            wants = [x for x in wants if (x.side == "ask") == (q > 0)]
             reasons.append("winding down: reduce only")
+        ro = reduce_only or self.wind_down or w.slug in self._locked
+        if ro:
+            # Size a reducing quote to the position (Codex audit #10, #32): a 1-contract ask
+            # against a 0.30 long would cross flat; a partial-sized one closes it exactly.
+            wants = [replace(x, qty=min(x.qty, abs(q))) for x in wants if abs(q) > 1e-9]
         why = "; ".join(reasons) or None
         return Decision(wants=wants, exit=ext, reason=why, fair=fv, h=h, r=r,
-                        throttle=self.switches.active(K8_THROTTLE))
+                        throttle=self.switches.active(K8_THROTTLE), reduce_only=ro)
 
     def _step_inside_wants(self, w: Window, book, own, q: float, now: float) -> list[Want]:
         """One tick inside a spread that has stayed >= step_inside_min_spread for
@@ -2248,6 +2253,12 @@ class LiveApp:
                         settling.add(o.side)
                 continue
             want = wanted.get(o.side)
+            if d.reduce_only and o.leaves > abs(self.q.get(w.slug, 0.0)) + 1e-9:
+                # A resting quote larger than the position would cross flat (Codex audit #10).
+                await self._cancel(oid, "reduce only: larger than the position")
+                if o.cancel_acked is not None or o.cancel_failed is not None:
+                    settling.add(o.side)
+                continue
             if o.good_till is not None and o.good_till - now <= self.p.gtd_refresh_s:
                 self.stats["refreshed"] += 1
                 await self._cancel(oid, "refresh good-till")

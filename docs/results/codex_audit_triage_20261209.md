@@ -16,12 +16,13 @@ Each critical finding was checked against the code before fixing. Status as of 8
 | 9 | Maker send cutoff 60 s while quoting stops at T-90 | Send-time cutoff = max(stop_quoting_s, flatten_at_s). |
 | 11 | Two order-sending processes would each have a $10 guard | flock on `data/live_us/live/.account.lock` in `us-live`, `us-maker`, `us-probe`; cross-process test. |
 | 30 | Profit lock could reopen after a cancel-race fill | Lock latches per window; holding after it, only the reducing side quotes. |
+| 10, 32 | Reduce-only gates could keep or post a quote larger than the position (crossing flat); a fractional position got no reducing maker in wind-down | Reduce-only decisions (band exception, wind-down, latched lock) size the closing quote to |q| and cancel any resting quote larger than the position. Test. |
+| 35 | A dashboard render error could leave halt banners stale | Halt banners and resets render first, each panel isolated; a halt outranks pause in the status pill. Live now (page read per load). |
 
 ## Open, in priority order (next)
 
 Live money/safety:
 - #3, #4: guard exposure can undercount when the open-order list lags a new order, or cash lags a fill (cents over $10 at most at our size; real but small). Carry reservations across snapshots by order id; reserve unposted debits.
-- #10: reduce-only gate can keep an old full-size quote that crosses flat after a partial fill. Cap reducing leaves at |q| net of other reducing legs.
 - #16: a terminal private frame during reconcile can book a fill twice (K9 + ghost). Serialize or version the delta.
 - #15: stale open-order snapshot can be read as a bust. Require explicit bust evidence.
 - #13, #14: execution economics on early / late private frames and ledger corrections for price improvement and partial commissions (cash model is right; ledger and session P&L can be off by cents).
@@ -30,7 +31,7 @@ Live money/safety:
 - #20: K14 window-loss check doesn't include the proposed order. Shared pre-trade window-loss calc.
 - #12: K11 can absorb small unexplained changes (8c auto-anchor; sub-2c drift). Accumulate unexplained residuals.
 - #19: restart with a carried position can book fictitious session profit. Import a starting basis.
-- #31, #32: flatten-on-stop cancels its exit at once; fractional position gets no reducing maker in wind-down.
+- #31: flatten-on-stop cancels its exit at once (no grace for a resting remainder).
 - #21: a frozen constituent book is stamped fresh (live proxy and the `stream-brti` recorder). Pass the true last-update time.
 
 Research validity (sim/bench):
@@ -42,4 +43,4 @@ Research validity (sim/bench):
 - #27: null proxy rows hide index gaps; forward fill publishes stale prices as fresh.
 - #28, #29: bench gates: explore must gate promotion; win share on common windows; mean > 0 for PASS. (We already judge on mean and tail; to encode.)
 
-Lower: #33 tick/fee fallback and sub-cent ticks, #34 same-host dashboard access, #35 dashboard render order can hide a halt banner, #36 SIGTERM flush for `stream-brti` / `record-signals`, #37 duplicate parsed frames and internal book gaps, #38 exact 60-print tie resolves Down in `model/discrete.py`.
+Lower: #33 tick/fee fallback and sub-cent ticks, #34 same-host dashboard access, #36 SIGTERM flush for `stream-brti` / `record-signals`, #37 duplicate parsed frames and internal book gaps, #38 exact 60-print tie resolves Down in `model/discrete.py`.
