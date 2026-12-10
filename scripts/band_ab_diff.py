@@ -5,40 +5,55 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, "scripts"); sys.path.insert(0, ".")
-import pilot_report as pr
-from band_ab_readout import arm_of
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pilot_report as pr  # noqa: E402
+from band_ab_readout import arm_of  # noqa: E402
 
-runs = sys.argv[1:]
-rows = []
-for rid in runs:
-    run = pr.load_run(Path("data/live_us/live"), rid)
-    tw = pr.traded_windows(run)
-    fills = {}
-    for r in run["streams"]["fills"]:
-        if r.get("kind") == "fill":
-            fills.setdefault(r["slug"], []).append(r)
-    am = arm_of(tw["rows"], fills)
-    for r in tw["rows"]:
-        if r["pnl"] is not None and r["slug"] in am:
-            ws = int(r["slug"].rsplit("-", 1)[-1]) if r["slug"].rsplit("-",1)[-1].isdigit() else None
-            rows.append((rid, am[r["slug"]], r["pnl"], r["slug"]))
-rng = np.random.default_rng(11)
-A = np.array([p for _, a, p, _ in rows if a == "A"]); B = np.array([p for _, a, p, _ in rows if a == "B"])
-d = B.mean() - A.mean()
-boot = [rng.choice(B, B.size).mean() - rng.choice(A, A.size).mean() for _ in range(5000)]
-print(f"diff B-A {d*100:.2f}c  iid CI [{np.quantile(boot,.025)*100:.2f}, {np.quantile(boot,.975)*100:.2f}]")
-# block bootstrap: resample runs (2 h blocks)
-by = {rid: ([p for r2, a, p, _ in rows if r2 == rid and a == "A"], [p for r2, a, p, _ in rows if r2 == rid and a == "B"]) for rid in runs}
-bb = []
-for _ in range(5000):
-    pick = rng.choice(runs, len(runs))
-    a = sum((by[r][0] for r in pick), []); b = sum((by[r][1] for r in pick), [])
-    bb.append(np.mean(b) - np.mean(a))
-print(f"run-block CI [{np.quantile(bb,.025)*100:.2f}, {np.quantile(bb,.975)*100:.2f}]")
-for rid in runs:
-    a, b = by[rid]
-    print(rid, f"A n{len(a)} {np.mean(a)*100:+.1f}c  B n{len(b)} {np.mean(b)*100:+.1f}c")
-# B without its worst window, A without worst
-print("B mean ex worst", np.sort(B)[1:].mean()*100, "A ex worst", np.sort(A)[1:].mean()*100)
-print("B worst 3", np.sort(B)[:3]*100, "A worst 3", np.sort(A)[:3]*100)
+ROOT = Path(__file__).resolve().parents[1] / "data" / "live_us" / "live"
+
+
+def arm_rows(runs: list[str]) -> dict[str, tuple[list[float], list[float]]]:
+    """Per run, the scored window P&L (USD) of arm A and arm B."""
+    out = {}
+    for rid in runs:
+        run = pr.load_run(ROOT, rid)
+        tw = pr.traded_windows(run)
+        fills: dict[str, list[dict]] = {}
+        for r in run["streams"]["fills"]:
+            if r.get("kind") == "fill":
+                fills.setdefault(r["slug"], []).append(r)
+        am = arm_of(tw["rows"], fills)
+        a = [r["pnl"] for r in tw["rows"] if r["pnl"] is not None and am.get(r["slug"]) == "A"]
+        b = [r["pnl"] for r in tw["rows"] if r["pnl"] is not None and am.get(r["slug"]) == "B"]
+        out[rid] = (a, b)
+    return out
+
+
+def q(x, p: float) -> float:
+    return float(np.quantile(x, p)) * 100
+
+
+def main(runs: list[str]) -> int:
+    by = arm_rows(runs)
+    a_all = np.array(sum((v[0] for v in by.values()), []))
+    b_all = np.array(sum((v[1] for v in by.values()), []))
+    rng = np.random.default_rng(11)
+    d = b_all.mean() - a_all.mean()
+    iid = [rng.choice(b_all, b_all.size).mean() - rng.choice(a_all, a_all.size).mean()
+           for _ in range(5000)]
+    print(f"diff B-A {d * 100:.2f}c  iid CI [{q(iid, .025):.2f}, {q(iid, .975):.2f}]")
+    blk = []
+    for _ in range(5000):
+        pick = rng.choice(runs, len(runs))
+        a = sum((by[r][0] for r in pick), [])
+        b = sum((by[r][1] for r in pick), [])
+        blk.append(np.mean(b) - np.mean(a))
+    print(f"run-block CI [{q(blk, .025):.2f}, {q(blk, .975):.2f}]")
+    for rid, (a, b) in by.items():
+        print(rid, f"A n{len(a)} {np.mean(a) * 100:+.1f}c  B n{len(b)} {np.mean(b) * 100:+.1f}c")
+    print("worst 3: A", np.sort(a_all)[:3] * 100, "B", np.sort(b_all)[:3] * 100)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
