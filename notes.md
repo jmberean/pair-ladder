@@ -344,6 +344,14 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 · Sim vs live on the same windows (Dec 9 trading day, 115 windows live traded; `scripts/sim_live_calib_20261209.py`,
+  `reports/sim_live_calib_20261209_base.md`).** Live +1.40c a window, faithful sim (base posture, live cadence, no
+  queue credit) -1.07c; live minus sim +2.5c [-3.0, +7.8], not significant, so the post-audit sim is not shown to be
+  too harsh on the windows live trades (the -3.2c confirm mean is over every window, many live never trades). Per
+  window the sim is a weak predictor (correlation +0.23) and fills fewer (6.1 vs 9.1 a window, mostly in the early
+  runs on older postures; on the current posture's runs 23475/31204 they are close, 4.0/7.3 live vs 5.3/4.7 sim).
+  Queue credit on changes nothing (6.5 fills, -1.16c). Use: sim results are paired-comparison evidence, not P&L
+  forecasts; mean-level claims need live.
 - **2026-12-09 · Codex audit, second wave (agents A and B, reviewed by the lead).** Live app: #3, #4, #12-#17, #19,
   #31, #33 fixed (`tests/unit/test_audit_live_recon.py`). Biggest real one: the venue reports partly filled live
   orders as `ORDER_STATE_PARTIALLY_FILLED` (2,195 times in our raw logs) and the old suffix test on "FILLED" treated
