@@ -394,6 +394,7 @@ class LiveApp:
         self._flatten_retries: dict[str, int] = {}     # slug -> automatic retries so far
         self._flatten_was_paused: dict[str, bool] = {}  # slug -> pause before the first try
         self._operator_pause_t: float | None = None   # when the operator last pressed PAUSE
+        self._operator_resume_t: float | None = None  # when the operator last pressed RESUME
         self._flatten_started_t = math.inf
         self._last_balance = -math.inf
         self._last_place_t: dict[tuple[str, str], float] = {}
@@ -3065,6 +3066,11 @@ class LiveApp:
             # a retry must not read our own pause from the first try as the operator's
             was_paused = self._flatten_was_paused.setdefault(w.slug, self.manual_pause)
             await self._stage("flatten", self._flatten, w, f"flatten at T-{self.p.flatten_at_s:g}")
+            # Gemini audit #17: a RESUME pressed during the flatten wins over the earlier pause.
+            rt = self._operator_resume_t
+            if rt is not None and rt >= self._flatten_started_t:
+                was_paused = False
+                self._flatten_was_paused[w.slug] = False
             self.manual_pause = was_paused or self.manual_pause_set_during_flatten()
             self._flatten_last_t[w.slug] = time.time()
         if (auto_ok and self.wind_down and abs(self.q.get(w.slug, 0.0)) > 1e-9
@@ -4016,6 +4022,7 @@ class LiveApp:
             "run_id": self.run_id, "started": self.started,
             "started_utc": datetime.fromtimestamp(self.started, UTC).isoformat(),
             "identity": info.get("identity"), "config": info.get("config"),
+            "doc_check_skipped": info.get("doc_check_skipped"),
             "data_root": info.get("data_root"), "environment": self.environment,
             "convention": self.conv, "guard_caps": info.get("guard"),
             "params": asdict(self.p),

@@ -291,3 +291,26 @@ def test_reducing_quote_below_the_minimum_trade_quantity_is_not_sent(tmp_path, m
     app.q[SLUG] = 2.0
     d = app._decide(w, clock[0])
     assert d.wants and all(x.qty >= 1.0 for x in d.wants)
+
+
+def test_resume_pressed_during_a_timed_flatten_is_not_overwritten(tmp_path, monkeypatch):
+    """Gemini audit #17: PAUSE before the T-90 flatten, RESUME while it is awaited: the app
+    must not restore the old pause afterwards."""
+    from tests.unit.test_live_app import _long_one, frame, run
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    app.p = replace(app.p, flatten_at_s=90.0)
+    app.manual_pause = True
+    clock[0] = app.window.end - 89.0
+
+    async def fake_flatten(w, why):
+        app._flatten_started_t = clock[0]
+        app.manual_pause = True
+        app.manual_pause = False                      # what the dashboard's RESUME does
+        app._operator_resume_t = clock[0] + 0.1
+        return {"result": "sent"}
+
+    app._flatten = fake_flatten
+    frame(books, clock)
+    run(app, clock)
+    assert app.window.slug in app._wd_flattened
+    assert app.manual_pause is False

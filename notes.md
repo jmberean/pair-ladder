@@ -161,6 +161,7 @@ times (all fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261210T015556Z-60511` | Codex audit fixes (both waves); lock + ramp; band A/B on odd windows | 120 | 481 | 102 | 0.086 | - | 62/96 | - | **+$0.16 venue** ($36.32 to $36.48) | duration, clean, no latched halts, 0 mismatches; 24 traded windows, 18 won (75%); avg win +$0.04, avg loss -$0.11; worst window -$0.18 |
 | `20261209T235533Z-50290` | lock + ramp; band 0.28-0.44 A/B on odd windows | 120 | 415 | 121 | - | - | - | - | **+$0.66 venue** ($35.66 to $36.32) | duration, clean, no halts; 23 traded windows, 22 won (96%); avg win +$0.05, avg loss -$0.39 (one loss); arms not read until 60 traded windows each |
 | `20261209T215453Z-39774` | lock + ramp, fast nowcast, model-weight A/B (History tab code) | 120 | 503 | 162 | - | - | - | - | **-$0.15 venue** ($35.81 to $35.66) | duration, clean, no halts; 22 traded windows, 18 won (82%); avg win +$0.07, avg loss -$0.37: the big-loss pattern the band targets |
 | `20261209T214609Z-38779` | same posture | 8 | 50 | 13 | - | - | - | - | +$0.25 venue ($35.56 to $35.81) | STOP by Claude at a flat window boundary (4:54 PM ET) to load the History tab code; 1 window, won; next run `20261209T215453Z-39774` |
@@ -344,6 +345,20 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 · Gemini full audit (24 findings; `docs/results/gemini_audit_triage_20261209.md`).** Checked
+  against code and data first: #7 (stale exchange books in the proxy) refuted on live data (7 of 7 venues in 9,320 of
+  9,331 rows). Real money-path gaps fixed: the T-90/wind-down flatten retried only on "refused" (a send failure or a
+  cancelled remainder left the position to settle; now up to 5 retries 1 s apart, never with an unknown create), and
+  any halt blocked it (K3 nowcast trips 90 times in the last 90 s on Dec 9-10; K3 and K14_WINDOW no longer block);
+  one cash check per read; K11 auto-release refuses past the residual limit; flatten re-reads the touch per piece and
+  stops when a send neither rests nor fills; carried windows out of the summary, breakers and History; roll reconcile
+  backs off 1 s; RESUME during a flatten is kept. Sim now latches the win lock like live. Bench confirm gates on a 1 h
+  block bootstrap (the day-block CI had 1 to 2 days). Alt/1h no longer inherit BTC 5m's flatten, lock, ramp and A/B.
+  Lesson: Agent worktrees start from `main`, not the working branch; three of six agents began 61 commits behind.
+  Merged on the branch (1,257 tests); not live until the council has checked the app diff.
+- **2026-12-09 · Bench of band B, q_max 2, c0 0.015 (`scratchpad/bench_qmax/run.log`).** Band 0.28-0.44 passes
+  explore (+4.6c) and confirm diff (+3.2c, window CI above 0) but its own mean is -0.03c, so no promotion by rule; it
+  stays the live A/B arm. q_max 2 adds nothing; c0 0.015 + close_inside 1 fails explore win share.
 - **2026-12-09 · Sim vs live on the same windows (Dec 9 trading day, 115 windows live traded; `scripts/sim_live_calib_20261209.py`,
   `reports/sim_live_calib_20261209_base.md`).** Live +1.40c a window, faithful sim (base posture, live cadence, no
   queue credit) -1.07c; live minus sim +2.5c [-3.0, +7.8], not significant, so the post-audit sim is not shown to be
