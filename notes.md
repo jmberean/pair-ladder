@@ -161,6 +161,7 @@ times (all fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261210T035649Z-83681` | Codex audit fixes, `025ba1d` (pre Gemini fix); lock + ramp; band A/B on odd windows | 120 | 487 | 156 | 0.071 | - | 57/94 | - | **+$1.06 venue** ($36.48 to $37.54; app +$1.00, ledger +$1.05) | duration, clean, no latched halts, 0 mismatches, 0 stage errors; 24 traded windows scored, **23 won (96%)**, mean +4.2c; avg win +$0.05, one loss -$0.22; last window flattened at the stop, outcome not yet recorded; band A/B after 3 runs: A 36 windows +0.6c (sd 10.5c, worst-10% -24.3c), B 36 windows +4.1c (sd 4.6c, worst-10% -3.8c) |
 | `20261210T015556Z-60511` | Codex audit fixes (both waves); lock + ramp; band A/B on odd windows | 120 | 481 | 102 | 0.086 | - | 62/96 | - | **+$0.16 venue** ($36.32 to $36.48) | duration, clean, no latched halts, 0 mismatches; 24 traded windows, 18 won (75%); avg win +$0.04, avg loss -$0.11; worst window -$0.18 |
 | `20261209T235533Z-50290` | lock + ramp; band 0.28-0.44 A/B on odd windows | 120 | 415 | 121 | - | - | - | - | **+$0.66 venue** ($35.66 to $36.32) | duration, clean, no halts; 23 traded windows, 22 won (96%); avg win +$0.05, avg loss -$0.39 (one loss); arms not read until 60 traded windows each |
 | `20261209T215453Z-39774` | lock + ramp, fast nowcast, model-weight A/B (History tab code) | 120 | 503 | 162 | - | - | - | - | **-$0.15 venue** ($35.81 to $35.66) | duration, clean, no halts; 22 traded windows, 18 won (82%); avg win +$0.07, avg loss -$0.37: the big-loss pattern the band targets |
@@ -364,6 +365,10 @@ times (all fixed).
   Dec 10 trading day, once its Time & Sales is out (~6:30 PM ET Dec 10), same rule (own mean > 0, paired diff block
   lower bound > -1c, win share on both-traded >= base).** If it passes there, it may replace arm B's params as an A/B
   arm, never all windows.
+- **2026-12-10 12:06 AM ET · Paper smoke of the Gemini-fix code (HEAD `218365d`, run `20261210T044556Z-90274`,
+  20 min): pass.** 0 stage errors, no K9/K11, no Traceback, 19 placed, 8 fills; one 6.8 s watchdog tick in the first
+  7 s (startup seeding) and one K3 nowcast trip that cleared in 4 s. Next live run goes on this code once the
+  council review is read.
 - **2026-12-09 11:40 PM ET · Windows unsettled at the stop are now scored (`10ab0b8`).** The app writes
   `window_result` only for windows that settle while it runs, so each run's last window (often the one flattened
   at stop) was missing from win share and mean. `pilot_report.py` now reports "traded windows" with those rebuilt
