@@ -20,6 +20,7 @@ Each critical finding was checked against the code before fixing. Status as of 8
 | 17 | A refused automatic flatten used its one attempt | Refusals (they send nothing) retry, spaced 1 s. Over-cap positions still refused by the guard (open). |
 | 7 (pause) | PAUSE pressed during an awaited flatten was overwritten when the old pause state was restored | The operator's PAUSE time is recorded and survives the restore. |
 | 20 | K14 window-loss check didn't include the order about to be sent | The send-time fence adds the order's worst-case cost to the window's and refuses above `l_w_usd`. Test. |
+| 38 | 60 prints equal to K summed in floats gave -1.2e-10 and resolved Down | Known prints summed with `math.fsum` before K comes off; a sub-cent gap is a tie (Up). Test. |
 | 18 | A failed reconcile held quotes for one tick (timestamps had advanced) | The hold persists until a complete reconcile succeeds, with a forced retry. Test reproduces the one-tick release on the old code. |
 | 35 | A dashboard render error could leave halt banners stale | Halt banners and resets render first, each panel isolated; a halt outranks pause in the status pill. Live now (page read per load). |
 
@@ -45,4 +46,4 @@ Research validity (sim/bench):
 - #27: null proxy rows hide index gaps; forward fill publishes stale prices as fresh.
 - #28, #29: bench gates: explore must gate promotion; win share on common windows; mean > 0 for PASS. (We already judge on mean and tail; to encode.)
 
-Lower: #33 tick/fee fallback and sub-cent ticks, #34 same-host dashboard access, #36 SIGTERM flush for `stream-brti` / `record-signals`, #37 duplicate parsed frames and internal book gaps, #38 exact 60-print tie resolves Down in `model/discrete.py`.
+Lower: #33 tick/fee fallback and sub-cent ticks, #34 same-host dashboard access, #36 SIGTERM flush for `stream-brti` / `record-signals`, #37 duplicate parsed frames and internal book gaps.

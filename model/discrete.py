@@ -14,6 +14,7 @@ confirm (VERIFY), so they are inputs here, never constants.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -67,6 +68,9 @@ def moments(
     """
     times: list[np.ndarray] = [close.times()]
     weights: list[np.ndarray] = [np.full(close.n, 1.0 / close.n)]
+    # Known prints are summed exactly (math.fsum) before K comes off, so 60 prints equal to K give
+    # exactly 0, not -1e-10 (a float tie that resolved Down; Codex audit #38).
+    known: list[float] = []
     mean = 0.0
     if k is not None:
         mean -= k
@@ -88,7 +92,8 @@ def moments(
             fut_t.append(ti)
             fut_w.append(wi)
         else:
-            mean += wi * v
+            known.append(float(wi) * float(v))
+    mean += math.fsum(known)
     return _future_moments(mean, np.array(fut_t), np.array(fut_w), now, i_hat, sigma, s_e)
 
 
@@ -111,8 +116,8 @@ def fair_value(m: Moments, i_hat: float,
                cal_pdf: Callable[[float], float] = norm.pdf) -> FairValue:
     """p = F_cal(z). With no variance left the outcome is known (ties go Up)."""
     if m.var <= 0.0:
-        return FairValue(1.0 if m.mean >= 0 else 0.0, float("inf") if m.mean >= 0 else
-                         float("-inf"), 0.0, m)
+        up = m.mean >= -1e-6        # settlement compares prices in cents: a sub-cent gap is a tie
+        return FairValue(1.0 if up else 0.0, float("inf") if up else float("-inf"), 0.0, m)
     sd = np.sqrt(m.var)
     z = m.mean / sd
     delta = cal_pdf(z) * m.w_future / sd  # dp/dI per unit of price

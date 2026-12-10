@@ -169,3 +169,16 @@ def test_f16_effective_cost():
 )
 def test_f25_power(sets, left, edge, n):
     assert round(windows_needed(edge, sets, left) + 0.4999) == n
+
+
+def test_exact_60_print_tie_at_k_resolves_up():
+    """Codex audit #38: 60 prints equal to K summed in floats gave -1.2e-10 and resolved Down."""
+    from model.discrete import Grid, fair_value, moments
+    k = 95555.99
+    close = Grid(last=1000.0)
+    m = moments(now=1001.0, close=close, open_=None, k=k, prints=lambda t: k, i_hat=k,
+                sigma=1e-4, s_e=0.0)
+    assert m.var == 0.0 and fair_value(m, k).p == 1.0
+    m_lo = moments(now=1001.0, close=close, open_=None, k=k, prints=lambda t: k - 0.01, i_hat=k,
+                   sigma=1e-4, s_e=0.0)
+    assert fair_value(m_lo, k).p == 0.0                     # a cent below K is still Down
