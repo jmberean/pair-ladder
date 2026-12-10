@@ -120,9 +120,10 @@ class CashModel:
 
     def unposted_debits(self, now: float) -> float:
         """Debits booked within the lag window that the balance does not show yet, while the
-        balance is pending. The guard reserves them until they post (audit #4). Credits are not
+        balance is pending or unexplained. The guard reserves them until they post (audit #4;
+        Gemini audit #8: an unexplained gap is no reason to lend that cash again). Credits are not
         counted: a credit the balance has not shown is speculative."""
-        if self.last is None or self.last.status != "pending":
+        if self.last is None or self.last.status not in ("pending", "unexplained"):
             return 0.0
         return max(0.0, -sum(a for t, a in self.flows if now - t <= self.lag_s and a < 0))
 
