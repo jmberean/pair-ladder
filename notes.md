@@ -345,6 +345,25 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 11:30 PM ET · Band B rerun on the fixed sim (lock latch, 1 h block bootstrap;
+  `scratchpad/bench_fixed/run.log`, session 060626725980).** Unchanged: explore +4.6c, confirm diff +3.2c [block
+  +0.5, +6.4], own confirm mean -0.03c, so still no promotion by rule (it stays an A/B arm only). Layered on band B,
+  none fixes the mean: longshot-only opens (win share 52%), add gate 5c (-0.31c), delta cap 3c (trades 11 of 122
+  windows), q_max 3 (a no-op: identical rows), ramp on losing only (-0.47c). Live arm B so far +4.0c a window on 24
+  (sd 5.2c) vs the sim's -0.03c: the sim reads B much worse than live, a gap to calibrate before trusting either.
+  Calibrating arm B needs the Dec 10 trading day's Time & Sales (B-arm live windows all fall on it; ~6:30 PM ET Dec 10).
+  Second bench (`scratchpad/bench_band2`): band edges 0.30-0.44 (-0.08c), 0.32-0.44 (explore FAIL), 0.28-0.42
+  (-0.43c); on band B: ramp 4c (explore FAIL), ramp 12c (-0.31c), lock 2c (-0.16c), flatten at T-120 (explore FAIL),
+  **c0 0.01: confirm diff +3.5c [block +0.5, +6.7], own mean +0.28c**, but win share on both-traded windows 67% vs
+  70% fails the rule. Decision: no new arm; c0 on band B goes to a finer bench (0.0125, 0.015, 0.02).
+  Third bench (`scratchpad/bench_c0`): c0 0.0125/0.015/0.02 on band B fail explore (win share on both-traded
+  windows falls); c0 0.01 + lock 2c fails explore. **Band 0.30-0.44 + c0 0.01 ("C1"): explore PASS +3.2c, confirm
+  diff +4.2c [block +1.6, +7.2], own mean +0.99c, win 68% vs 66% overall but 68% vs 69% on both-traded windows**, so
+  FAIL by 1 point on that one test. Decision (11:50 PM ET): no promotion and the search stops here (~19 variants
+  were tried against the Dec 8-9 confirm days, so the best of them is biased up). **Pre-registered holdout for C1:
+  Dec 10 trading day, once its Time & Sales is out (~6:30 PM ET Dec 10), same rule (own mean > 0, paired diff block
+  lower bound > -1c, win share on both-traded >= base).** If it passes there, it may replace arm B's params as an A/B
+  arm, never all windows.
 - **2026-12-09 11:40 PM ET · Windows unsettled at the stop are now scored (`10ab0b8`).** The app writes
   `window_result` only for windows that settle while it runs, so each run's last window (often the one flattened
   at stop) was missing from win share and mean. `pilot_report.py` now reports "traded windows" with those rebuilt
@@ -1204,6 +1223,10 @@ times (all fixed).
   once at startup with nothing resting. Expected.
 
 ## Operations
+
+- **2026-12-09 11:35 PM ET · Live event logs are `data/live_us/live/events_YYYY-MM-DD.jsonl` (UTC date, with dashes).**
+  A monitor on `events_20261210.jsonl` (the overnight goal's spelling) watched a file that never exists, silently.
+  Add `No such file` to every monitor filter so a wrong path speaks up.
 
 **Background recorders (live register; update on every start, stop or crash).** Three run
 detached (parent PID 1, under `caffeinate -ims`), independent of any Claude session. Check:
