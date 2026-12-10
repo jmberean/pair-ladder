@@ -6,7 +6,11 @@ date and a pointer to the evidence. When an entry turns out wrong, strike it thr
 say what replaced it. Longer write-ups live in `docs/results/`; the plan's status table
 tracks state, this file tracks knowledge.
 
-## Status (2026-12-09, ~5:00 PM ET)
+## Status (2026-12-10, ~7:00 AM ET)
+
+Overnight (Dec 9 10:56 PM to Dec 10 7:16 AM ET), 4 clean live runs: +$1.06, +$0.01, -$1.18 and about -$0.05, so roughly -$0.16 in all. The live band A/B reached 60 windows per arm: band 0.28-0.44 (arm B) beat the base band in all 5 runs by +4.9c a window (run-block CI +2.2 to +7.4), with B's own mean +2.9c (CI +0.05 to +5.0) and 90% of windows won (`docs/results/band_ab_live_20261210.md`). Decision for you: switch both arms to band B; I kept the A/B running instead of switching on my own, because B's lower bound is only at zero. Codex's review of the Gemini fix found 5 real send-path bugs, now fixed (`aa1765b`); since 6:00 AM ET the venue has listed no crypto 5m windows (unscheduled), so the last run idled.
+
+## Earlier status (2026-12-09, ~5:00 PM ET)
 
 Live pilots on BTC 5m under the $10 guard, 2-hour runs back to back; the current run is `20261210T015556Z-60511`
 (started 8:55 PM ET, band 0.28-0.44 A/B on odd windows, Codex audit fixes in). Posture: band exception, T-90 flatten, lock 1c, close ramp 8c, fast-tick nowcast; A/B
@@ -218,6 +222,8 @@ times (all fixed).
 | `20261207T152043Z-1421` | `f620d03` | 10 | 166 | 20 (19 ct) | 29% | 1.06 s | +2.2 [1.9, 2.6] | +2.9 [1.2, 5.9] | +$0.55 app | 2 windows; paper fills optimistic |
 
 ## Polymarket US venue (seen on the wire)
+
+- 2026-12-10 6:00 AM ET (11:00 UTC): **no crypto 5m Up/Down window listed after 10:55 UTC.** Slug lookups for BTC, ETH, SOL and XRP 5m return 404 (`us-record` logged 304 lookahead misses by 6:46 AM). The open crypto listing has no `updown-5m` market on its first page. The markets socket stalls with no frames for 60 s and reconnects, and the raw hour file is 1.2 MB against 171 MB the hour before. Dec 9 had all 288 windows, so this is not a daily schedule. It is unscheduled, like the Dec 6 22:44 UTC halt. Live run `20261210T101611Z-1409` sat idle without error (calendar: next window not listed).
 
 - **2026-12-09 · The combo taker fee change moved to Dec 11, 1:00 PM ET** (was Dec 10), and the fee page now
   says the 70% API taker rebate covers the new combo term. Combo only; single-market Up/Down fees unchanged.
