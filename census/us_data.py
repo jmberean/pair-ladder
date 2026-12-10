@@ -15,7 +15,7 @@ from recorder.store import Store
 
 ET = ZoneInfo("America/New_York")
 PRINT_COLS = ["slug", "trade_ms", "trade_ns", "price", "qty", "taker_buys_up", "taker_side",
-              "maker_action", "taker_action"]
+              "maker_action", "taker_action", "trade_id"]
 BOOK_COLS = ["slug", "server_ms", "best_bid", "best_ask"]
 
 
@@ -50,7 +50,18 @@ def load_prints(root: Path, product: str, lo: int, hi: int) -> pl.DataFrame:
         .when(pl.col("taker_side") == "ORDER_SIDE_SELL").then(False)))
     df = df.with_columns(trade_ns=pl.col("trade_ns").cast(pl.Int64),
                          trade_ms=pl.col("trade_ms").cast(pl.Int64))
+    df = dedupe_prints(df)
     return df.filter(pl.col("trade_ms").is_between(lo * 1000, hi * 1000 - 1))
+
+
+def dedupe_prints(df: pl.DataFrame) -> pl.DataFrame:
+    """One row per venue trade, first occurrence kept, file order preserved. A reconnect can
+    replay a print the recorder already parsed (audit #37); the venue's trade id is the stable
+    identity. Rows without an id are kept as they are."""
+    if "trade_id" not in df.columns or df.is_empty():
+        return df
+    keep = pl.col("trade_id").is_null() | pl.struct(["slug", "trade_id"]).is_first_distinct()
+    return df.filter(keep)
 
 
 LEVEL_COLS = ["bid_px", "bid_sz", "ask_px", "ask_sz"]

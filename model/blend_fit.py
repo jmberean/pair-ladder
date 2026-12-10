@@ -71,10 +71,11 @@ def causal_prints(avg: np.ndarray, i: int, lookback: int) -> np.ndarray:
     return reconstruct(avg[lo:i + 1])
 
 
-def load_index(root: Path, asset: str = "btc") -> tuple[int, np.ndarray]:
-    """(t0, x): rebuilt prints for every second from t0, from the cached settlement series.
-    Two-sided (uses later averages too): fine for settlement checks, not for causal samples;
-    see `causal_prints` and build_samples(avg=...)."""
+def load_index_span(root: Path, asset: str = "btc") -> tuple[int, np.ndarray, int]:
+    """(t0, x, t_end): rebuilt prints for seconds t0 .. t_end - 1 from the cached settlement
+    series, and t_end, the first second after the series. Every print here is two-sided
+    (`reconstruct` uses later averages too), so none of them is causal (audit #22): a replay
+    may use this index only for windows whose warm-up starts at or after t_end."""
     files = sorted((Path(root) / "us" / "asset_prices" / asset).glob("*.parquet"))
     if not files:
         raise SystemExit("no settlement series cached: run scripts/e5_settlement_check.py")
@@ -82,7 +83,16 @@ def load_index(root: Path, asset: str = "btc") -> tuple[int, np.ndarray]:
     t = a["t"].to_numpy()
     if np.any(np.diff(t) != 1):
         raise SystemExit("settlement series has gaps; refetch the missing hours")
-    return int(t[0]), reconstruct(a["close"].to_numpy())
+    x = reconstruct(a["close"].to_numpy())
+    return int(t[0]), x, int(t[0]) + x.size
+
+
+def load_index(root: Path, asset: str = "btc") -> tuple[int, np.ndarray]:
+    """(t0, x): rebuilt prints for every second from t0, from the cached settlement series.
+    Two-sided (uses later averages too): fine for settlement checks, not for causal samples;
+    see `causal_prints` and build_samples(avg=...). `load_index_span` also returns the end."""
+    t0, x, _ = load_index_span(root, asset)
+    return t0, x
 
 
 def ewma_sigma(x: np.ndarray, ret_s: int, halflife_s: float) -> np.ndarray:

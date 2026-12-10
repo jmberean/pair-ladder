@@ -38,7 +38,7 @@ import logging
 import re
 import signal
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -328,6 +328,7 @@ def settlement_row(m: dict, fetched_ms: int) -> dict | None:
 # on one socket was refused (25 refusal frames, all after the 10th); a replay of that process's
 # subscribe and unsubscribe events with a cap of 10 reproduces all 18 refusals it logged.
 VENUE_MAX_SUBS_PER_CONNECTION = 10
+TRADE_ID_MEMORY = 200_000     # venue trade ids remembered for de-duplication (audit #37)
 CAP_REJECT = "max subscriptions per connection reached"
 
 
@@ -399,6 +400,7 @@ class RecordParams:
 @dataclass
 class RecordStats:
     trades: int = 0
+    duplicate_trades: int = 0  # prints the venue sent again (same trade id, after a reconnect)
     books: int = 0
     lite: int = 0
     server_errors: int = 0
@@ -469,6 +471,9 @@ class UsRecorder:
         self.raw: dict[tuple[str, str], list[str]] = defaultdict(list)
         self.trades: dict[str, list[dict]] = defaultdict(list)
         self.books: dict[str, list[dict]] = defaultdict(list)
+        # (slug, venue trade id) of prints already parsed: a replayed print is kept in the raw log
+        # but not in the parsed tables (audit #37). Bounded; the oldest ids drop first.
+        self._trade_ids: OrderedDict[tuple[str, str], None] = OrderedDict()
         self.stats = RecordStats()
         self._reconnect = False
         if signer is not None:
@@ -503,8 +508,11 @@ class UsRecorder:
         if kind == "trade":
             row = parse_trade(msg, recv_ms)
             if row and (prod := self._place_row(row)):
-                self.trades[prod].append(row)
-                self.stats.trades += 1
+                if self._seen_trade(row):
+                    self.stats.duplicate_trades += 1
+                else:
+                    self.trades[prod].append(row)
+                    self.stats.trades += 1
         elif kind == "book":
             row = parse_book(msg, recv_ms, self.p.levels)
             if row and (prod := self._place_row(row)):
@@ -521,6 +529,19 @@ class UsRecorder:
             log.warning("server error frame: %s", json.dumps(msg)[:300])
         else:
             self.stats.other_frames += 1
+
+    def _seen_trade(self, row: dict) -> bool:
+        """True if this print's venue id was parsed already; records the id otherwise."""
+        tid = row.get("trade_id")
+        if tid is None:
+            return False
+        key = (row["slug"], str(tid))
+        if key in self._trade_ids:
+            return True
+        self._trade_ids[key] = None
+        if len(self._trade_ids) > TRADE_ID_MEMORY:
+            self._trade_ids.popitem(last=False)
+        return False
 
     def _cap_refused(self, recv_ms: int, msg: dict, shard: int) -> None:
         """The venue refused a request for the connection cap. The request is logged with its

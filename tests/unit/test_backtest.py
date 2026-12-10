@@ -182,7 +182,8 @@ def test_queue_depletion_shrinkage_and_trade_through() -> None:
         # t0+1500: displayed shrunk to 12, but queue was already 10 (<12), so queue stays 10!
         # Sell 13 at 0.50 -> depletes remaining 10 ahead, fills 3 of our 10 leaves!
         (t0 + 1500, 0.50, 13.0, False),
-        # t0+1600: sell 1 at 0.49 (trade-through!) -> fills all remaining 7 leaves at our 0.50!
+        # t0+1600: sell 1 at 0.49 (trade-through!). Audit #24: a 1-contract print can fill at
+        # most 1 contract, not our 7 leaves (the old sim filled all 7).
         (t0 + 1600, 0.49, 1.0, False),
     ])
     cfg = BacktestConfig(
@@ -198,7 +199,7 @@ def test_queue_depletion_shrinkage_and_trade_through() -> None:
     assert res.fills[0].qty == pytest.approx(3.0)
     assert res.fills[0].price == pytest.approx(0.50)
     assert res.fills[0].trade_through is False
-    assert res.fills[1].qty == pytest.approx(7.0)
+    assert res.fills[1].qty == pytest.approx(1.0)
     assert res.fills[1].price == pytest.approx(0.50)
     assert res.fills[1].trade_through is True
 
