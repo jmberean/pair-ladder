@@ -44,7 +44,8 @@ asyncio_mode = "auto"
 line-length = 100
 target-version = "py312"
 # One-off audit scratch scripts (round 8), kept for reproducibility, not held to lint.
-extend-exclude = ["scripts/audit_r8", "scripts/instrument_scan"]
+# Gemini audit #24: .agents/ holds agent tooling outside the research package; it is not linted.
+extend-exclude = ["scripts/audit_r8", "scripts/instrument_scan", ".agents"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM"]
