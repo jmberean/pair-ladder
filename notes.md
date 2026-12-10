@@ -340,6 +340,13 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 · Codex full audit: 38 findings, 9 fixed tonight, the rest ranked** (`docs/results/codex_audit_triage_20261209.md`).
+  Fixed (tests added, live from the next start): no automatic flatten under a halt (#1); kill file rechecked after the
+  limiter wait (#2); guard position cap counts resting/pending orders (#5); send-time maker fence for the T-90 cutoff,
+  halts, pause/STOP, GTD and wind-down (#6, #7, #9); a 2xx create without an order id is an unknown state (#8); one
+  order-sending process per account via flock (#11); the profit lock latches per window (#30). Lesson: the decision is
+  made at the start of a tick, but awaited cancels and creates can carry it past a state change; check at send time.
+
 - **2026-12-09 · Dec 9 holdout, other reads.** (1) Lock 1c + ramp 8c vs the old posture (fixed index, old fill model):
   win share 56% -> 76% (+36% relative), mean -1.1c [-5.0, +2.7]; lock alone 75%, +0.3c. The win-share goal holds out of
   sample; the ramp's +0.9c on Dec 6 to 8 became -1.4c on Dec 9 (a wash). `reports/consistency_dec9_confirm.txt`.
