@@ -8,8 +8,8 @@ tracks state, this file tracks knowledge.
 
 ## Status (2026-12-09, ~5:00 PM ET)
 
-Live pilots on BTC 5m under the $10 guard, 2-hour runs back to back; the current run is `20261209T235533Z-50290`
-(started 6:55 PM ET, band 0.28-0.44 A/B on odd windows). Posture: band exception, T-90 flatten, lock 1c, close ramp 8c, fast-tick nowcast; A/B
+Live pilots on BTC 5m under the $10 guard, 2-hour runs back to back; the current run is `20261210T015556Z-60511`
+(started 8:55 PM ET, band 0.28-0.44 A/B on odd windows, Codex audit fixes in). Posture: band exception, T-90 flatten, lock 1c, close ramp 8c, fast-tick nowcast; A/B
 model_weight 0.25 on odd windows (read at 60 traded windows per arm). With the lock + ramp: 33 of 45 traded
 windows won (73%, was 54%), -$0.49; avg win ~+6c vs avg loss ~-21c, so the open problem is the mean. Recorders up.
 Dec 9 Time & Sales check (fast-feed replay, lock confirm on Dec 9) runs by itself after ~6:30 PM ET.
@@ -161,6 +161,7 @@ times (all fixed).
 
 | Run (live) | Code | Min | Placed | Fills | Uptime | Quote life p50 | Ack p50/p95 ms | Req/s | P&L | Stop |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261209T235533Z-50290` | lock + ramp; band 0.28-0.44 A/B on odd windows | 120 | 415 | 121 | - | - | - | - | **+$0.66 venue** ($35.66 to $36.32) | duration, clean, no halts; 23 traded windows, 22 won (96%); avg win +$0.05, avg loss -$0.39 (one loss); arms not read until 60 traded windows each |
 | `20261209T215453Z-39774` | lock + ramp, fast nowcast, model-weight A/B (History tab code) | 120 | 503 | 162 | - | - | - | - | **-$0.15 venue** ($35.81 to $35.66) | duration, clean, no halts; 22 traded windows, 18 won (82%); avg win +$0.07, avg loss -$0.37: the big-loss pattern the band targets |
 | `20261209T214609Z-38779` | same posture | 8 | 50 | 13 | - | - | - | - | +$0.25 venue ($35.56 to $35.81) | STOP by Claude at a flat window boundary (4:54 PM ET) to load the History tab code; 1 window, won; next run `20261209T215453Z-39774` |
 | `20261209T194524Z-31204` | same as 23475 (lock 1c + ramp 8c, fast nowcast, model-weight A/B) | 120 | 724 | 167 | 12% | - | 65/101 | - | **-$0.28 venue** ($35.84 to $35.56; app = venue) | duration, clean, no halts; 23 traded windows, 17 won (74%); avg win +$0.06, avg loss -$0.21 (worst -$0.37); settle markout -0.2c [-1.0, +0.7] |
