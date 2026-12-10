@@ -54,6 +54,14 @@ def windows(day: str, lock: bool):
     return out
 
 
+def close_how(pc: float, exit_: bool, lo: float, hi: float) -> str:
+    """How a round trip closed. The band is the live one: min/max_abs_moneyness are the distance
+    of the close from 50c (quoter.py), read from LiveParams, not hard-coded (Gemini audit #14)."""
+    if exit_:
+        return "T-90 taker"
+    return "maker in band" if lo <= round(abs(pc - 0.5), 9) <= hi else "maker outside band"
+
+
 def trips(fills, up_won):
     """FIFO round trips: (open_buy, open_px, close_px, close_exit, fee, t_open, t_close)."""
     lots, out = [], []
@@ -79,6 +87,8 @@ def job(a):
 
 
 def main():
+    live, _ = rb.base()                       # the live posture (config/live_us.toml [live])
+    lo, hi = live.min_abs_moneyness, live.max_abs_moneyness
     jobs = [(d, lk) for d in DAYS for lk in (True, False)]
     with ProcessPoolExecutor(4) as ex:
         res = dict(ex.map(job, jobs))
@@ -91,16 +101,11 @@ def main():
                 fav = (buy and po > 0.5) or (not buy and po < 0.5)
                 pnl = m * ((pc - po) if buy else (po - pc)) - fee
                 hold = m * ((pay - po) if buy else (po - pay))
-                if ex:
-                    how = "T-90 taker"
-                elif 0.08 <= abs(pc - 0.5) <= 0.42:
-                    how = "maker in band"
-                else:
-                    how = "maker outside band"
+                how = close_how(pc, ex, lo, hi)
                 c = cells[("favourite" if fav else "longshot", how)]
                 c[0] += 1; c[1] += pnl; c[2] += hold
     tot = sum(c[1] for c in cells.values())
-    print("Live posture, Dec 7-8: round trips by opening side x close (cents)")
+    print(f"Live posture, Dec 7-8: round trips by opening side x close (cents; band |p-0.5| in [{lo}, {hi}])")
     print(f"{'open':10} {'close':20} {'n':>5} {'total':>8} {'mean':>7} {'share of P&L':>13} {'hold-to-settle mean':>20}")
     for (side, how), (n, pnl, hold) in sorted(cells.items()):
         print(f"{side:10} {how:20} {n:5d} {100 * pnl:+8.0f} {100 * pnl / n:+7.2f} {100 * pnl / tot if tot else 0:12.0f}% {100 * hold / n:+20.2f}")
