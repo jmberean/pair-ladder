@@ -731,6 +731,11 @@ def simulate_window(
     last_place_ms: dict[str, int] = {}  # side -> last placement (live_cadence cooldown)
     pos_open_ms = [None]                # when the current position opened (close_ramp_c)
     open_dir = [0]                      # +1 long Up / -1 short Up for the last position opened
+    # Gemini audit #6: the win lock latches for the rest of the window, as live `_locked` does.
+    # Once the lock_win_c condition has fired, flat means no quotes and holding means only the
+    # quotes that reduce the position, even if a later fill and a losing close take the cash
+    # back below lock_win_c. Never set when lock_win_c == 0.
+    win_locked = [False]
     open_mid = [None]                   # venue mid when the current position opened
     last_z = [None]                     # z from the latest model fair (open_z_gate, lock_release_z)
     k_mismatch: list[bool | None] = [None]   # proxy K vs stamped K (k_match_veto), once known
@@ -1078,6 +1083,11 @@ def simulate_window(
                     return replace(w, price=max(0.01, round(w.price - x, 2)))
                 return w
             wants = [wider(w) for w in wants]
+        if win_locked[0] and abs(inventory) > 1e-9:
+            # Latched win lock (Gemini audit #6): only the quote that reduces the position, sized
+            # to it as live `_decide` does (`min(x.qty, abs(q))`), so it cannot flip the sign.
+            wants = [replace(w, qty=min(w.qty, abs(inventory)))
+                     for w in wants if (w.side == "ask") == (inventory > 0)]
         ramp_x = 0.0
         if cfg.close_ramp_c > 0 and abs(inventory) > 1e-9 and pos_open_ms[0] is not None:
             t_close = end_ms - int(cfg.flatten_at_s * 1000)
@@ -1294,6 +1304,13 @@ def simulate_window(
             advance_accounting(t_ms, "flattened: no quotes")
             cancel_all(t_ms)
             return
+        # Gemini audit #6: a latched win lock stays latched (live `_locked`). Flat, it quotes
+        # nothing; holding, `_eval_plan_strategy` keeps only the reducing quote.
+        if (cfg.lock_win_c > 0 and win_locked[0] and cfg.strategy_mode != "naive_touch"
+                and abs(inventory) <= 1e-9):
+            advance_accounting(t_ms, "locked: flat")
+            cancel_all(t_ms)
+            return
         if ((cfg.lock_win_c > 0 or cfg.lock_flat_after_s > 0)
                 and cfg.strategy_mode != "naive_touch" and sim_fills and abs(inventory) <= 1e-9):
             cash = sum((-1 if f.maker_buys_up else 1) * f.price * f.qty - f.fee_usd
@@ -1302,9 +1319,13 @@ def simulate_window(
             release = (cfg.lock_release_z > 0 and z is not None and abs(z) >= cfg.lock_release_z
                        and open_dir[0] * z > 0
                        and end_ms - t_ms >= cfg.lock_release_min_s * 1000)
-            if ((cfg.lock_win_c > 0 and cash * 100 >= cfg.lock_win_c - 1e-9 and not release)
-                    or (cfg.lock_flat_after_s > 0
-                        and end_ms - t_ms < cfg.lock_flat_after_s * 1000)):
+            win_hit = cfg.lock_win_c > 0 and cash * 100 >= cfg.lock_win_c - 1e-9 and not release
+            if win_hit:
+                # Live has no z-release, so only the lock_win_c condition latches (not the
+                # lock_flat_after_s path, which is a time rule).
+                win_locked[0] = True
+            if win_hit or (cfg.lock_flat_after_s > 0
+                           and end_ms - t_ms < cfg.lock_flat_after_s * 1000):
                 advance_accounting(t_ms, "locked: flat")
                 cancel_all(t_ms)
                 return
