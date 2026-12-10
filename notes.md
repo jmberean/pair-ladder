@@ -345,6 +345,18 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 11:40 PM ET · Windows unsettled at the stop are now scored (`10ab0b8`).** The app writes
+  `window_result` only for windows that settle while it runs, so each run's last window (often the one flattened
+  at stop) was missing from win share and mean. `pilot_report.py` now reports "traded windows" with those rebuilt
+  from fill rows and the recorded outcome (`data/us/btc-5m/markets/`), using the app's formula. Check: on the last
+  8 runs, rebuilt P&L equals the app's on every app-scored window (max diff 0.0) and outcomes agree 100%. 5 of 8
+  runs had one such window. Decision: score offline, not in the app (the app must not wait for settlement at stop).
+- **2026-12-09 11:30 PM ET · agy's lead "toxicity_pull halts both sides before the reduce_only filter": true in
+  code, kept by design, no change.** `_decide` returns on the pull before the reduce-only/lock filter, so a locked
+  or out-of-band window loses its reducing quote for that second. But the exit manager still runs (`exit=ext` is
+  passed on that return), the pull lasts only while the 1 s move is above p90, and the reducing side is the one a
+  toxic taker would lift during the move. `toxicity_pull = false` in `config/live_us.toml`, so it is inert live.
+  Revisit only if the pull is turned on.
 - **2026-12-09 · Gemini full audit (24 findings; `docs/results/gemini_audit_triage_20261209.md`).** Checked
   against code and data first: #7 (stale exchange books in the proxy) refuted on live data (7 of 7 venues in 9,320 of
   9,331 rows). Real money-path gaps fixed: the T-90/wind-down flatten retried only on "refused" (a send failure or a
