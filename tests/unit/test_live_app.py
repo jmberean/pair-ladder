@@ -2707,10 +2707,14 @@ def test_lock_win_stops_quoting_a_won_window_once_flat(tmp_path, monkeypatch):
     app.window_fills[SLUG] = [mk(-0.40), mk(0.43)]       # up 3c, flat: locked
     d = app._decide(w, clock[0])
     assert not d.wants and d.reason.startswith("locked")
-    app.q[SLUG] = 1.0                                     # holding: never locked
-    assert app._decide(w, clock[0]).wants
+    # Latched (Codex audit #30): a fill racing the lock's cancel can't reopen the window; while
+    # holding, only the quote that brings q back to 0 is offered.
+    app.q[SLUG] = 1.0
+    assert {x.side for x in app._decide(w, clock[0]).wants} == {"ask"}
     app.q[SLUG] = 0.0
-    app.window_fills[SLUG] = [mk(-0.40), mk(0.38)]       # down, flat, early: quotes
+    app.window_fills[SLUG] = [mk(-0.40), mk(0.38)]       # flat and now down: still latched
+    assert app._decide(w, clock[0]).reason.startswith("locked")
+    app._locked.clear()            # a fresh window: down, flat, early: quotes
     app.p = replace(app.p, lock_flat_after_s=60.0)
     assert app._decide(w, clock[0]).wants
     app.p = replace(app.p, lock_flat_after_s=w.end - clock[0] + 1)
@@ -2737,3 +2741,54 @@ def test_delta_cap_blocks_opening_quotes_late_near_k_but_never_the_close(tmp_pat
     app.q[SLUG] = 1.0                                     # long: the ask closes it, still quoted
     sides = {x.side for x in app._decide(w, clock[0]).wants}
     assert sides == {"ask"}
+
+
+def test_timed_flatten_waits_while_halted_then_closes_once_the_halt_clears(tmp_path, monkeypatch):
+    """Codex audit #1: halts never trade on their own; the T-90 flatten waits for the halt."""
+    from strategy.live.app import K11
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    app.p = replace(app.p, flatten_at_s=90.0)
+    app.switches.latch(K11, clock[0], "test: unexplained balance change")
+    clock[0] = app.window.end - 89.0
+    n = len(venue.created)
+    frame(books, clock)
+    run(app, clock)
+    assert not [r for r in venue.created[n:] if r["participateDontInitiate"] is False]
+    assert app.window.slug not in app._wd_flattened          # not used up: it retries
+    app.switches.release(K11, clock[0])
+    clock[0] += 1.0
+    frame(books, clock)
+    run(app, clock)
+    takers = [r for r in venue.created[n:] if r["participateDontInitiate"] is False]
+    assert len(takers) == 1 and takers[0]["intent"] == "ORDER_INTENT_SELL_LONG"
+
+
+def test_maker_fence_refuses_at_send_time(tmp_path, monkeypatch):
+    """Codex audit #6, #7, #9: the decision is from the tick's start; the send re-checks."""
+    from strategy.live.app import K11
+    from venues.pm_us.markets import Window as _W  # noqa: F401  (type only)
+    clock, books, app = _decide_env(tmp_path, monkeypatch, model_weight=0.0,
+                                    delta_latency_frac=1e6, min_abs_moneyness=0.0,
+                                    max_abs_moneyness=0.5, band_hysteresis=0.0,
+                                    reduce_outside_band=False, flatten_at_s=90.0)
+    w = app.window
+    from strategy.live.quoter import Want
+    bid = Want("bid", 0.40, 1.0)
+    app.q[SLUG] = 0.0
+    assert app._maker_fence(w, bid, 0.0) is None
+    app.manual_pause = True
+    assert "paused" in app._maker_fence(w, bid, 0.0)
+    app.manual_pause = False
+    app.stop_request = True
+    assert "stop" in app._maker_fence(w, bid, 0.0)
+    app.stop_request = False
+    app.switches.latch(K11, clock[0], "test")
+    assert "halted" in app._maker_fence(w, bid, 0.0)
+    app.switches.release(K11, clock[0])
+    app.gtd_on = False
+    app.p = replace(app.p, require_gtd=True, gtd_s=10.0)
+    assert "good-till-date" in app._maker_fence(w, bid, 0.0)
+    app.gtd_on = True
+    app.wind_down = True
+    assert app._maker_fence(w, bid, 0.0) == "winding down"            # opening: refused
+    assert app._maker_fence(w, Want("ask", 0.45, 1.0), 1.0) is None   # reducing a long: allowed

@@ -60,6 +60,11 @@ class ApiError(RuntimeError):
         self.status, self.body, self.path = status, body, path
 
 
+class SendAborted(RuntimeError):
+    """A write refused on our side after its waits, before anything reached the wire (the kill
+    file appeared while it queued). Safe: nothing was sent."""
+
+
 class OrderStateUnknown(RuntimeError):
     """A create or modify may or may not have reached the venue. Reconcile first."""
 
@@ -173,13 +178,17 @@ class UsClient:
                  transport: httpx.AsyncBaseTransport | None = None, *,
                  io_log: Callable[[dict], None] | None = None,
                  scrubber: Scrubber | None = None,
-                 guard_release: Callable[[dict], None] | None = None) -> None:
+                 guard_release: Callable[[dict], None] | None = None,
+                 kill_check: Callable[[], str | None] | None = None) -> None:
         self.s = settings
         self.signer = signer
         self.guard_check = guard_check
         # Gives back the guard's reservation for an order that was checked but not placed (a
         # preview). Without it, a preview's worst case stays reserved until the next sync.
         self.guard_release = guard_release
+        # Rechecked after the semaphore and rate-limiter waits, right before a create goes on the
+        # wire: a kill file that appears while a create waits stops it (Codex audit #2, Dec 9).
+        self.kill_check = kill_check
         # Raw I/O: one record per HTTP attempt (sanitized request, full response body). The
         # callable receives plain dicts; headers are never part of a record.
         self.io_log = io_log
@@ -239,7 +248,8 @@ class UsClient:
     async def _once(self, method: str, base: str, path: str, *, keyed: bool,
                     params: list[tuple[str, str]] | None, body: dict | None,
                     cancel: bool = False, attempt: int = 0,
-                    idem_key: str | None = None) -> httpx.Response:
+                    idem_key: str | None = None,
+                    pre_send: Callable[[], None] | None = None) -> httpx.Response:
         headers = {}
         if keyed:
             if self.signer is None:
@@ -252,6 +262,8 @@ class UsClient:
         sem = self._cancel_sem if cancel else self._sem
         async with sem:
             await self._limiter.acquire(cancel=cancel)
+            if pre_send is not None:
+                pre_send()            # may raise: nothing has been sent
             t_wall, t0 = time.time(), time.perf_counter()
             try:
                 r = await self._http.request(method, base + path, params=params, json=body,
@@ -275,14 +287,16 @@ class UsClient:
     async def _call(self, method: str, path: str, *, keyed: bool = True, public: bool = False,
                     params: list[tuple[str, str]] | None = None, body: dict | None = None,
                     retry: bool = True, cancel: bool = False,
-                    idem_key: str | None = None) -> Any:
+                    idem_key: str | None = None,
+                    pre_send: Callable[[], None] | None = None) -> Any:
         base = self.s.gateway_base if public else self.s.api_base
         attempts = self.s.max_retries + 1 if retry else 1
         last: Exception | None = None
         for attempt in range(attempts):
             try:
                 r = await self._once(method, base, path, keyed=keyed, params=params, body=body,
-                                     cancel=cancel, attempt=attempt, idem_key=idem_key)
+                                     cancel=cancel, attempt=attempt, idem_key=idem_key,
+                                     pre_send=pre_send)
             except httpx.TransportError as e:
                 if not retry:
                     raise OrderStateUnknown(f"{method} {path}: {e!r}") from e
@@ -387,12 +401,27 @@ class UsClient:
 
     async def create(self, req: dict) -> dict:
         self._check(req)
+
+        def killed_gate() -> None:
+            why = self.kill_check() if self.kill_check is not None else None
+            if why:
+                raise SendAborted(f"not sent: {why}")
         # One key per logical call, passed to every attempt of it (uuid4, as the docs ask).
-        r = await self._call("POST", "/v1/orders", body=req, retry=False,
-                             idem_key=str(uuid.uuid4()))
+        try:
+            r = await self._call("POST", "/v1/orders", body=req, retry=False,
+                                 idem_key=str(uuid.uuid4()), pre_send=killed_gate)
+        except SendAborted:
+            if self.guard_release is not None:   # never sent: give back its reservation
+                self.guard_release(req)
+            raise
         if r is None:
             # a 2xx with no body carries no order id: placed or not, the order cannot be tracked
             raise OrderStateUnknown("POST /v1/orders: HTTP 2xx with an empty body, no order id")
+        if not isinstance(r, dict) or not r.get("id"):
+            # A 2xx whose JSON has no order id: the venue may have placed it, but we can't track
+            # it, so it's an unknown state like an empty body (Codex audit #8, Dec 9).
+            raise OrderStateUnknown(
+                f"POST /v1/orders: HTTP 2xx without an order id: {str(r)[:200]}")
         return r
 
     async def modify(self, order_id: str, req: dict, intent: str) -> None:

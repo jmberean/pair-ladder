@@ -262,7 +262,8 @@ def _us_client(cfg: dict, keyed: bool, *, io_log=None, scrubber=None):
     guard = Guard(Caps.from_config(cfg), cfg["us"]["short_price_convention"])
     signer = load_signer(cfg) if keyed else None
     return UsClient(UsSettings.from_config(cfg), signer, guard.check, io_log=io_log,
-                    scrubber=scrubber, guard_release=guard.release), guard
+                    scrubber=scrubber, guard_release=guard.release,
+                    kill_check=guard.killed), guard
 
 
 def cmd_fit_blend(a: argparse.Namespace, cfg: dict) -> int:

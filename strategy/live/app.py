@@ -91,7 +91,7 @@ from strategy.live.risk import Risk, Switch, Switches, ToxicityPull
 from strategy.mvp_maker import EventLog
 from venues.pm_us.account import net_up, usd_cash
 from venues.pm_us.books import VenueBooks
-from venues.pm_us.client import WIRE_MS, ApiError, OrderStateUnknown
+from venues.pm_us.client import WIRE_MS, ApiError, OrderStateUnknown, SendAborted
 from venues.pm_us.markets import Window, window_at
 from venues.pm_us.orders import Quote, intent_for, order_request, venue_price, worst_case_cost
 from venues.pm_us.venue_checks import check_good_till, check_short_convention, parse_time
@@ -347,6 +347,9 @@ class LiveApp:
         # itself. No new quotes and no taker order while it is set (`_decide`, `_tick`).
         self.wind_down = False
         self._wd_flattened: set[str] = set()
+        # Windows the profit lock has fired in (latched: a fill racing the lock's cancel can't
+        # reopen the window; only reducing quotes until flat; Codex audit #30, Dec 9).
+        self._locked: set[str] = set()
         self._si: dict[str, dict] = {}
         self.cancel_request = False
         self.stop_request = False
@@ -1944,10 +1947,13 @@ class LiveApp:
             return Decision(reason="winding down")
         if p.flatten_at_s > 0 and w.end - now <= p.flatten_at_s:
             return Decision(reason=f"flatten zone: no quotes in the last {p.flatten_at_s:g} s")
+        if w.slug in self._locked and abs(self.q.get(w.slug, 0.0)) < 1e-9:
+            return Decision(reason="locked: window already won (latched)")
         if ((p.lock_win_c > 0 or p.lock_flat_after_s > 0) and abs(self.q.get(w.slug, 0.0)) < 1e-9
                 and self.window_fills.get(w.slug)):
             won_c = 100 * sum(f.cash for f in self.window_fills[w.slug])
             if p.lock_win_c > 0 and won_c >= p.lock_win_c - 1e-9:
+                self._locked.add(w.slug)
                 return Decision(reason=f"locked: flat and up {won_c:.1f}c in the window")
             if p.lock_flat_after_s > 0 and w.end - now < p.lock_flat_after_s:
                 return Decision(reason=f"locked: flat in the last {p.lock_flat_after_s:g} s")
@@ -2036,8 +2042,8 @@ class LiveApp:
         wants, r = target_quotes(p, fv.p, h, q, book, own, w.tick, left_s=left)
         if p.step_inside_min_spread > 0:
             wants = self._step_inside_wants(w, book, own, q, now)
-        if reduce_only:   # outside the band: only the side that brings q toward 0
-            wants = [x for x in wants if (x.side == "ask") == (q > 0)]
+        if reduce_only or w.slug in self._locked:   # outside the band, or a latched lock:
+            wants = [x for x in wants if (x.side == "ask") == (q > 0)]   # only toward q = 0
         if (p.close_inside_c > 0 or p.close_ramp_c > 0) and abs(q) > 1e-9:
             wants = self._close_inside(w, book, own, q, now, wants)
         if self.conv not in ("yes", "no"):   # short intents need the verified convention
@@ -2318,6 +2324,21 @@ class LiveApp:
                 and e.status not in (401, 403, 429)
                 and self._postonly_re.search(e.body or "") is not None)
 
+    def _maker_fence(self, w: Window, want: Want, q: float) -> str | None:
+        """Why a maker quote must not go out now, checked at send time, or None."""
+        if self.stop_request:
+            return "stop requested"
+        if self.manual_pause:
+            return "paused by operator"
+        if halts := self.switches.halt_reasons():
+            return "halted: " + "; ".join(halts)
+        if self.p.require_gtd and (self.p.gtd_s <= 0 or not self.gtd_on):
+            return "good-till-date not verified: no quote without a dead-man expiry"
+        adds = abs(q) < 1e-9 or (want.side == "bid") == (q > 0)
+        if adds and (self.wind_down or w.slug in self._locked):
+            return "winding down" if self.wind_down else "window locked"
+        return None
+
     async def _place(self, w: Window, want: Want, p_fair: float, exit: bool = False) -> None:
         if self._unknown_state is not None:   # B3: never send past an unknown create unreconciled
             self.log("order_skipped", side=want.side, price=want.price,
@@ -2328,10 +2349,17 @@ class LiveApp:
         # The maker cutoff is checked again at send time: the decision's clock is from the start
         # of the tick, and awaited reconciles and cancels can carry it past the cutoff (council
         # review, 2026-12-08). Risk exits are not makers and may still go.
-        if not exit and w.end - now < self.p.stop_quoting_s:
+        cutoff = max(self.p.stop_quoting_s, self.p.flatten_at_s)   # T-90 zone too (audit #9)
+        if not exit and w.end - now < cutoff:
             self.stats["cutoff_skips"] = self.stats.get("cutoff_skips", 0) + 1
             self.log("order_skipped", side=want.side, price=want.price,
                      why=f"past the maker cutoff ({w.end - now:.2f} s left)")
+            return
+        if not exit and (why := self._maker_fence(w, want, q)):
+            # The decision is from the start of the tick; awaited cancels and creates can carry it
+            # past a halt, a pause or STOP, or a lost GTD (Codex audit #6, #7, Dec 9).
+            self.stats["fence_skips"] = self.stats.get("fence_skips", 0) + 1
+            self.log("order_skipped", side=want.side, price=want.price, why=why)
             return
         good_till = now + self.p.gtd_s if self.gtd_on else None
         try:
@@ -2350,6 +2378,10 @@ class LiveApp:
         try:
             r = await self.c.create(req)
         except GuardError as e:
+            self.stats["guard_blocked"] += 1
+            self.log("guard_blocked", side=want.side, price=want.price, why=str(e))
+            return
+        except SendAborted as e:   # the kill file appeared while the create waited: not sent
             self.stats["guard_blocked"] += 1
             self.log("guard_blocked", side=want.side, price=want.price, why=str(e))
             return
@@ -2753,7 +2785,12 @@ class LiveApp:
         if self.flatten_request:
             self.flatten_request = False
             await self._stage("flatten", self._flatten, w, "operator (dashboard)")
-        if (self.p.flatten_at_s > 0 and abs(self.q.get(w.slug, 0.0)) > 1e-9
+        # Halts never trade on their own (Codex audit #1): an automatic flatten waits while any halt
+        # that casts doubt on the position, cash, feeds, clock or rules is up. "Next window not
+        # listed" is about the next window, not this position, so it doesn't stop a close.
+        auto_ok = not [h for h in self.switches.halt_reasons()
+                       if not h.startswith("calendar_next_window")]
+        if (auto_ok and self.p.flatten_at_s > 0 and abs(self.q.get(w.slug, 0.0)) > 1e-9
                 and w.end - now <= self.p.flatten_at_s and w.slug not in self._wd_flattened):
             # Flatten at T-x (user-approved Dec 9): close what's open, then keep running. `_flatten`
             # pauses quoting; the operator's own pause state is restored afterwards.
@@ -2761,7 +2798,7 @@ class LiveApp:
             was_paused = self.manual_pause
             await self._stage("flatten", self._flatten, w, f"flatten at T-{self.p.flatten_at_s:g}")
             self.manual_pause = was_paused
-        if (self.wind_down and abs(self.q.get(w.slug, 0.0)) > 1e-9
+        if (auto_ok and self.wind_down and abs(self.q.get(w.slug, 0.0)) > 1e-9
                 and w.end - now <= self.p.stop_quoting_s and w.slug not in self._wd_flattened):
             # Wind-down never holds to settlement by choice (user, 2026-12-09): reducing quotes had
             # until the stop; what is still open is closed like FLATTEN (one taker order at the

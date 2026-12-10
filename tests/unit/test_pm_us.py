@@ -186,7 +186,7 @@ async def test_each_create_and_modify_carries_a_fresh_idempotency_key():
 
     def handler(req):
         keys.append(req.headers.get("Idempotency-Key"))
-        return httpx.Response(200, json={})
+        return httpx.Response(200, json={"id": "o1"})
 
     async with make_client(handler) as c:
         await c.create({"marketSlug": SLUG})
@@ -201,7 +201,7 @@ async def test_retries_of_one_logical_call_reuse_its_idempotency_key():
 
     def handler(req):
         seen.append(req.headers.get("Idempotency-Key"))
-        return httpx.Response(503) if len(seen) == 1 else httpx.Response(200, json={})
+        return httpx.Response(503) if len(seen) == 1 else httpx.Response(200, json={"id": "o1"})
 
     async with make_client(handler) as c:
         await c._call("POST", "/v1/orders", body={"marketSlug": SLUG}, idem_key="k-1")
@@ -215,7 +215,7 @@ async def test_idempotency_key_never_reaches_the_raw_io_record_or_a_log(caplog):
     def handler(req):
         keys.append(req.headers["Idempotency-Key"])
         if len(keys) == 1:
-            return httpx.Response(200, json={"order": {"id": "o1"}})
+            return httpx.Response(200, json={"id": "o1"})
         if len(keys) == 2:
             return httpx.Response(400, text='{"code":"POST_ONLY_WOULD_CROSS"}')
         return httpx.Response(500, text="internal")
@@ -369,3 +369,31 @@ def test_usd_cash_nets_the_short_margin_requirement():
     assert usd_cash(after) - usd_cash(before) == pytest.approx(-0.79)
     assert usd_cash(after) == pytest.approx(after[0]["buyingPower"])
     assert usd_cash([{"currency": "USD", "currentBalance": 25.0}]) == 25.0   # field absent
+
+
+async def test_a_kill_file_seen_after_the_waits_stops_the_create_before_the_wire():
+    """Codex audit #2: the kill check runs again after the semaphore and limiter waits."""
+    from venues.pm_us.client import SendAborted
+    sent, released = [], []
+
+    def handler(req):
+        sent.append(req)
+        return httpx.Response(200, json={"id": "o1"})
+
+    c = UsClient(SETTINGS, Signer.from_secret("kid", SECRET), lambda req: None,
+                 httpx.MockTransport(handler), guard_release=released.append,
+                 kill_check=lambda: "kill file data/live_us/KILL present")
+    async with c:
+        with pytest.raises(SendAborted):
+            await c.create({"marketSlug": "x", "intent": "ORDER_INTENT_BUY_LONG"})
+    assert sent == [] and len(released) == 1
+
+
+async def test_a_2xx_without_an_order_id_is_an_unknown_state():
+    """Codex audit #8: placed or not, an order we can't track is an unknown state."""
+    for body in ({}, {"id": None}, {"order": {"id": "o1"}}, ["x"]):
+        def handler(req, body=body):
+            return httpx.Response(200, json=body)
+        async with make_client(handler) as c:
+            with pytest.raises(OrderStateUnknown):
+                await c.create({"marketSlug": "x", "intent": "ORDER_INTENT_BUY_LONG"})
