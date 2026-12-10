@@ -744,3 +744,17 @@ def test_every_subcommand_parses_with_the_attributes_main_reads():
         dests = {a.dest for a in parser._actions}
         assert "verbose" in dests, name
         assert "env" in dests, name
+
+
+def test_account_lock_admits_one_order_sending_process(tmp_path):
+    """Codex audit #11: two processes would each have their own $10 guard on one account."""
+    import subprocess
+    import sys
+
+    import cli
+    assert cli._account_lock({"data_root": str(tmp_path)}) is None
+    code = (f"import sys; sys.path.insert(0, {str(Path.cwd())!r}); import cli; "
+            f"print(cli._account_lock({{'data_root': {str(tmp_path)!r}}}))")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         timeout=60).stdout
+    assert "another order-sending process" in out

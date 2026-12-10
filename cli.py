@@ -347,6 +347,9 @@ def cmd_us_probe(a: argparse.Namespace, cfg: dict) -> int:
         print("us-probe places real (post-only, far from the touch) orders on Polymarket US."
               "\nRe-run with --live to proceed.")
         return 2
+    if why := _account_lock(cfg):
+        print(f"us-probe not started: {why}")
+        return 2
 
     async def go():
         client, guard = _us_client(cfg, keyed=True)
@@ -376,6 +379,9 @@ def cmd_us_maker(a: argparse.Namespace, cfg: dict) -> int:
     if not a.live:
         print("us-maker quotes real money on Polymarket US (hard cap: "
               f"${cfg['guard']['max_loss_usd']:.2f} worst case). Re-run with --live.")
+        return 2
+    if why := _account_lock(cfg):
+        print(f"us-maker not started: {why}")
         return 2
 
     async def go() -> dict:
@@ -701,6 +707,32 @@ def _spot_feed(rcfg: dict, p):
                     halflife_s=p.sigma_halflife_s)
 
 
+_ACCOUNT_LOCK = None   # held for the life of a process that may send orders
+
+
+def _account_lock(cfg: dict) -> str | None:
+    """One order-sending process per account (Codex audit #11, Dec 9): each process has its own
+    in-memory guard, so two could each spend the same $10 budget. An exclusive, non-blocking
+    flock on data/live_us/live/.account.lock, released when the process exits. Returns why it
+    can't start, or None."""
+    import fcntl
+    global _ACCOUNT_LOCK
+    path = Path(cfg["data_root"]) / "live" / ".account.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+")  # noqa: SIM115 - held open for the process's life on purpose
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return f"another order-sending process holds {path}: stop it first"
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"{os.getpid()}\n")
+    fh.flush()
+    _ACCOUNT_LOCK = fh
+    return None
+
+
 def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
     """The plan's live maker on BTC 5m under the $10 guard, with a local dashboard.
 
@@ -723,6 +755,9 @@ def cmd_us_live(a: argparse.Namespace, cfg: dict) -> int:
     kill = Path(cfg["guard"]["kill_file"])
     if kill.exists():
         print(f"kill file {kill} exists: remove it to start")
+        return 2
+    if why := _account_lock(cfg):
+        print(f"us-live not started: {why}")
         return 2
     p = _asset_params(cfg, getattr(a, "asset", "btc"), getattr(a, "horizon", None))
     if p is None or _rebate_expired(p):

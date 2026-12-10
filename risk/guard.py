@@ -55,6 +55,9 @@ class Caps:
                    tuple(g["allowed_slug_prefixes"]), Path(g["kill_file"]))
 
 
+UP_INTENTS = ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_SHORT")   # orders that add to net Up
+
+
 @dataclass
 class Guard:
     caps: Caps
@@ -69,6 +72,9 @@ class Guard:
     tripped: str | None = None
     # (slug, intent) -> (price, qty) of each resting reducing order, from the last sync
     resting_legs: dict[tuple[str, str], list[tuple[float, float]]] = field(default_factory=dict)
+    # slug -> (contracts resting that would add to net Up, contracts that would subtract), from
+    # the last sync: the position cap counts them as filled (Codex audit #5, Dec 9)
+    resting_dir: dict[str, list[float]] = field(default_factory=dict)
     # (slug, intent, price, qty) of each pending charge, parallel to `pending`
     _pending_keys: list[tuple] = field(default_factory=list, init=False, repr=False)
 
@@ -94,6 +100,11 @@ class Guard:
                             self.convention)
             for o in open_orders)
         self.resting_legs = {}
+        self.resting_dir = {}
+        for o in open_orders:
+            qty = float(o.get("leavesQuantity", o.get("quantity", 0)))
+            d = self.resting_dir.setdefault(o.get("marketSlug") or "?", [0.0, 0.0])
+            d[0 if o["intent"] in UP_INTENTS else 1] += qty
         for o in open_orders:
             intent = o["intent"]
             if intent not in REDUCE_INTENTS:
@@ -156,10 +167,15 @@ class Guard:
             raise GuardError("open order cap reached")
         intent = req["intent"]
         q = self.net_up.get(slug, 0.0)
-        after = q + (qty if intent in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_SHORT")
-                     else -qty)
-        if abs(after) > self.caps.max_position_contracts:
-            raise GuardError(f"position would reach {after:+g}, cap "
+        up = intent in UP_INTENTS
+        # Count every resting and pending order on the same side as filled (Codex audit #5): the
+        # cap must hold in the worst case, not just against the synced position.
+        rest_up, rest_dn = self.resting_dir.get(slug, [0.0, 0.0])
+        pend_up = sum(k[3] for k in self._pending_keys if k[0] == slug and k[1] in UP_INTENTS)
+        pend_dn = sum(k[3] for k in self._pending_keys if k[0] == slug and k[1] not in UP_INTENTS)
+        after = (q + rest_up + pend_up + qty) if up else (q - rest_dn - pend_dn - qty)
+        if abs(after) > self.caps.max_position_contracts and abs(after) > abs(q):
+            raise GuardError(f"position could reach {after:+g} with resting orders, cap "
                              f"{self.caps.max_position_contracts:g}")
         cost = worst_case_cost(intent, px, qty, self.convention)
         if intent in REDUCE_INTENTS:

@@ -307,10 +307,24 @@ def test_guard_caps(tmp_path):
     with pytest.raises(GuardError, match="position"):
         g.check(buy(0.5, qty=3))
     g.check(buy(0.5, qty=3, intent="ORDER_INTENT_BUY_SHORT"))  # reduces exposure side
-    for _ in range(3):
+    for _ in range(2):
         g.check(buy(0.1))
+    # Pending buys count as filled (Codex audit #5): +8 and two pending makes a third reach +11.
+    with pytest.raises(GuardError, match="position could reach"):
+        g.check(buy(0.1))
+    g.check(buy(0.1, intent="ORDER_INTENT_BUY_SHORT"))
     with pytest.raises(GuardError, match="open order cap"):
-        g.check(buy(0.1))
+        g.check(buy(0.1, intent="ORDER_INTENT_BUY_SHORT"))
+
+
+def test_guard_position_cap_counts_resting_orders(tmp_path):
+    g = guard(tmp_path)
+    resting_bid = {"intent": "ORDER_INTENT_BUY_LONG", "price": {"value": "0.40"},
+                   "leavesQuantity": "1", "marketSlug": SLUG}
+    g.sync(100.0, [resting_bid], {SLUG: 9})
+    with pytest.raises(GuardError, match="position could reach"):
+        g.check(buy(0.4))                                       # +9, 1 resting, +1 more = 11
+    g.check(buy(0.4, intent="ORDER_INTENT_SELL_LONG"))          # reducing is fine
 
 
 def test_guard_kill_file_and_trip(tmp_path):
