@@ -241,6 +241,7 @@ clock_max_age_s = 180.0        # #12: a reading not refreshed for this long halt
 clock_server = "time.apple.com"
 balance_tol_usd = 0.02         # #11: unexplained cash tolerance (plus the rebate uncertainty)
 k11_auto_release_usd = 0.10   # sustained small gap for balance_lag_s; zero disables release
+k11_residual_usd = 0.25       # audit #12: accepted gaps in total before K11 holds for review
 balance_lag_s = 180.0          # a flow not yet on the venue's balance may lag this long
 balance_reserves_resting = false   # VERIFY: does currentBalance hold back resting bids?
 balance_reserves_classify = true   # settle it on the first quiet reconcile with a resting bid (audit 3.3)

@@ -1,7 +1,7 @@
 # Codex full audit (Dec 9) — triage
 
 Source: Codex read-only audit of HEAD 31b5fb8 (`~/Documents/Codex/2026-12-09/.../pair-ladder-audit.md`), 38 findings.
-Each critical finding was checked against the code before fixing. Status as of 8:45 PM ET Dec 9.
+Each critical finding was checked against the code before fixing. Status as of 10:00 PM ET Dec 9.
 
 ## Fixed (commits on `feat/consistency-research`, tests added; live from the next app start)
 
@@ -25,25 +25,40 @@ Each critical finding was checked against the code before fixing. Status as of 8
 | 18 | A failed reconcile held quotes for one tick (timestamps had advanced) | The hold persists until a complete reconcile succeeds, with a forced retry. Test reproduces the one-tick release on the old code. |
 | 35 | A dashboard render error could leave halt banners stale | Halt banners and resets render first, each panel isolated; a halt outranks pause in the status pill. Live now (page read per load). |
 
-## Open, in priority order (next)
+## Second wave (Dec 9, 9:30-10:00 PM ET; two agents, reviewed by the lead; tests in `tests/unit/test_audit_*.py`)
 
-Live money/safety:
-- #3, #4: guard exposure can undercount when the open-order list lags a new order, or cash lags a fill (cents over $10 at most at our size; real but small). Carry reservations across snapshots by order id; reserve unposted debits.
-- #16: a terminal private frame during reconcile can book a fill twice (K9 + ghost). Serialize or version the delta.
-- #15: stale open-order snapshot can be read as a bust. Require explicit bust evidence.
-- #13, #14: execution economics on early / late private frames and ledger corrections for price improvement and partial commissions (cash model is right; ledger and session P&L can be off by cents).
-- #17 (rest): a confirmed position above the max order size is offered as one over-cap order and refused; split or surface it.
-- #12: K11 can absorb small unexplained changes (8c auto-anchor; sub-2c drift). Accumulate unexplained residuals.
-- #19: restart with a carried position can book fictitious session profit. Import a starting basis.
-- #31: flatten-on-stop cancels its exit at once (no grace for a resting remainder).
+| # | Fix |
+|---|---|
+| 16 | `_reconciling` flag: a terminal private frame during a reconcile is booked by the reconcile's own lookup, once. |
+| 15 | A listing showing more open than booked is read through the order lookup, never a bust on its own; a bust reverses every booked partial leg (`_fill_legs`). |
+| 3, 4 | Tracked orders missing from the listing keep their reservation in `Guard.sync`; debits booked but not yet in the balance count in `loss_used`. |
+| 13 | Executions on early frames (replay) and on dropped orders are booked. |
+| 14 (fee) | Venue commission trues up the fee only once it covers every booked contract. |
+| 12 | Accepted gaps (inside the tolerance and W2-11 auto-releases) accumulate; past `k11_residual_usd` (25c) K11 latches and stays latched until an operator resync. The agent's first version used the 2c tolerance as the limit, which routine cent rounding would trip; the lead changed it. |
+| 19 | Windows holding a position carried from an earlier run stay out of session P&L (`session_pnl_excluded`). |
+| 31 | Flatten-on-stop gives its exit `exit_cancel_after_s` to fill before the cancel-all; the result records the remainder. |
+| 17 | An over-size flatten goes out in pieces of at most `max_order_contracts`, reconciling between pieces. |
+| 33 | No tick, minimum size or fee default: a market missing one is not quoted. Sub-cent ticks go on the wire with three decimals. All 427 recorded live market docs pass. |
+| (found) | `ORDER_STATE_PARTIALLY_FILLED` (2,195 times in live raw logs) matched the "FILLED" suffix and was treated as terminal: partly filled orders were dropped from tracking. Now tracked. |
+| 22 | Windows whose warm-up reaches the two-sided Dec 6 index span are dropped (4 windows). |
+| 23 | Sim flatten: limit at the touch, sent after cancel acks, waits for a usable book, one commission per order. |
+| 24 | Maker fills draw down the print's volume; queue shrink after the same millisecond's prints. |
+| 25 | Bench base config: live cadence on, queue credit off. |
+| 26 | `k_stamp_delay_s` and `k_match_veto` (off by default). |
+| 27 | Index rebuild: valid rows only, no forward fill, gaps masked, published at `avail_ms` (new column; recorders need a restart to write it). |
+| 28, 29 | Promotion needs explore and confirm; win share on both-traded windows; variant mean must be > 0. |
+| 36 | `stream-brti` and `record-signals` flush on SIGTERM (running processes still on the old code). |
+| 37 | Trade dedupe on (slug, trade_id) in the recorder and loaders; book gap per window reported. |
 
-Research validity (sim/bench):
-- #22: Dec 6 reconstructed index is two-sided (affects Dec 6 and warm-up overlap only).
-- #23: sim T-90 flatten walks through the live limit and rounds fees per level.
-- #24: sim maker fills can exceed the aggressor's printed size.
-- #25: operational parity (`live_cadence`, no queue credit) should be the bench default for ship decisions; K, session stop and guard not simulated.
-- #26: sim has K from second 0 (live waits for the venue stamp).
-- #27: null proxy rows hide index gaps; forward fill publishes stale prices as fresh.
-- #28, #29: bench gates: explore must gate promotion; win share on common windows; mean > 0 for PASS. (We already judge on mean and tail; to encode.)
+Effect on the band test (holdout spec, before -> after): explore +4.1c -> +4.6c paired; confirm +1.7c -> +3.2c
+paired [+0.8, +5.9], but base confirm mean -1.5c -> -3.2c a window and the band's own mean -0.03c, so it fails
+the new mean > 0 rule. It stays a live A/B.
 
-Lower: #33 tick/fee fallback and sub-cent ticks, #34 same-host dashboard access, #36 SIGTERM flush for `stream-brti` / `record-signals`, #37 duplicate parsed frames and internal book gaps.
+## Still open
+
+- #14 (ledger): price improvement is in the cash model but the ledger and session P&L use the limit price; needs a
+  per-execution ledger correction.
+- K14 day loss ignores unposted debits (the guard counts them).
+- #28 (rest): freeze the bench spec and dataset ids; a fresh holdout day.
+- #34 same-host dashboard access.
+- `index/recorder.py` (record-brti, not running) lacks the SIGTERM flush.

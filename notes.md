@@ -190,6 +190,7 @@ times (all fixed).
 
 | Run (paper) | Code | Min | Placed | Fills | Uptime | Quote life p50 | 5 s markout c | Net c/contract | P&L | Note |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `20261210T023555Z-68350` | Codex audit second wave (#3/#4, #12-#17, #19, #31, #33, partial fills tracked) | 10 | - | 16 | - | - | - | - | -$0.08 paper | smoke: clean, 0 stage errors, 0 mismatches, 0 skipped orders, 0 guard blocks; 1 K3 nowcast pause (normal); flatten on stop found it flat |
 | `20261210T013909Z-59215` | Codex audit fixes + index depth age (#21) | 10 | - | 10 | - | - | - | - | -$0.01 paper | smoke: clean, 0 stage errors, 0 mismatches; 3 K3 nowcast pauses (normal); Crypto.com WS returning 502, index ran without it |
 | `20261210T012852Z-57710` | Codex audit fixes (#1, #2, #5-#11, #17, #18, #20, #30, #38) | 10 | - | 26 | - | - | - | - | -$0.25 paper | smoke after order-path changes: clean, 0 stage errors, 0 mismatches, 0 skipped orders |
 | `20261209T164207Z-18242` | `lock_win_c 1` + `close_ramp_c 8` in `[live]`, fast nowcast main (`a531366`) | 15 | 49 | 10 | 8% | - | -1.0 | +1.3 settle | +$0.09 venue (app +$0.08) | smoke: lock fired (480 s "locked"), 3 windows all traded and flat; 0 stage errors, 0 mismatches, 0 exits; one K3 nowcast trip |
@@ -343,6 +344,19 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- **2026-12-09 · Codex audit, second wave (agents A and B, reviewed by the lead).** Live app: #3, #4, #12-#17, #19,
+  #31, #33 fixed (`tests/unit/test_audit_live_recon.py`). Biggest real one: the venue reports partly filled live
+  orders as `ORDER_STATE_PARTIALLY_FILLED` (2,195 times in our raw logs) and the old suffix test on "FILLED" treated
+  it as terminal, so partly filled orders were dropped from tracking while their rest still sat on the book. #12 as
+  the agent wrote it (accumulated gaps over the 2c tolerance latch K11) would have halted on routine cent rounding;
+  the lead gave it its own limit, `k11_residual_usd = 0.25`, and kept W2-11's one auto-release. Not fixed: #14
+  price improvement in the ledger (needs per-execution prices), K14 ignoring unposted debits. Sim/bench/recorders:
+  #22-#29, #36, #37 (commit b4e7f76). **The faithful sim is harsher:** base posture confirm (Dec 8+) mean went from
+  -1.5c to -3.2c a window; band 0.28-0.44 is +3.2c paired [+0.8, +5.9] over base on confirm but its own mean is
+  -0.03c, so under the new rule (variant mean > 0) it is no longer promoted. It stays a live A/B, which is the real
+  test. Live (~+0.4c a window over 93 windows) is now better than the sim says: the next instrument check is the
+  sim against live on the same windows. Recorders still run the old code (no `avail_ms`, no SIGTERM flush) until
+  restarted, which needs the user.
 - **2026-12-09 · Codex full audit: 38 findings, 9 fixed tonight, the rest ranked** (`docs/results/codex_audit_triage_20261209.md`).
   Fixed (tests added, live from the next start): no automatic flatten under a halt (#1); kill file rechecked after the
   limiter wait (#2); guard position cap counts resting/pending orders (#5); send-time maker fence for the T-90 cutoff,

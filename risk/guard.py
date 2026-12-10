@@ -67,6 +67,7 @@ class Guard:
     cash: float | None = None
     resting_cost: float = 0.0
     open_orders: int = 0
+    unposted: float = 0.0        # debits booked but not yet in `cash` (see `sync`)
     net_up: dict[str, float] = field(default_factory=dict)
     pending: list[float] = field(default_factory=list)
     tripped: str | None = None
@@ -87,11 +88,18 @@ class Guard:
         self.anchor_cash = float(cash)
         self.start_cash = float(cash)
 
-    def sync(self, cash: float, open_orders: list[dict], net_up: dict[str, float]) -> None:
-        """Replace state from a reconciliation: balance, open orders, positions."""
+    def sync(self, cash: float, open_orders: list[dict], net_up: dict[str, float],
+             unposted: float = 0.0) -> None:
+        """Replace state from a reconciliation: balance, open orders, positions.
+
+        `open_orders` is the venue's listing plus every order the app still tracks that the
+        listing omits (a new order can be hidden for a few seconds; its reservation must not be
+        released by that, audit #3). `unposted` is the debit booked but not yet in `cash`: the
+        spend is reserved until the balance shows it (audit #4)."""
         if self.start_cash is None:
             self.start_cash = self.anchor_cash if self.anchor_cash is not None else cash
         self.cash = cash
+        self.unposted = max(0.0, float(unposted))
         self.net_up = dict(net_up)
         self.open_orders = len(open_orders)
         self.resting_cost = sum(
@@ -126,7 +134,7 @@ class Guard:
     def loss_used(self) -> float:
         if self.start_cash is None or self.cash is None:
             raise GuardError("guard has not been synced")
-        return (max(0.0, self.start_cash - self.cash) + self.resting_cost
+        return (max(0.0, self.start_cash - (self.cash - self.unposted)) + self.resting_cost
                 + sum(self.pending))
 
     def killed(self) -> str | None:

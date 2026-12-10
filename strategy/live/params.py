@@ -197,6 +197,9 @@ class LiveParams:
     # W2-11 (2026-12-08, user decision): kill switch 11 clears itself once the cash gap has stayed
     # within this many USD for `balance_lag_s`. K9 (position) stays latched. 0 disables it.
     k11_auto_release_usd: float = 0.10
+    # Audit #12: gaps accepted inside the tolerance or by the auto-release add up; past this many
+    # USD in total K11 latches and stays latched until an operator resync.
+    k11_residual_usd: float = 0.25
     # Stop the run once its settled window P&L reaches minus this, USD (2026-12-08, user rule for
     # the pilot: stop at a $3 loss). Orders are cancelled; a position is left to settle, never
     # flattened. 0: off.

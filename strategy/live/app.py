@@ -116,6 +116,14 @@ K14_DAY = "k14_day_loss"           # daily loss at l_d_usd: stops the trading da
 K_LEDGER = "ledger_write"          # a ledger write failed: latched until reset_ledger_halt()
 CALENDAR = ("calendar_maintenance", "calendar_macro", "calendar_next_window")
 TERMINAL_STATES = ("FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED")
+
+
+def _is_terminal(state) -> bool:
+    """A terminal order state. "ORDER_STATE_PARTIALLY_FILLED" ends in FILLED but is still live:
+    a partly filled order stays tracked (found while testing audit #15; the old suffix test
+    dropped it)."""
+    return (isinstance(state, str) and state.endswith(TERMINAL_STATES)
+            and "PARTIALLY" not in state)
 # Orders taken off tracking stay known this long, so a fill reported after the drop (a private
 # frame that trails a cancel, as on Dec 7 live run 3) is still booked.
 DROPPED_KEEP_S = 30.0
@@ -125,6 +133,9 @@ DROPPED_KEEP_S = 30.0
 # Wind-down complete (dashboard WIND DOWN) is an orderly stop too, but it never flattens: nothing
 # is open or held when it fires, so `_shutdown` checks for it by name (2026-12-08).
 WIND_DOWN_DONE = "wind-down complete (dashboard)"
+# A flatten sends at most this many orders for one position (audit #17: each is capped by the
+# guard's order size).
+MAX_FLATTEN_PIECES = 10
 ORDERLY_STOPS = ("interrupted (Ctrl-C)", "stop requested (dashboard)", "duration reached",
                  WIND_DOWN_DONE)
 # A private frame for an order id this run does not track yet can beat the create response (Dec 8:
@@ -271,7 +282,8 @@ class LiveApp:
             Switch(CALENDAR[0]), Switch(CALENDAR[1]), Switch(CALENDAR[2]),
             *([Switch(K_LEDGER, latch=True)] if ledger is not None else []),
         )
-        self.cashm = CashModel(p.balance_tol_usd, p.balance_lag_s, p.balance_reserves_resting)
+        self.cashm = CashModel(p.balance_tol_usd, p.balance_lag_s, p.balance_reserves_resting,
+                               p.k11_residual_usd)
         self.clock_probe = clock_probe or partial(ntp_offset, p.clock_server)
         self.clock_offset_ms: float | None = None
         self.clock_err_ms: float | None = None
@@ -282,8 +294,10 @@ class LiveApp:
         self.recon_mismatch: dict | None = None
         self._sweep = False            # cancel venue orders we do not track, on the next halt
         self._booked: set[str] = set()  # fill ids already booked: a fill is booked once (B5)
-        # fill id -> (cash flow booked, quantity): a bust reverses exactly what its fill booked
-        self._fill_flows: dict[str, tuple[float, float]] = {}
+        # order id -> booked fill legs (cumulative span lo..hi, cash per contract). A bust reverses
+        # the cash of every leg it covers (audit #15: a bust over several partial fills reversed
+        # only the last one).
+        self._fill_legs: dict[str, list[tuple[float, float, float]]] = {}
         self._last_fill_t: dict[tuple[str, str], float] = {}   # (slug, side) -> last maker fill
         self._pos_open_t: dict[str, float] = {}   # slug -> when its position last opened
         self._trend_hist: dict[str, deque] = {}   # slug -> (book recv, mid) for the trend guard
@@ -355,6 +369,10 @@ class LiveApp:
         self.cancel_request = False
         self.stop_request = False
         self.session_pnl = 0.0                   # settled window P&L this run (session stop)
+        # slugs holding a position the first reconciliation found (carried from an earlier run).
+        # This run has no basis for that inventory, so its windows stay out of session P&L
+        # (audit #19: selling it at 80c booked the proceeds as profit).
+        self._carried_start: set[str] = set()
         # Operator flatten (dashboard FLATTEN; `--flatten-on-stop` at an orderly stop): one
         # taker order at the touch closes the window's position, then quoting stays paused.
         self.flatten_request = False
@@ -406,6 +424,10 @@ class LiveApp:
         # A forced reconcile that cannot wait for force_reconcile_min_s: a failed cancel, or a
         # private frame showing a fill on a tracked order. Unknown creates use _unknown_state.
         self._urgent_reconcile = False
+        # True while `_reconcile` awaits the venue. A terminal private frame then waits for the
+        # reconcile's own lookup of the order (audit #16): booking it mid-read moved the books
+        # after the positions read was compared, so the same fill was booked again as a ghost.
+        self._reconciling = False
         self._reserve_classified = not p.balance_reserves_classify
         self._book_p_model: dict[str, tuple[float, float]] = {}
         self._retire_mids: dict[str, float] = {}
@@ -434,6 +456,9 @@ class LiveApp:
         # filled at 0.41 with a 2c fee; the app booked 0.43 and 3c and K11 latched): executed
         # quantity and the commission the venue says it collected.
         self._venue_fee: dict[str, Decimal] = {}
+        # order id -> quantity the venue's commission figures cover (audit #14): the fee is trued
+        # up only once they cover every booked contract
+        self._venue_fee_q: dict[str, float] = {}
         self._venue_q: dict[str, float] = {}
         # oid -> (terminal state, cumQuantity) from a private frame: the venue's own execution
         # report that the order is done, so a dropped order needs no lookup (Dec 8 run 77893:
@@ -732,6 +757,7 @@ class LiveApp:
         priv_n = sum(len(v) for v in self._priv_seen.values())
         urgent, self._urgent_reconcile = self._urgent_reconcile, False
         settled = False
+        self._reconciling = True
         try:
             for n in range(RECON_READS):
                 await self._recon_read(w, now, rc, fresh=n > 0,
@@ -747,6 +773,7 @@ class LiveApp:
                 self._force_reconcile = False
             self._unknown_state = None
         finally:
+            self._reconciling = False
             if not settled:
                 self._k11_clear_since = None
                 self._urgent_reconcile = self._urgent_reconcile or urgent
@@ -835,14 +862,17 @@ class LiveApp:
                 continue
             o.absent = False
             leaves = float(v.get("leavesQuantity", v.get("quantity", o.leaves)))
-            if abs(leaves - o.leaves) > 1e-9:
+            if leaves < o.leaves - 1e-9:
                 rc.changed = True
-                if leaves < o.leaves:
-                    into(o, self._on_fill(o, o.leaves - leaves, now))
-                else:   # kill switch 10: the venue took fill quantity back
-                    into(o, self._on_bust(o, leaves - o.leaves, now))
+                into(o, self._on_fill(o, o.leaves - leaves, now))
                 o.leaves = leaves
-            if fresh:
+            # More open on the listing than we have booked is a lagging snapshot or a bust
+            # (kill switch 10). Only the order record's cumQuantity is bust evidence, so such a
+            # listing is read through the lookup, which books a bust only if the record shows less
+            # filled than booked (audit #15: an older listing turned into a bust and reversed a
+            # fill the lookup had already booked).
+            lagging = leaves > o.leaves + 1e-9
+            if fresh or lagging:
                 got = await self._lookup_open(o, now)
                 into(o, got)
                 rc.changed = rc.changed or abs(got) > 1e-9
@@ -877,6 +907,7 @@ class LiveApp:
         so it is judged against the flows booked, ghost included (kill switch 11)."""
         if rc.pos is not None:
             if self._start_pending:
+                self._carried_start = {s for s, q in rc.pos.items() if abs(q) > 1e-9}
                 self._start_capture(rc.pos, rc.oo)
             if abs(rc.gap) <= 1e-6:
                 self._pos_lag.pop(w.slug, None)
@@ -926,7 +957,16 @@ class LiveApp:
             self._ensure_anchor(now, rc.bal)
             self._balance_check(now, rc.bal, rc.reserved)
             self._ledger_balance(now, rc.bal, rc.reserved)
-        self.g.sync(self.cash if self.cash is not None else 0.0, rc.oo, self.q)
+        # Tracked orders the listing omits keep their reservation (audit #3): the guard counts them
+        # as resting at their last booked leaves until they are dropped.
+        listed = {o["id"] for o in rc.oo}
+        carried = [
+            {"id": o.id, "marketSlug": o.slug, "price": {"value": f"{o.price}"},
+             "intent": o.intent or intent_for(o.side, self._q_now(o.slug)),
+             "leavesQuantity": o.leaves}
+            for o in self.orders.values() if o.id not in listed and o.leaves > 1e-9]
+        self.g.sync(self.cash if self.cash is not None else 0.0, rc.oo + carried, self.q,
+                    unposted=self.cashm.unposted_debits(now))
 
     def _young_absent(self, slug: str, now: float) -> bool:
         """True while an order on `slug` that the listing omits is younger than YOUNG_ORDER_S
@@ -1051,9 +1091,13 @@ class LiveApp:
         """A cancel-acked order whose terminal private frame carries a cumQuantity is done (W4-5,
         2026-12-08): book any fill delta from that cumQuantity and drop it now, through
         `_book_final`, so its side frees without waiting for the next reconcile. The fill reaches
-        the positions at that reconcile (`_q_unbooked`). Returns whether the order was settled."""
+        the positions at that reconcile (`_q_unbooked`). Returns whether the order was settled.
+        Not while a reconcile is awaiting the venue (audit #16): the reconcile's own `_gone`
+        books the terminal order, in step with the positions it compares."""
         final = self._priv_final.get(o.id)
         if final is None or o.cancel_acked is None or self.orders.get(o.id) is not o:
+            return False
+        if self._reconciling:
             return False
         del self._priv_final[o.id]
         cum = max(final[1], self._priv_cum(o.id) or 0.0)
@@ -1097,7 +1141,7 @@ class LiveApp:
                 self._drop(o, now)
             return 0.0, False
         new = cum - (o.qty - o.leaves)
-        if state and not state.endswith(TERMINAL_STATES):
+        if state and not _is_terminal(state):
             booked = self._book_delta(o, new, now)
             o.leaves = max(0.0, o.qty - cum)
             if o.leaves > 1e-9:
@@ -1131,7 +1175,7 @@ class LiveApp:
             return 0.0
         booked = self._book_delta(o, cum - (o.qty - o.leaves), now)
         o.leaves = max(0.0, o.qty - cum)
-        if str(v.get("state") or "").endswith(TERMINAL_STATES):
+        if _is_terminal(str(v.get("state") or "")):
             self._drop(o, now)
         return booked
 
@@ -1220,15 +1264,18 @@ class LiveApp:
                     walk(v)
         walk(msg)
         for oid, eid, qty, maker, px, fee in found:
-            if eid in self._exec_seen or oid not in self.orders:
+            # A dropped order's late execution still carries its economics (audit #13); an order
+            # this run does not track yet is held and replayed (`_replay_early`).
+            o = self.orders.get(oid) or self._dropped.get(oid, (None, 0.0))[0]
+            if eid in self._exec_seen or o is None:
                 continue
             self._exec_seen.add(eid)
             if qty <= 0:
                 continue
-            o = self.orders[oid]
             self._venue_q[oid] = self._venue_q.get(oid, 0.0) + qty
             if fee is not None:
                 self._venue_fee[oid] = self._venue_fee.get(oid, Decimal(0)) + fee
+                self._venue_fee_q[oid] = self._venue_fee_q.get(oid, 0.0) + qty
             if maker:
                 self._maker_q[oid] = self._maker_q.get(oid, 0.0) + qty
             if px is not None and 0.0 < px < 1.0 and abs(px - o.price) > 1e-9:
@@ -1247,9 +1294,11 @@ class LiveApp:
             return
         if filled is None:
             filled = o.qty - o.leaves
-        vq = self._venue_q.get(o.id, 0.0)
         if o.id in self._venue_fee:
-            if vq <= 0 or filled + 1e-9 < vq:
+            # The venue's commissions must cover exactly the booked contracts. A commission for
+            # part of the fill keeps the estimate for the rest (audit #14: the first contract's fee
+            # replaced the whole provisional fee).
+            if abs(self._venue_fee_q.get(o.id, 0.0) - filled) > 1e-9:
                 return
             should = self._venue_fee[o.id]
             why = "venue commission"
@@ -1291,7 +1340,8 @@ class LiveApp:
         # by position, not intent: the venue nets opposite positions (position_flow)
         cash = position_flow(q_before, o.side, o.price, qty)
         flow = cash
-        self._fill_flows[fid] = (flow, qty)
+        if not o.ghost:
+            self._fill_legs.setdefault(o.id, []).append((before, cum, flow / qty))
         if not o.exit and not o.ghost:
             self._last_fill_t[(o.slug, o.side)] = now
         fee_gross = float(self._exit_fee_delta(o, before, cum)) if o.exit else 0.0
@@ -1347,11 +1397,21 @@ class LiveApp:
         gross_d = self._taker_fee_delta(o, after, before) if o.exit else Decimal(0)
         fee_gross = float(gross_d)
         net_fee = fee_gross * (1.0 - self.p.taker_rebate) if o.exit else 0.0
-        booked = self._fill_flows.get(f"{o.id}:{_qty_key(before)}")
-        if booked is not None and booked[1] > 1e-12:
-            fill_cash = booked[0] * min(qty, booked[1]) / booked[1]
-        else:   # not booked in this run: assume it opened a position
-            fill_cash = position_flow(0.0, o.side, o.price, qty)
+        # The cash of the cumulative span (after, before] that the venue takes back, leg by leg;
+        # any part no booked leg covers (not booked in this run) is assumed to have opened a
+        # position, as before.
+        fill_cash, covered, kept = 0.0, 0.0, []
+        for lo, hi, unit in self._fill_legs.get(o.id, []):
+            overlap = min(hi, before) - max(lo, after)
+            if overlap > 1e-12:
+                fill_cash += unit * overlap
+                covered += overlap
+            if lo < after - 1e-12:
+                kept.append((lo, min(hi, after), unit))
+        if self._fill_legs.get(o.id) is not None:
+            self._fill_legs[o.id] = kept
+        if qty - covered > 1e-12:
+            fill_cash += position_flow(0.0, o.side, o.price, qty - covered)
         cash = -fill_cash + net_fee
         self.cashm.flow(now, cash)
         if o.exit:
@@ -1451,14 +1511,18 @@ class LiveApp:
         """Kill switch 11 clears itself once the cash gap has stayed within `k11_auto_release_usd`
         for `balance_lag_s` (W2-11, 2026-12-08, user decision). Latched cent-level gaps cost 6.7%
         of live time in five runs. The cash model re-anchors on the venue's balance, so the
-        accepted gap does not latch the switch again on the next read. K9 is not touched."""
+        accepted gap does not latch the switch again on the next read. K9 is not touched.
+
+        Audit #12: the accepted gap is added to the cash model's residual, and a residual beyond
+        the tolerance (repeated small drifts, or a withdrawal absorbed here and seen again) keeps
+        the switch latched until an operator reviews it."""
         lim = self.p.k11_auto_release_usd
         # A suspended process or unavailable balance cannot demonstrate a continuous hold.
         max_interval = self.p.reconcile_positions_s + self.p.reconcile_deadline_s
         if now - self._k11_read_t > max_interval:
             self._k11_clear_since = None
         self._k11_read_t = now
-        if (lim <= 0 or not self.switches.active(K11)
+        if (lim <= 0 or not self.switches.active(K11) or self.cashm.residual_over
                 or not math.isfinite(c.diff) or abs(c.diff) > lim + 1e-9):
             self._k11_clear_since = None
             return
@@ -1472,6 +1536,7 @@ class LiveApp:
             # A blanket resync on the next balance read could accept an unrelated withdrawal.
             assert self.cashm.base is not None
             self.cashm.base += c.diff
+            self.cashm.residual += c.diff
         self.switches.release(K11, now)
         self.log("kill_switch", name=K11, state="released",
                  approved_by=f"auto: gap within {lim:.2f} USD",
@@ -1727,7 +1792,12 @@ class LiveApp:
                    "window_s": (row["window_end"] - row["window_start"]
                                 if row.get("window_start") and row.get("window_end") else None)}
             self.results.append(res)
-            self._session_stop_check(pnl)
+            if slug in self._carried_start:
+                self.log("session_pnl_excluded", slug=slug, pnl=round(pnl, 4),
+                         why="a position carried from an earlier run: no basis imported")
+                self._session_stop_check(0.0)
+            else:
+                self._session_stop_check(pnl)
             self.log("window_result", **res)
             for sf in self.shadow.settle(slug, row["up_won"]):
                 self._write_mark("shadow", sf["sid"], "settle", sf["marks"]["settle"], up,
@@ -1945,6 +2015,8 @@ class LiveApp:
         p = self.p
         if self.manual_pause:
             return Decision(reason="paused by operator")
+        if not w.rules_ok:   # audit #33: a market's tick, size or fee not stated is not guessed
+            return Decision(reason="market rules incomplete: nothing quoted")
         # WIND DOWN opens nothing new (user, 2026-12-09): flat, or in a later window, it quotes
         # nothing and `_act` cancels what rests; with a position in this window it keeps only the
         # quote that reduces it, under every normal no-quote rule, risk check and the guard.
@@ -2368,6 +2440,10 @@ class LiveApp:
         return None
 
     async def _place(self, w: Window, want: Want, p_fair: float, exit: bool = False) -> None:
+        if not w.rules_ok:                    # audit #33: the wire price needs the stated tick
+            self.log("order_skipped", side=want.side, price=want.price,
+                     why="market rules incomplete")
+            return
         if self._unknown_state is not None:   # B3: never send past an unknown create unreconciled
             self.log("order_skipped", side=want.side, price=want.price,
                      why="a create's outcome is unknown: reconcile first")
@@ -2392,7 +2468,7 @@ class LiveApp:
         good_till = now + self.p.gtd_s if self.gtd_on else None
         try:
             req = order_request(Quote(w.slug, want.side, want.price, want.qty), q, self.conv,
-                                post_only=not exit, good_till=good_till)
+                                post_only=not exit, good_till=good_till, tick=w.tick)
         except Exception as e:
             self.log("order_skipped", side=want.side, price=want.price, why=str(e))
             return
@@ -2647,10 +2723,30 @@ class LiveApp:
             self.log("flatten", **res)
             return res
         res.update(side=side, price=px, qty=abs(q))
-        n0 = self.attempts
-        await self._place(w, Want(side, px, abs(q)), book.mid if book.mid is not None else px,
-                          exit=True)
-        sent = self.attempts > n0
+        mid = book.mid if book.mid is not None else px
+        # One order at most `max_order_contracts` (the guard refuses more, audit #17): the close
+        # goes out in pieces. Each piece is sized from a fresh read less what already rests, so
+        # a piece that fills at once cannot be followed by one that overshoots the position.
+        cap = self.g.caps.max_order_contracts
+        sent = False
+        for _ in range(MAX_FLATTEN_PIECES):
+            if sent:
+                try:
+                    await asyncio.wait_for(self._reconcile(w, time.time(), force_positions=True),
+                                           timeout=self.p.reconcile_deadline_s)
+                except Exception:
+                    break
+            q_now = self.q.get(w.slug, 0.0)
+            resting_q = sum(o.leaves for o in self.orders.values() if o.exit and o.slug == w.slug)
+            remaining = abs(q_now) - resting_q
+            if remaining <= 1e-9 or (sent and math.copysign(1.0, q_now) != math.copysign(1.0, q)):
+                break
+            piece = min(cap, remaining)
+            n0 = self.attempts
+            await self._place(w, Want(side, px, piece), mid, exit=True)
+            if self.attempts == n0:
+                break
+            sent = True
         resting = any(o.exit and o.slug == w.slug for o in self.orders.values())
         flat = abs(self.q.get(w.slug, 0.0)) < 1e-9
         res["ok"] = sent and (resting or flat)
@@ -2659,6 +2755,30 @@ class LiveApp:
         self.stats["flattens"] = self.stats.get("flattens", 0) + 1
         self.log("flatten", **res)
         return res
+
+    async def _await_flatten_exit(self, w: Window) -> None:
+        """A flatten-on-stop exit gets `exit_cancel_after_s` to fill before the shutdown's
+        cancel-all takes what still rests (audit #31). The venue is read as it goes, and the
+        flatten result records the remainder. The kill file and the other emergency stops never
+        get here: they do not flatten."""
+        res = self.flatten_result
+        if not res or res.get("result") != "sent":
+            return
+        deadline = time.time() + self.p.exit_cancel_after_s
+        while (any(o.exit and o.slug == w.slug for o in self.orders.values())
+               and time.time() < deadline):
+            await self._sleep(0.2)
+            try:
+                await asyncio.wait_for(self._reconcile(w, time.time(), force_positions=True),
+                                       timeout=self.p.reconcile_deadline_s)
+            except Exception as e:
+                self._log_safely("flatten_wait_failed", error=repr(e)[:300])
+                break
+        res["remainder"] = abs(self.q.get(w.slug, 0.0))
+        res["resting"] = sum(o.leaves for o in self.orders.values()
+                             if o.exit and o.slug == w.slug)
+        self._log_safely("flatten_settled", slug=w.slug, remainder=res["remainder"],
+                         resting=res["resting"])
 
     # ---- wind-down --------------------------------------------------------------------------
     def _wind_down_wait(self) -> str | None:
@@ -3257,10 +3377,9 @@ class LiveApp:
                     if oid not in seen or (cum is not None and (prev is None or cum > prev)):
                         seen[oid] = cum
                     state = obj.get("state")
-                    if isinstance(state, str) and state.endswith(TERMINAL_STATES):
+                    if _is_terminal(state):
                         terminal.add(oid)
-                    if (cum is not None and isinstance(state, str)
-                            and state.endswith(TERMINAL_STATES)):
+                    if cum is not None and _is_terminal(state):
                         old = self._priv_final.get(oid)
                         if old is None or cum > old[1]:
                             self._priv_final[oid] = (state, cum)
@@ -3347,6 +3466,7 @@ class LiveApp:
                 mine.append((t0, msg))
         self._early_private = keep
         for t0, msg in mine:
+            self._note_executions(t0, msg)           # the execution economics (audit #13)
             seen, _, rejects, terminal = self._priv_scan(msg, only=oid)
             if seen:
                 need = self._priv_apply(t0, seen, rejects)
@@ -3867,6 +3987,8 @@ class LiveApp:
             except Exception as e:
                 self._log_safely("flatten", why="on stop", ok=False,
                                  refused=f"failed: {type(e).__name__}")
+            else:
+                await self._await_flatten_exit(self.window)
         for slug in {o.slug for o in self.orders.values()} | (
                 {self.window.slug} if self.window else set()):
             try:
