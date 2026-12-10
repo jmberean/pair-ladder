@@ -346,6 +346,8 @@ times (all fixed).
 
 ## Our app (lessons from runs)
 
+- 2026-12-10 ~1 AM ET: council review of the Gemini fix (codex only; agy out of quota). Codex held it with 8 findings. 5 were real and are fixed in `aa1765b`: any 5xx on a create is now unknown state (a Cloudflare 520 used to count as a plain reject, so a flatten retry could sell twice); an automatic flatten checks for halts after its own reconcile and before every piece (the operator FLATTEN still works under a halt); a reducing quote or exit is checked against the position at send time, so it can't turn into BUY_SHORT on a flat book (the diff's `_q_now` switch had made that reachable); the operator's latest PAUSE or RESUME during a flatten wins. The other 3 err toward a halt and are recorded, not changed (`docs/results/gemini_audit_triage_20261209.md`). Paper smoke `20261210T060211Z-93945` was clean; live `20261210T061405Z-94567` started 1:14 AM ET on this code.
+
 - **2026-12-09 11:30 PM ET · Band B rerun on the fixed sim (lock latch, 1 h block bootstrap;
   `scratchpad/bench_fixed/run.log`, session 060626725980).** Unchanged: explore +4.6c, confirm diff +3.2c [block
   +0.5, +6.4], own confirm mean -0.03c, so still no promotion by rule (it stays an A/B arm only). Layered on band B,
