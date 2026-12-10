@@ -163,6 +163,7 @@
       <div title="Fills and P&amp;L in this window so far">This window</div><div id="wnow">—</div>
     </div>
     <div class="sub" id="slug" style="margin-top:8px">—</div>
+    <div class="sub" id="band"></div>
   </section>
 
   <section class="panel c5">
@@ -233,6 +234,19 @@ const winLabel = (slug, len) => {
   const t0 = slugStart(slug);
   return t0 === null ? String(slug ?? "").slice(-6) : `${hm(t0)}–${hm(t0 + (len || 300))}`;
 };
+// The window's quoting band as Up cents and its close-out, from the snapshot's `band` (the A/B
+// arm's min and max |Up - 50c|) and `flatten_at_s`. Nothing here is fixed: the arm decides it.
+const bandCents = b => {
+  const r = v => Math.round(v);
+  const lo = r(50 - 100 * b.max_abs_moneyness), hi = r(50 - 100 * b.min_abs_moneyness);
+  const lo2 = r(50 + 100 * b.min_abs_moneyness), hi2 = r(50 + 100 * b.max_abs_moneyness);
+  return `${lo}–${hi}c or ${lo2}–${hi2}c`;
+};
+const bandText = (b, flat) => {
+  if (!b) return "";
+  return `quotes ${bandCents(b)}` + (b.arm === "B" ? " (arm B)" : "") +
+    (flat > 0 ? ` · flatten at T-${flat} s` : " · no flatten");
+};
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const show = v => v === null || v === undefined ? "—" : typeof v === "string" ? v : JSON.stringify(v);
 let last = null, stopped = false, ruleKey = null, reconKey = null;
@@ -263,10 +277,10 @@ function sign(el, v) { el.classList.toggle("pos", v > 0); el.classList.toggle("n
 
 // The app's no-quote reasons, in plain words. Unknown reasons are shown as they are.
 const PLAIN = [
-  [/^flatten zone/, "Last 90 s of the window: any position closed, no new quotes"],
+  [/^flatten zone/, (b, f) => f > 0 ? `Last ${f} s of the window: any position closed, no new quotes` : "Close-out zone: any position closed, no new quotes"],
   [/^locked: flat and up/, "Window won and flat: done quoting this window"],
   [/^locked: flat in the last/, "Flat near the close: not reopening this window"],
-  [/outside moneyness band/, "Up price outside the band we quote in (10–30c or 70–90c): waiting"],
+  [/outside moneyness band/, b => b ? `Up price outside the band we quote in (${bandCents(b)}): waiting` : "Up price outside the band we quote in: waiting"],
   [/too early in window/, "Window just opened: waiting a few seconds"],
   [/last seconds|stop quoting/, "Close to settlement: no new quotes"],
   [/^warming up/, "Starting up: loading prices and volatility"],
@@ -276,7 +290,10 @@ const PLAIN = [
   [/^halt:k1_feed|no venue book|stale/, "Waiting for fresh market data"],
   [/blocked/, "One side blocked by the risk limits"],
 ];
-const plain = r => { for (const [re, txt] of PLAIN) if (re.test(r)) return txt; return r; };
+const plain = (r, s) => {
+  for (const [re, txt] of PLAIN) if (re.test(r)) return typeof txt === "function" ? txt(s.band, s.flatten_at_s) : txt;
+  return r;
+};
 
 function renderTop(s) {
   const quoting = (s.quotes || []).some(q => !q.exit);
@@ -293,8 +310,8 @@ function renderTop(s) {
   else { cls = "idle"; txt = "waiting"; }
   pill.className = "pill " + cls; pill.textContent = txt;
   const reason = s.halt ? "halt: " + s.halt : s.reason;
-  $("why").textContent = reason ? plain(reason) : (quoting ? "Quoting both sides: all checks pass" : "");
-  $("whyraw").textContent = reason && plain(reason) !== reason ? "(" + reason + ")" : "";
+  $("why").textContent = reason ? plain(reason, s) : (quoting ? "Quoting both sides: all checks pass" : "");
+  $("whyraw").textContent = reason && plain(reason, s) !== reason ? "(" + reason + ")" : "";
   $("clock").textContent = tm(s.now) + " ET · run " + Math.floor(s.uptime_s / 60) + " min";
   $("btnPause").textContent = s.manual_pause || s.wind_down ? "Resume" : "Pause";
   $("btnWind").disabled = !!s.wind_down;
@@ -329,12 +346,13 @@ function renderCards(s) {
 
 function renderWindow(s) {
   const w = s.window;
-  if (!w) { $("left").textContent = "—"; $("slug").textContent = "no live window"; $("phase").innerHTML = ""; return; }
+  if (!w) { $("left").textContent = "—"; $("slug").textContent = "no live window"; $("band").textContent = ""; $("phase").innerHTML = ""; return; }
   const total = w.end - w.start, left = Math.max(0, w.left_s);
   $("left").textContent = Math.floor(left / 60) + ":" + String(Math.floor(left % 60)).padStart(2, "0");
   $("wlabel").textContent = winLabel(w.slug, total) + " ET";
   $("wstate").textContent = "left · market " + ((w.state || "").replace("MARKET_STATE_", "").toLowerCase() || "—");
-  const close = 90, q = (total - close) / total * 100;
+  // The close-out zone is the window's own flatten_at_s (the A/B arm's); 0 means no close-out.
+  const close = s.flatten_at_s || 0, q = (total - close) / total * 100;
   $("phase").innerHTML = `<span style="width:${q}%;background:#1f6feb"></span><span style="width:${100 - q}%;background:var(--amber)"></span>` +
     `<i class="cursor" style="left:${(100 * (total - left) / total).toFixed(1)}%"></i>`;
   $("book").textContent = fmt(s.bid) + " / " + fmt(s.ask) + (s.bid !== null && s.ask !== null ? `  (spread ${fmt(100 * (s.ask - s.bid), 0)}c)` : "");
@@ -347,6 +365,7 @@ function renderWindow(s) {
   const wf = (s.fills || []).filter(f => f.slug === w.slug);
   $("wnow").textContent = wf.length ? `${wf.length} fills` : "no fills yet";
   $("slug").textContent = w.slug;
+  $("band").textContent = bandText(s.band, s.flatten_at_s);
 }
 
 function renderTables(s) {
@@ -714,10 +733,10 @@ function draw(s) {
     g.fillStyle = "#8b949e"; g.fillText(v.toFixed(2), 6, y + 4); }
   const step = span > 200 ? 60 : span > 90 ? 30 : 15;
   for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) {
-    g.fillStyle = "#8b949e"; g.fillText(hm(t).replace(/ [AP]M$/, "") + (full ? "" : ":" + String(new Date(t * 1000).getSeconds()).padStart(2, "0")), X(t) - 14, H - 6); }
+    g.fillStyle = "#8b949e"; g.fillText(hm(t) + (full ? "" : ":" + String(new Date(t * 1000).getSeconds()).padStart(2, "0")), X(t) - 14, H - 6); }
   if (s.now < t1) { g.strokeStyle = "rgba(230,237,243,.35)"; g.beginPath(); g.moveTo(X(s.now), T); g.lineTo(X(s.now), H - B); g.stroke(); }
   // the close-out boundary of the live window
-  if (s.window) { const tb = s.window.end - 90; if (tb > t0 && tb < t1) {
+  if (s.window && s.flatten_at_s > 0) { const tb = s.window.end - s.flatten_at_s; if (tb > t0 && tb < t1) {
     g.strokeStyle = "rgba(210,153,34,.6)"; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(X(tb), T); g.lineTo(X(tb), H - B); g.stroke(); g.setLineDash([]); } }
   g.fillStyle = "rgba(139,148,158,.38)";
   const segs = []; let cur = [];

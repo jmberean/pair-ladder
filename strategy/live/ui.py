@@ -150,6 +150,23 @@ def rule_change_view(app: Any) -> dict | None:
     return None
 
 
+def window_band(app: Any, window: dict | None) -> tuple[dict | None, float | None]:
+    """The quoting band and the close-out time (`flatten_at_s`) the window is run with.
+
+    The band is the A/B arm's `min_abs_moneyness` and `max_abs_moneyness`, from the app's base
+    parameters for the window's start (LiveParams.arm), so an odd window in an A/B run shows
+    arm B's band. The page turns these into Up cents. (None, None) when there is no window or
+    the app carries no parameters, so the page shows no band rather than a stale one.
+    """
+    base = getattr(app, "base_p", None) or getattr(app, "p", None)
+    if not window or base is None or not hasattr(base, "arm"):
+        return None, None
+    arm, p = base.arm(window["start"])
+    band = {"arm": arm, "min_abs_moneyness": p.min_abs_moneyness,
+            "max_abs_moneyness": p.max_abs_moneyness}
+    return band, p.flatten_at_s
+
+
 def page_html(token: str) -> str:
     """The page with this run's token, the Portfolio strip above the Session P&L panel, and its
     script before </body>. A page without the anchor is served without the panel (logged)."""
@@ -203,10 +220,15 @@ class Dashboard:
                 await self.server.wait_closed()
 
     def state(self) -> dict:
-        """The snapshot the page polls. `rule_change` is added here if the app does not carry it."""
+        """The snapshot the page polls. `rule_change` is added here if the app does not carry it.
+
+        `band` and `flatten_at_s` are the window's own A/B arm (LiveParams.arm on the window's
+        start), so the page shows the band and close-out that the window is actually run with.
+        """
         snap = dict(self.app.snapshot())
         if snap.get("rule_change") is None:
             snap["rule_change"] = rule_change_view(self.app)
+        snap["band"], snap["flatten_at_s"] = window_band(self.app, snap.get("window"))
         return snap
 
     def act(self, path: str) -> dict:
@@ -219,10 +241,13 @@ class Dashboard:
             a._operator_pause_t = time.time()   # kept across an automatic flatten (audit #7)
             a.log("operator", action="pause")
         elif path == "/api/resume":
-            # RESUME clears a wind-down too: the page's Resume button serves both (2026-12-08)
+            # RESUME clears a wind-down too: the page's Resume button serves both (2026-12-08).
+            # The stamp lets the app tell a RESUME pressed during an automatic flatten from the
+            # operator's earlier pause, which the flatten would restore (Gemini audit #17).
             cancelled_wind_down = bool(getattr(a, "wind_down", False))
             a.manual_pause = False
             a.wind_down = False
+            a._operator_resume_t = time.time()
             a.log("operator", action="resume", wind_down_cancelled=cancelled_wind_down)
         elif path == "/api/wind-down":
             a.wind_down = True

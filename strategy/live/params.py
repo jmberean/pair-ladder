@@ -31,7 +31,9 @@ class LiveParams:
     size: float = 1.0                   # contracts per quote
     q_max: float = 10.0                 # contracts per market
     min_seconds_after_open: float = 3.0
-    late_zone_s: float = 15.0           # no quotes this close to the end with p in 0.2..0.8
+    # Shadowed: stop_quoting_s (60 s) stops quoting first, so this never acts in the live app
+    # (quoter.py checks stop_quoting_s before it). Kept for backtest/sim.py. Gemini audit #21.
+    late_zone_s: float = 15.0
     late_zone_lo: float = 0.2
     late_zone_hi: float = 0.8
     stop_quoting_s: float = 5.0         # no quotes at all in the last seconds
@@ -107,6 +109,8 @@ class LiveParams:
     # risk to quoting latency (external review rounds 1 and 6).
     inv_gamma: float = 0.0
     # fair value (7.3)
+    # Gemini audit #21: config/live_us.toml sets 0.0; this default is kept because tests build
+    # LiveParams() directly against it. Live always reads the config.
     model_weight: float = 0.5           # logit blend: b1 on the model, 1 - b1 on mid
     vol_model: str = "ewma"             # "ewma" | "har5" (E6 5s HAR-RV on 1m/5m/30m/6h)
     use_kalman_nowcast: bool = False    # E5 section 7.3 Kalman nowcast filter
@@ -158,8 +162,8 @@ class LiveParams:
     reject_min_orders: int = 10
     reject_pause_s: float = 300.0
     # post-only crossing rejects: routine when the book moves, so their own, looser breaker.
-    # The regex matches the venue's reject text (VERIFY: no recorded body yet); only 4xx
-    # answers to post-only creates are considered.
+    # The regex matches the venue's reject text, "Order may participate but not initiate in the
+    # market" (102 events, Dec 7 to 10); only 4xx answers to post-only creates are considered.
     postonly_reject_re: str = "cross|participat|post.?only"
     postonly_reject_rate_max: float = 0.5
     postonly_reject_pause_s: float = 60.0
@@ -225,6 +229,7 @@ class LiveParams:
     reconcile_positions_s: float = 60.0
     min_requote_ms: float = 0.0         # per-side placement cooldown; cancels/exits never delayed
     api_taker_theta: float = 0.0695
+    # Off: the 70% rebate was never seen credited (Dec 8). Matches config/live_us.toml [live].
     taker_rebate: float = 0.70          # API taker rebate program, to Dec 31, 2026
     exit_cancel_after_s: float = 1.0    # a taker exit's unfilled rest is cancelled
     # dead-man quotes (7.7): good-till-date this far ahead, replaced this long before expiry.

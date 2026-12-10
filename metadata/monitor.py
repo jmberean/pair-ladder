@@ -1139,6 +1139,19 @@ class DocPageMonitor:
     def baseline_snapshot(self, name: str) -> PageSnapshot | None:
         return self._baselines.get(name)
 
+    @property
+    def has_notices_baseline(self) -> bool:
+        return self._notices_baseline is not None
+
+    def discard_unapproved(self, names: Iterable[str], *, notices: bool = False) -> None:
+        """Forget baselines that a check recorded but nobody approved (a first run). The next
+        check sees those pages as new again, so an unreviewed first version is never accepted
+        as the approved one (Gemini audit #20)."""
+        for name in names:
+            self._baselines.pop(name, None)
+        if notices:
+            self._notices_baseline = None
+
     async def fetch_and_check(
         self,
         *,
