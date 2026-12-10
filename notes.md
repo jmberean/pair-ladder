@@ -1186,11 +1186,11 @@ a quiet log is normal). Stop with `kill <pid>` (SIGTERM flushes); ask the user f
 
 | Recorder | PID | Since | Writes | Log | Used by |
 |---|---|---|---|---|---|
-| `pl us-record -v` | 19932 | Dec 8 16:54 UTC (sharded restart) | `data/us/` (raw_ws, prints, books, settled; 4.5 GB) | `data/logs/us_record_20261208T165454Z.log` | census, E2/E3, replays, side inference |
-| `pl stream-brti --nowcast-ms 20 -v` | 73669 | Dec 8 04:29 UTC | `data/index/btc-usd/` (232 MB) | `data/logs/stream_brti_20261208T0429Z.log` | live app vol seeding, K/proxy checks, E5 |
-| `pl record-signals -v` | 73671 | Dec 8 04:29 UTC | `data/signals/` (203 MB) | `data/logs/signals_20261208T0429Z.log` | E7 toxicity, trend studies |
+| `pl us-record -v` | 72466 | Dec 10 03:19 UTC (audit fixes: SIGTERM flush, trade dedupe) | `data/us/` (raw_ws, prints, books, settled; 4.5 GB) | `data/logs/us_record_20261210T0318Z.log` | census, E2/E3, replays, side inference |
+| `pl stream-brti --nowcast-ms 20 -v` | 72433 | Dec 10 03:18 UTC (audit fixes: SIGTERM flush, `avail_ms`) | `data/index/btc-usd/` (232 MB) | `data/logs/stream_brti_20261210T0318Z.log` | live app vol seeding, K/proxy checks, E5 |
+| `pl record-signals -v` | 72441 | Dec 10 03:18 UTC (audit fixes: SIGTERM flush) | `data/signals/` (203 MB) | `data/logs/signals_20261210T0318Z.log` | E7 toxicity, trend studies |
 
-Checked 2026-12-09 13:23 UTC: all three wrote within the last minute (a network blip at 13:22 UTC caused handshake timeouts; they recovered). (The PIDs' `lstart` reads
+Restarted 2026-12-10 03:18 UTC with the user's approval (SIGTERM, 2 to 5 s stops; gap under 1 min); all three wrote within 2 minutes after. Earlier: checked 2026-12-09 13:23 UTC: all three wrote within the last minute (a network blip at 13:22 UTC caused handshake timeouts; they recovered). (The PIDs' `lstart` reads
 Dec 7 23:29 local for the last two, i.e. 04:29 UTC Dec 8.)
 
 - **2026-12-07 · Detached recorders ignore Ctrl-C (SIGINT).** Started with `nohup bash -c ... &`,
