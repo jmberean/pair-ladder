@@ -363,6 +363,9 @@ class LiveApp:
         self._last_reconcile = -math.inf
         self._last_pos_reconcile = -math.inf
         self._recon_failed = False      # the last reconcile failed: hold until one succeeds
+        self._flatten_retry_t: dict[str, float] = {}   # slug -> last retry of a refused flatten
+        self._operator_pause_t: float | None = None   # when the operator last pressed PAUSE
+        self._flatten_started_t = math.inf
         self._last_balance = -math.inf
         self._last_place_t: dict[tuple[str, str], float] = {}
         self._last_hist = 0.0
@@ -2563,6 +2566,22 @@ class LiveApp:
         await self._cancel_all(w.slug, why)
 
     # ---- operator flatten -------------------------------------------------------------------
+    def _retry_refused_flatten(self, w: Window, now: float) -> None:
+        """A refused automatic flatten sent nothing, so it may try again (Codex audit #17): the
+        refusals are passing states (orders settling, a failed read, no touch). Spaced 1 s so the
+        fresh reconcile it does each time stays inside the rate budget."""
+        res = self.flatten_result or {}
+        if (res.get("refused") and w.slug in self._wd_flattened
+                and now - self._flatten_retry_t.get(w.slug, -math.inf) >= 1.0):
+            self._flatten_retry_t[w.slug] = now
+            self._wd_flattened.discard(w.slug)
+
+    def manual_pause_set_during_flatten(self) -> bool:
+        """True if the operator pressed PAUSE while an automatic flatten was awaited, so
+        restoring the earlier pause state doesn't overwrite it (Codex audit #7)."""
+        t = self._operator_pause_t
+        return t is not None and t >= self._flatten_started_t
+
     async def _flatten(self, w: Window, why: str) -> dict:
         """Close this window's position with one taker order at the touch, on the operator's word
         (dashboard FLATTEN, or `--flatten-on-stop` at an orderly stop). Quoting is paused first
@@ -2575,6 +2594,7 @@ class LiveApp:
         now = time.time()
         res: dict = {"t": round(now, 3), "why": why, "slug": w.slug, "ok": False}
         self.flatten_result = res
+        self._flatten_started_t = now
         self.manual_pause = True
         try:
             await self._cancel_all(w.slug, f"flatten: {why}")
@@ -2814,7 +2834,8 @@ class LiveApp:
             self._wd_flattened.add(w.slug)
             was_paused = self.manual_pause
             await self._stage("flatten", self._flatten, w, f"flatten at T-{self.p.flatten_at_s:g}")
-            self.manual_pause = was_paused
+            self.manual_pause = was_paused or self.manual_pause_set_during_flatten()
+            self._retry_refused_flatten(w, now)
         if (auto_ok and self.wind_down and abs(self.q.get(w.slug, 0.0)) > 1e-9
                 and w.end - now <= self.p.stop_quoting_s and w.slug not in self._wd_flattened):
             # Wind-down never holds to settlement by choice (user, 2026-12-09): reducing quotes had
@@ -2823,6 +2844,7 @@ class LiveApp:
             # position settles and the wind-down waits for it, as before.
             self._wd_flattened.add(w.slug)
             await self._stage("flatten", self._flatten, w, "wind-down: still open at the stop")
+            self._retry_refused_flatten(w, now)
         if self.wind_down and recon_ok and self._wind_down_wait() is None:
             # Nothing open, nothing held in this window, nothing awaiting settlement: stop the way
             # STOP does (the loop breaks on stop_request). Nothing is left to flatten, and

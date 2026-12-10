@@ -17,6 +17,8 @@ Each critical finding was checked against the code before fixing. Status as of 8
 | 11 | Two order-sending processes would each have a $10 guard | flock on `data/live_us/live/.account.lock` in `us-live`, `us-maker`, `us-probe`; cross-process test. |
 | 30 | Profit lock could reopen after a cancel-race fill | Lock latches per window; holding after it, only the reducing side quotes. |
 | 10, 32 | Reduce-only gates could keep or post a quote larger than the position (crossing flat); a fractional position got no reducing maker in wind-down | Reduce-only decisions (band exception, wind-down, latched lock) size the closing quote to |q| and cancel any resting quote larger than the position. Test. |
+| 17 | A refused automatic flatten used its one attempt | Refusals (they send nothing) retry, spaced 1 s. Over-cap positions still refused by the guard (open). |
+| 7 (pause) | PAUSE pressed during an awaited flatten was overwritten when the old pause state was restored | The operator's PAUSE time is recorded and survives the restore. |
 | 18 | A failed reconcile held quotes for one tick (timestamps had advanced) | The hold persists until a complete reconcile succeeds, with a forced retry. Test reproduces the one-tick release on the old code. |
 | 35 | A dashboard render error could leave halt banners stale | Halt banners and resets render first, each panel isolated; a halt outranks pause in the status pill. Live now (page read per load). |
 
@@ -27,7 +29,7 @@ Live money/safety:
 - #16: a terminal private frame during reconcile can book a fill twice (K9 + ghost). Serialize or version the delta.
 - #15: stale open-order snapshot can be read as a bust. Require explicit bust evidence.
 - #13, #14: execution economics on early / late private frames and ledger corrections for price improvement and partial commissions (cash model is right; ledger and session P&L can be off by cents).
-- #17: a refused flatten uses its one attempt; retry reversible refusals within the window; surface over-cap positions.
+- #17 (rest): a confirmed position above the max order size is offered as one over-cap order and refused; split or surface it.
 - #20: K14 window-loss check doesn't include the proposed order. Shared pre-trade window-loss calc.
 - #12: K11 can absorb small unexplained changes (8c auto-anchor; sub-2c drift). Accumulate unexplained residuals.
 - #19: restart with a carried position can book fictitious session profit. Import a starting basis.

@@ -41,6 +41,7 @@ import contextlib
 import json
 import logging
 import secrets
+import time
 from pathlib import Path
 from typing import Any
 
@@ -215,6 +216,7 @@ class Dashboard:
             a.log("operator", action="stop")
         elif path == "/api/pause":
             a.manual_pause = True
+            a._operator_pause_t = time.time()   # kept across an automatic flatten (audit #7)
             a.log("operator", action="pause")
         elif path == "/api/resume":
             # RESUME clears a wind-down too: the page's Resume button serves both (2026-12-08)

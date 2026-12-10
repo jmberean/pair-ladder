@@ -2844,3 +2844,20 @@ def test_a_failed_reconcile_holds_quotes_until_one_succeeds(tmp_path, monkeypatc
     frame(books, clock)
     run(app, clock)
     assert "reconcile failed" not in (app.decision.reason or "")
+
+
+def test_a_refused_timed_flatten_retries_and_an_operator_pause_survives_it(tmp_path, monkeypatch):
+    """Codex audit #17 (a refusal sends nothing, so retry) and #7 (PAUSE during a flatten)."""
+    clock, venue, books, app = _long_one(tmp_path, monkeypatch)
+    app.p = replace(app.p, flatten_at_s=90.0)
+    clock[0] = app.window.end - 89.0
+    app.flatten_result = {"refused": "orders still settling after the cancel; try again"}
+    app._wd_flattened.add(app.window.slug)
+    app._retry_refused_flatten(app.window, clock[0])
+    assert app.window.slug not in app._wd_flattened          # free to try again
+    app._wd_flattened.add(app.window.slug)
+    app._retry_refused_flatten(app.window, clock[0] + 0.5)
+    assert app.window.slug in app._wd_flattened              # spaced 1 s apart
+    app._flatten_started_t = clock[0]
+    app._operator_pause_t = clock[0] + 0.2                   # pressed while it was awaited
+    assert app.manual_pause_set_during_flatten()
