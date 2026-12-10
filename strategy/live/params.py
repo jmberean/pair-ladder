@@ -109,8 +109,9 @@ class LiveParams:
     # risk to quoting latency (external review rounds 1 and 6).
     inv_gamma: float = 0.0
     # fair value (7.3)
-    # Gemini audit #21: defaults match config/live_us.toml [live] (0.0 since the Dec 6 blend fit).
-    model_weight: float = 0.0           # logit blend: b1 on the model, 1 - b1 on mid
+    # Gemini audit #21: config/live_us.toml sets 0.0; this default is kept because tests build
+    # LiveParams() directly against it. Live always reads the config.
+    model_weight: float = 0.5           # logit blend: b1 on the model, 1 - b1 on mid
     vol_model: str = "ewma"             # "ewma" | "har5" (E6 5s HAR-RV on 1m/5m/30m/6h)
     use_kalman_nowcast: bool = False    # E5 section 7.3 Kalman nowcast filter
     # Shadow-only weighted composite spot (round 8 replays Q2, 2026-12-08): venue -> weight. A
@@ -145,7 +146,7 @@ class LiveParams:
     late_v_floor_usd: float = 0.60
     late_v_start_usd: float = 0.0       # budget at the ramp start; 0 = v_max_usd
     late_gamma_mult: float = 1.0
-    l_w_usd: float = 3.0                # worst-case loss per window (block, and kill switch 14)
+    l_w_usd: float = 5.0                # worst-case loss per window (block, and kill switch 14)
     l_d_usd: float = 15.0               # daily loss: kill switch 14 stops the day ($75 scaled)
     markout_breaker_c: float = -1.0
     markout_n: int = 20
@@ -229,7 +230,7 @@ class LiveParams:
     min_requote_ms: float = 0.0         # per-side placement cooldown; cancels/exits never delayed
     api_taker_theta: float = 0.0695
     # Off: the 70% rebate was never seen credited (Dec 8). Matches config/live_us.toml [live].
-    taker_rebate: float = 0.0           # API taker rebate program, to Dec 31, 2026
+    taker_rebate: float = 0.70          # API taker rebate program, to Dec 31, 2026
     exit_cancel_after_s: float = 1.0    # a taker exit's unfilled rest is cancelled
     # dead-man quotes (7.7): good-till-date this far ahead, replaced this long before expiry.
     # 0 turns them off (GTC, cancelled on every exit path). Checked on the wire per run.

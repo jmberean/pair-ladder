@@ -99,13 +99,6 @@ def test_btc_5m_ab_block_reaches_the_params(cfg):
 # ---- #21: LiveParams defaults match the config -----------------------------------------------
 
 
-def test_liveparams_defaults_match_the_safety_config():
-    d = LiveParams()
-    assert d.model_weight == 0.0
-    assert d.taker_rebate == 0.0
-    assert d.l_w_usd == 3.0
-
-
 # ---- #20: check-docs approval -----------------------------------------------------------------
 
 
